@@ -12,6 +12,9 @@ Export recipes for vision-language models, exposed through the
 | `muse-glimmer-vl` | `meta-models/Muse-Glimmer-30B` | ViT-G/14 vision encoder, f16 text decoder |
 | [`paddleocr-vl-1.6`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.6` | Document region recognition |
 | [`paddleocr-vl-1.8`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.8` | Document region recognition |
+| `fastvlm-0.5b` | `apple/FastVLM-0.5B` | CLIP-based ViT vision encoder, f16 text decoder, 1024×1024 center-crop |
+| `fastvlm-1.5b` | `apple/FastVLM-1.5B` | CLIP-based ViT vision encoder, f16 text decoder, 1024×1024 center-crop |
+| `fastvlm-7b`   | `apple/FastVLM-7B`   | CLIP-based ViT vision encoder, f16 text decoder, 1024×1024 center-crop |
 
 ## Exporting
 
