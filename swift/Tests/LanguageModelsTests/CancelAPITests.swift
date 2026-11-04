@@ -163,7 +163,7 @@ struct CancelAPITests {
             context.append(output.tokenId)
             if context.count == 5 { break }
         }
-        // context = [1, 2, 3, 10, 20]
+        // context = [1, 2, 3, 10, 20]; nothing past the break may be in history or counted.
         #expect(engine.history.tokens == context)
         #expect(engine.processedTokenCount == 5)
 
@@ -177,7 +177,7 @@ struct CancelAPITests {
             context.append(output.tokenId)
         }
 
-        // Only the 5 consumed tokens are reused; nothing past the break leaks into history.
+        // The 5 consumed tokens are reused as prefix.
         #expect(engine.lastPrefixHitCount == 5)
         #expect(engine.processedTokenCount == 10)  // 5 cached + 2 new input + 3 generated
         #expect(engine.history.tokens == context)
