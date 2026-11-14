@@ -1,0 +1,27 @@
+# HybridAgent-8B-Agentic INT4 export recipe (macOS).
+#
+# Backbone weights are INT4 symmetric_with_clipping, per-block (group size 32,
+# axis 1) -- the same recipe as the built-in macOS `4bit` preset. The HybridLink
+# adapter (proj1/proj2 + its LayerNorms) stays FP16: its output is fed back as
+# the next input embedding for every latent step, so quantization error would
+# compound across the latent rollout.
+quantization_config:
+  execution_mode: eager
+  global_config:
+    op_state_spec:
+      weight:
+        dtype: int4
+        qscheme: symmetric_with_clipping
+        granularity:
+          type: per_block
+          block_size: 32
+          axis: 1
+    op_input_spec: null
+    op_output_spec: null
+  module_type_configs:
+    coreai_models.primitives.macos.sdpa.SDPA: null
+    coreai_models.primitives.macos.rope.RoPE: null
+    coreai_models.primitives.macos.rms_norm.RMSNorm: null
+    torch.nn.modules.normalization.LayerNorm: null
+  module_name_configs:
+    'hybridlink\..*': null

@@ -560,6 +560,12 @@ async def _async_export_model(config: ExportConfig) -> str:
     resolved = resolve_model(config)
     entry, hf_config, model_type = resolved.entry, resolved.hf_config, resolved.model_type
     target_dtype, max_context_length = resolved.target_dtype, resolved.max_context_length
+    # Built before the long load/quantize/export so bad checkpoint data fails fast.
+    extra_language = (
+        entry.language_metadata(config.hf_model_id, hf_config)
+        if entry.language_metadata is not None
+        else None
+    )
 
     # Memory-efficient layer-by-layer loading + quantizer disk-checkpointing
     # is macOS-only for now. The iOS variant keeps the legacy full-RAM path
@@ -667,6 +673,7 @@ async def _async_export_model(config: ExportConfig) -> str:
             speculative_config=entry.drafter_config if drafter_name else None,
             max_batch_size=config.dynamic_max_batch_size or 1,
             backend=config.backend,
+            extra_language=extra_language,
         )
 
     logger.info(f"Export complete: {bundle_path}")

@@ -1,0 +1,55 @@
+# HybridAgent
+
+Together AI's [HybridAgent-8B-Agentic](https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic) ([paper](https://arxiv.org/abs/2610.18861), [code](https://github.com/togethercomputer/HybridAgent)) on Core AI. MIT license.
+
+HybridAgent is a Qwen3-8B agent that switches between text and *latent* reasoning inside one generation. After it writes `<latent>`, the next inputs are not tokens: a small adapter, HybridLink (34M parameters), maps each step's final hidden state back into the input-embedding space, and that vector is the next input. The span ends when the model's top token is `</latent>` (after a minimum number of steps) or at a step cap. Tool calls (`<python>`, `<search>`) and the answer are text.
+
+## Supported Models
+
+| Model                   | Parameters | Context | macOS | iOS |
+|-------------------------|------------|---------|-------|-----|
+| HybridAgent-8B-Agentic  | 8.2B       | 32768   | Yes   | No  |
+
+## Setup to export models
+
+If you haven't installed `uv`, install it by
+```bash
+brew install uv
+```
+
+## Export models
+
+```bash
+# 4-bit (default): INT4 per-block-32 weights, HybridLink kept in float16
+uv run coreai.llm.export hybridagent-8b-agentic --output-name hybridagent-8b-4bit
+
+# Full precision
+uv run coreai.llm.export hybridagent-8b-agentic --compression none --output-name hybridagent-8b-fp16
+```
+
+The bundle is a standard text bundle with two graphs in one asset:
+
+| Graph | Inputs | Outputs |
+|---|---|---|
+| `main` | `input_ids`, `position_ids`, `latent_in` (float16 `[1, 1, hidden]`), `use_latent` (int32 `[1]`); KV cache states | `logits` `[1, q, vocab]`, `latent_next` (float16 `[1, q, hidden]`, HybridLink of every position) |
+| `prefill` | `input_ids`, `position_ids`; KV cache states | none |
+
+`use_latent = 1` feeds `latent_in` to the first layer instead of the token embedding. `metadata.json` carries a `language.latent_reasoning` block (special-token ids, system prompt, sampling and latent-span settings of the reference engine) that the latent-reasoning runtime decodes with.
+
+## Run a Core AI Language Model
+
+Decoding a latent-reasoning bundle needs the latent-reasoning runtime (decoder, GPU engines and `llm-runner` support), which lands in a follow-up change. Until then the standard engines and the Foundation Models adapter refuse these bundles at load: their `main` graph takes the two latent inputs.
+
+## Evaluation
+
+Perplexity score on the [`WikiText-2`](https://huggingface.co/datasets/EleutherAI/wikitext_document_level) dataset computed using the [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/wikitext/README.md) with the Core AI PyTorch models (MPS, float16, 4096-token window), next to the HuggingFace model under the same settings. tinyMMLU is the 100-question MMLU subset, zero-shot.
+
+| Model | Compression               | Bits Per Weight (BPW) | Platform | Perplexity Score | tinyMMLU |
+|-------|---------------------------|-----------------------|----------|------------------|----------|
+| 8B    | HuggingFace (`float16`)   | 16.00                 | —        | 12.78            | 73.02    |
+| 8B    | none (`float16`)          | 16.00                 | macOS    | 12.78            | 73.02    |
+| 8B    | [4-bit quantized](hybridagent_8b_4bit.yaml) | 4.50 | macOS    | 13.21            | 72.42    |
+
+The HuggingFace rows use eager attention: on MPS, PyTorch 2.9's `scaled_dot_product_attention` gives wrong results for this model from the first layer (tinyMMLU 58.97). With eager attention, MPS matches the CPU in float32 (tinyMMLU 73.02 on both).
+
+Numerical equivalence, on the reference repo's first example prompt (550 tokens) followed by 50 teacher-forced latent steps, no sampling: the Core AI PyTorch model matches HuggingFace transformers plus the reference HybridLink in float32 (last-position logits within 7e-5, teacher-forced latent-step logits within 3e-5), with the same top token at all 550 positions and every latent step. The exported float16 bundle matches it to a logits cosine of at least 0.99999 and a `latent_next` cosine of at least 0.999997, with the same top token on all 50 latent steps and at 548 of 550 prompt positions (the other two are near-ties at float16 rounding).

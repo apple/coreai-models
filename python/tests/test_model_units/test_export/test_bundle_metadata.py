@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from coreai_models._constants import METADATA_VERSION, METADATA_VERSION_BATCHED
 from coreai_models.export.bundle import _write_metadata
 
@@ -44,6 +46,37 @@ def test_llm_writer_stamps_max_batch_size_when_batched(tmp_path: Path) -> None:
     _write_metadata(tmp_path, "org/model", cfg, "4bit", "model", max_batch_size=8)
     meta = json.loads((tmp_path / "metadata.json").read_text())
     assert meta["language"]["max_batch_size"] == 8
+
+
+def test_llm_writer_adds_extra_language_fields(tmp_path: Path) -> None:
+    """Model-specific ``language`` fields (``ModelEntry.language_metadata``) sit beside the
+    standard ones."""
+    cfg = SimpleNamespace(vocab_size=256, max_position_embeddings=4096)
+    extra = {"latent_reasoning": {"decoder_inputs": "ids_or_latent"}}
+    _write_metadata(tmp_path, "org/model", cfg, "4bit", "model", extra_language=extra)
+    language = json.loads((tmp_path / "metadata.json").read_text())["language"]
+    assert language["latent_reasoning"] == {"decoder_inputs": "ids_or_latent"}
+    assert language["vocab_size"] == 256
+    assert language["max_context_length"] == 4096
+
+
+def test_llm_writer_rejects_extra_language_overriding_standard_fields(tmp_path: Path) -> None:
+    cfg = SimpleNamespace(vocab_size=256, max_position_embeddings=4096)
+    with pytest.raises(ValueError, match="vocab_size"):
+        _write_metadata(
+            tmp_path, "org/model", cfg, "4bit", "model", extra_language={"vocab_size": 1}
+        )
+
+
+def test_llm_writer_rejects_extra_language_max_batch_size_when_single_sequence(
+    tmp_path: Path,
+) -> None:
+    """``max_batch_size`` is reserved even when an unbatched bundle omits it."""
+    cfg = SimpleNamespace(vocab_size=256, max_position_embeddings=4096)
+    with pytest.raises(ValueError, match="max_batch_size"):
+        _write_metadata(
+            tmp_path, "org/model", cfg, "4bit", "model", extra_language={"max_batch_size": 4}
+        )
 
 
 def test_version_constants() -> None:
