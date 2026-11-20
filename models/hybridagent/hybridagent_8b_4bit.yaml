@@ -2,9 +2,10 @@
 #
 # Backbone weights are INT4 symmetric_with_clipping, per-block (group size 32,
 # axis 1) -- the same recipe as the built-in macOS `4bit` preset. The HybridLink
-# adapter (proj1/proj2 + its LayerNorms) stays FP16: its output is fed back as
-# the next input embedding for every latent step, so quantization error would
-# compound across the latent rollout.
+# projections (proj1/proj2) stay FP16: their output is fed back as the next input
+# embedding for every latent step. Over 50 teacher-forced latent steps this halves the
+# `latent_next` error vs the float16 bundle (mean 1 - cosine 0.0067 vs 0.0131 with
+# stock `4bit`) for 48 MB. LayerNorms are never quantized, so they need no rule.
 quantization_config:
   execution_mode: eager
   global_config:
@@ -22,6 +23,5 @@ quantization_config:
     coreai_models.primitives.macos.sdpa.SDPA: null
     coreai_models.primitives.macos.rope.RoPE: null
     coreai_models.primitives.macos.rms_norm.RMSNorm: null
-    torch.nn.modules.normalization.LayerNorm: null
   module_name_configs:
     'hybridlink\..*': null

@@ -140,7 +140,7 @@ def test_token_mode_matches_hf(dtype: torch.dtype) -> None:
 
     with torch.no_grad():
         logits, latent_next = ours(
-            input_ids, _positions(0, seq_len), latent_in, _TOKEN, *_caches(ours, dtype)
+            input_ids, _positions(0, seq_len), *_caches(ours, dtype), latent_in, _TOKEN
         )
         hf_out = hf_model(
             input_ids=input_ids,
@@ -168,17 +168,17 @@ def test_latent_steps_match_hf_inputs_embeds(dtype: torch.dtype) -> None:
         _, latent_next = ours(
             prompt_ids,
             _positions(0, prompt_len),
-            torch.zeros(1, 1, HIDDEN, dtype=dtype),
-            _TOKEN,
             k_cache,
             v_cache,
+            torch.zeros(1, 1, HIDDEN, dtype=dtype),
+            _TOKEN,
         )
         embeds = [hf_model.get_input_embeddings()(prompt_ids)]
         for step in range(2):
             latent_in = latent_next[:, -1:]
             pos = prompt_len + step
             logits, latent_next = ours(
-                pad_id, _positions(0, pos + 1), latent_in, _LATENT, k_cache, v_cache
+                pad_id, _positions(0, pos + 1), k_cache, v_cache, latent_in, _LATENT
             )
 
             embeds.append(latent_in)
@@ -204,11 +204,12 @@ def test_load_hybridlink_round_trips_adapter(
     torch.save(ref_link.state_dict(), tmp_path / "adapter.pt")
     calls: list[tuple[str, list[str]]] = []
 
-    def fake_snapshot_download(repo_id: str, allow_patterns: list[str]) -> str:
-        calls.append((repo_id, allow_patterns))
-        return str(tmp_path)
+    class _FakeHub:
+        def snapshot(self, repo_id: str, allow_patterns: list[str]) -> str:
+            calls.append((repo_id, allow_patterns))
+            return str(tmp_path)
 
-    monkeypatch.setattr(hybridagent_module, "snapshot_download", fake_snapshot_download)
+    monkeypatch.setattr(hybridagent_module, "get_backend", lambda _backend: _FakeHub())
 
     model = HybridAgentForCausalLM(_make_config(), model_device="cpu").to(torch.float16).eval()
     model.load_hybridlink("org/hybrid-agent", torch.float16)
@@ -235,12 +236,12 @@ def test_load_hybridlink_round_trips_adapter(
 def test_load_hybridlink_reads_a_local_checkpoint_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A local checkpoint directory is read in place, never downloaded."""
+    """A local checkpoint directory is read in place, never fetched through the hub."""
 
-    def no_download(*args, **kwargs) -> str:
-        raise AssertionError("snapshot_download must not run for a local dir")
+    def no_hub(_backend: str) -> None:
+        raise AssertionError("the hub must not be used for a local dir")
 
-    monkeypatch.setattr(hybridagent_module, "snapshot_download", no_download)
+    monkeypatch.setattr(hybridagent_module, "get_backend", no_hub)
     model = HybridAgentForCausalLM(_make_config(), model_device="cpu").to(torch.float16).eval()
     with pytest.raises(FileNotFoundError, match="adapter.pt"):
         model.load_hybridlink(str(tmp_path), torch.float16)
@@ -252,6 +253,32 @@ def test_load_hybridlink_reads_a_local_checkpoint_dir(
         torch.testing.assert_close(
             model.hybridlink.state_dict()[key], value.to(torch.float16), rtol=0, atol=0
         )
+
+
+@pytest.mark.parametrize("loader", ["from_hf", "from_hf_memory_efficient"])
+def test_loaders_accept_the_pipeline_kwargs(tmp_path: Path, loader: str) -> None:
+    """The real loaders, called with the keyword arguments ``export.pipeline.build_model``
+    passes (``backend`` included), load the backbone and HybridLink in the target dtype."""
+    torch.manual_seed(0)
+    HFQwen3ForCausalLM(_make_hf_config()).save_pretrained(tmp_path)
+    ref_link = _reference_link(torch.float32)
+    torch.save(ref_link.state_dict(), tmp_path / "adapter.pt")
+    common = {
+        "max_context_length": MAX_POS,
+        "target_dtype": torch.float16,
+        "num_layers": None,
+        "backend": "huggingface",
+    }
+    if loader == "from_hf":
+        kwargs = {**common, "disable_embedding_quantization": False}
+    else:
+        kwargs = {**common, "mmap_path": None, "hf_config_attr": None, "hf_state_dict_prefix": ""}
+    model = getattr(HybridAgentForCausalLM, loader)(str(tmp_path), **kwargs)
+    assert model.lm_head.weight.dtype == torch.float16
+    for key, value in ref_link.state_dict().items():
+        loaded = model.hybridlink.state_dict()[key]
+        assert loaded.dtype == torch.float16
+        torch.testing.assert_close(loaded, value.to(torch.float16), rtol=0, atol=0)
 
 
 def test_rejects_attention_mask_mode() -> None:

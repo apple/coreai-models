@@ -36,6 +36,10 @@ The bundle is a standard text bundle with two graphs in one asset:
 
 `use_latent = 1` feeds `latent_in` to the first layer instead of the token embedding. `metadata.json` carries a `language.latent_reasoning` block (special-token ids, system prompt, sampling and latent-span settings of the reference engine) that the latent-reasoning runtime decodes with.
 
+The decode policy lives in the bundle so that it is self-describing: any runtime reproduces the reference engine's behavior (the defaults of its `hybrid_inference/run_batch.py`) without a second source of settings, and `llm-runner` can still override them at run time with `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, `--min-latent-steps`, `--max-latent-steps` and `--max-response-tokens` (landing in #1813).
+
+The system prompt in that block is copied verbatim from the reference implementation's `hybrid_agent/prompts.py` (Copyright (c) 2026 The HybridAgent Authors, MIT License); the full permission notice is in `hybridagent_latent_reasoning.py`.
+
 ## Run a Core AI Language Model
 
 Decoding a latent-reasoning bundle needs the latent-reasoning runtime (decoder, GPU engines and `llm-runner` support), which lands in a follow-up change. Until then the standard engines and the Foundation Models adapter refuse these bundles at load: their `main` graph takes the two latent inputs.

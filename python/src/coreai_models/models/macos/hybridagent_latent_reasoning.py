@@ -23,9 +23,13 @@ LATENT_CLOSE = "</latent>"
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 
-# Decode policy of the reference batch runner, `hybrid_inference/run_batch.py` defaults
+# Decode policy of the reference batch runner: the `hybrid_inference/run_batch.py` defaults
 # (togethercomputer/HybridAgent 1b41ceb), consumed by the Swift latent-reasoning runner. Every
 # field is written to metadata.json, so no Swift-side fallback decides a bundle's behavior.
+# The paper's evaluation (arXiv 2610.18861, App. H.3 "Inference Setups") uses the same
+# sampling but other limits: 16-256 latent steps per latent span, at most 10 tool calls per
+# trajectory, and a generation budget (text tokens plus latent steps) of 4,096 for math and
+# knowledge-intensive search tasks and 24,000 for challenging agentic reasoning tasks.
 HYBRID_AGENT_RUNTIME_DEFAULTS: dict[str, Any] = {
     "min_latent_steps": 4,
     "max_latent_steps": 200,
@@ -46,8 +50,30 @@ HYBRID_AGENT_RUNTIME_DEFAULTS: dict[str, Any] = {
 }
 
 # Copied verbatim from hybrid_agent/prompts.py (SYSTEM_PROMPT) of the HybridAgent
-# reference implementation, https://github.com/togethercomputer/HybridAgent
-# Copyright (c) 2026 The HybridAgent Authors. Licensed under the MIT License.
+# reference implementation, https://github.com/togethercomputer/HybridAgent (1b41ceb),
+# under its MIT license:
+#
+# MIT License
+#
+# Copyright (c) 2026 The HybridAgent Authors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 SYSTEM_PROMPT = r"""You are a helpful assistant that solves the given question step by step with the help of a wikipedia search tool and a python interpreter tool. Given a question, you first think about the reasoning process and then provide the final answer, invoking the search tool for factual information and the python interpreter tool for calculations whenever needed.
 
 Format:

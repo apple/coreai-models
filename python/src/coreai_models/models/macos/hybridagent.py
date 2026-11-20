@@ -20,14 +20,16 @@ previous step's ``latent_next`` with ``use_latent = 1`` and any valid ``input_id
 (ignored); token chunks (prompt, observations, decoded text) feed ``use_latent = 0``.
 """
 
+import inspect
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
-from huggingface_hub import snapshot_download
 from typing_extensions import Self, override
 
 from coreai_models._constants import MAIN_GRAPH_NAME
+from coreai_models.hub import BackendName, get_backend, resolve_download_id
 from coreai_models.models.base import EagerState, TraceSpec
 from coreai_models.models.macos.qwen3 import Qwen3ForCausalLM, Qwen3Model
 from coreai_models.primitives.macos.cache import KVCache
@@ -89,11 +91,12 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
 
     ``main`` outputs ``logits`` [1, q, vocab] (stock Qwen3 convention) and
     ``latent_next`` [1, q, hidden]: HybridLink applied to the final-norm hidden state at
-    every query position; the runtime feeds back the last row. A fixed ``[1, 1, hidden]``
-    slice of the dynamic-length hidden state would be cheaper on paper, but it makes the
-    Core AI encode of ``main`` wait for the GPU, so decode steps cannot be pipelined;
-    decode runs ``main`` at q = 1, where both shapes cost the same. ``prefill`` is the
-    stock id-only Qwen3 entrypoint.
+    every query position; the runtime feeds back the last row. The per-position shape
+    also matches the ``logits`` convention of one row per query position. A fixed
+    ``[1, 1, hidden]`` slice would be cheaper on paper, but Core AI's encode of a function
+    that returns a static-shape output next to a dynamic-shape one (here ``logits``) waits
+    for the GPU, so decode steps could not be pipelined; decode runs ``main`` at q = 1,
+    where both shapes cost the same. ``prefill`` is the stock id-only Qwen3 entrypoint.
     """
 
     # The prefill entrypoint drops `latent_in`/`use_latent`, which a flattened
@@ -119,17 +122,15 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
         self,
         input_ids: torch.Tensor,
         position_ids: torch.IntTensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
         latent_in: torch.Tensor | None = None,
         use_latent: torch.Tensor | None = None,
-        k_cache: torch.Tensor | None = None,
-        v_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        # latent_in/use_latent default to None only so the prefill trace can omit them
-        # (see export_prefill_input_names); the caches are always passed.
+        # latent_in/use_latent come after the caches, like `attn_mask`, and default to
+        # None only so the prefill trace can omit them (see export_prefill_input_names).
         if (latent_in is None) != (use_latent is None):
             raise ValueError("latent_in and use_latent must be passed together.")
-        if k_cache is None or v_cache is None:
-            raise ValueError("k_cache and v_cache are required.")
         cache = KVCache(k_cache, v_cache)
         h = self.model(input_ids, position_ids, cache, latent_in, use_latent)
         if self.prefill_mode:
@@ -163,7 +164,6 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
         self, config, target_dtype: torch.dtype, spec: TraceSpec
     ) -> dict[str, dict[str, torch.Tensor]]:
         inputs = super().build_reference_inputs(config, target_dtype, spec)[MAIN_GRAPH_NAME]
-        k_cache, v_cache = inputs.pop("k_cache"), inputs.pop("v_cache")
         return {
             MAIN_GRAPH_NAME: {
                 **inputs,
@@ -171,8 +171,6 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
                     spec.batch_size, 1, config.hidden_size, dtype=target_dtype
                 ),
                 USE_LATENT_NAME: torch.zeros(1, dtype=torch.int32),
-                "k_cache": k_cache,
-                "v_cache": v_cache,
             }
         }
 
@@ -189,11 +187,10 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
     def eager_step(self, input_ids: torch.Tensor, state: EagerState) -> torch.Tensor:
         """Token-mode logits ``[1, query_len, vocab]``, advancing ``state`` past them.
 
-        The caches go by keyword because ``forward`` takes ``latent_in``/``use_latent``
-        before them; omitting both runs the stock Qwen3 path.
+        Omitting ``latent_in``/``use_latent`` runs the stock Qwen3 path; ``latent_next``
+        is dropped.
         """
-        input_ids, position_ids, k_cache, v_cache = self.eager_forward_args(input_ids, state)
-        logits, _ = self(input_ids, position_ids, k_cache=k_cache, v_cache=v_cache)
+        logits, _ = self(*self.eager_forward_args(input_ids, state))
         state.offset += input_ids.shape[1]
         result: torch.Tensor = logits.reshape(1, input_ids.shape[1], -1)
         return result
@@ -202,16 +199,23 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
     # Weights
     # ------------------------------------------------------------------
 
-    def load_hybridlink(self, huggingface_model_id: str, target_dtype: torch.dtype) -> None:
-        """Load ``adapter.pt`` (the HybridLink state dict) from the HF checkpoint.
+    def load_hybridlink(
+        self,
+        huggingface_model_id: str,
+        target_dtype: torch.dtype,
+        backend: BackendName = "huggingface",
+    ) -> None:
+        """Load ``adapter.pt`` (the HybridLink state dict) from the checkpoint, through the
+        same hub ``backend`` as the backbone.
 
-        ``huggingface_model_id`` may also be a local checkpoint directory.
+        ``huggingface_model_id`` may also be a local checkpoint directory, read in place.
         """
         if Path(huggingface_model_id).is_dir():
             model_dir = huggingface_model_id
         else:
-            model_dir = snapshot_download(
-                huggingface_model_id, allow_patterns=[HYBRIDLINK_WEIGHTS_FILE]
+            model_dir = get_backend(backend).snapshot(
+                resolve_download_id(huggingface_model_id, backend),
+                allow_patterns=[HYBRIDLINK_WEIGHTS_FILE],
             )
         weights_path = Path(model_dir) / HYBRIDLINK_WEIGHTS_FILE
         if not weights_path.is_file():
@@ -222,50 +226,34 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
         state_dict = {k: v.to(target_dtype) for k, v in state_dict.items()}
         self.hybridlink.load_state_dict(state_dict, strict=True, assign=True)
 
+    # The loaders forward everything to the base signatures, so a parameter added there
+    # (as `backend` was) reaches the backbone load without touching this class.
+
     @override
     @classmethod
-    def from_hf(
-        cls,
-        huggingface_model_id: str,
-        max_context_length: int | None = None,
-        target_dtype: torch.dtype = torch.float16,
-        mmap_path: str | None = None,
-        num_layers: int | None = None,
-        disable_embedding_quantization: bool = False,
-        use_attention_mask: bool = False,
-    ) -> Self:
-        return cls.from_hf_memory_efficient(
-            huggingface_model_id,
-            max_context_length=max_context_length,
-            target_dtype=target_dtype,
-            mmap_path=mmap_path,
-            num_layers=num_layers,
-            use_attention_mask=use_attention_mask,
+    def from_hf(cls, huggingface_model_id_or_path: str, *args: Any, **kwargs: Any) -> Self:
+        """Loads through :meth:`from_hf_memory_efficient`: the base ``from_hf`` loads the
+        HF model's state dict strictly, and ``adapter.pt`` is not part of it."""
+        bound = inspect.signature(super().from_hf).bind(
+            huggingface_model_id_or_path, *args, **kwargs
         )
+        return cls.from_hf_memory_efficient(**bound.arguments)
 
     @override
     @classmethod
     def from_hf_memory_efficient(
-        cls,
-        huggingface_model_id: str,
-        max_context_length: int | None = None,
-        target_dtype: torch.dtype = torch.float16,
-        mmap_path: str | None = None,
-        num_layers: int | None = None,
-        hf_config_attr: str | None = None,
-        hf_state_dict_prefix: str = "",
-        disable_embedding_quantization: bool = False,
-        use_attention_mask: bool = False,
+        cls, huggingface_model_id_or_path: str, *args: Any, **kwargs: Any
     ) -> Self:
-        model = super().from_hf_memory_efficient(
-            huggingface_model_id,
-            max_context_length=max_context_length,
-            target_dtype=target_dtype,
-            mmap_path=mmap_path,
-            num_layers=num_layers,
-            hf_config_attr=hf_config_attr,
-            hf_state_dict_prefix=hf_state_dict_prefix,
-            use_attention_mask=use_attention_mask,
+        """The base loader for the backbone, then :meth:`load_hybridlink` with the same
+        ``target_dtype`` and ``backend``."""
+        model = super().from_hf_memory_efficient(huggingface_model_id_or_path, *args, **kwargs)
+        bound = inspect.signature(super().from_hf_memory_efficient).bind(
+            huggingface_model_id_or_path, *args, **kwargs
         )
-        model.load_hybridlink(huggingface_model_id, target_dtype)
+        bound.apply_defaults()
+        model.load_hybridlink(
+            huggingface_model_id_or_path,
+            bound.arguments["target_dtype"],
+            backend=bound.arguments["backend"],
+        )
         return model

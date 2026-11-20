@@ -126,7 +126,7 @@ LLM_PRESETS: list[ModelPreset] = [
         "macOS",
         "4bit",
         "float16",
-        32768,
+        32768,  # the checkpoint's max_position_embeddings (config.json)
         notes=(
             "Qwen3-8B + HybridLink latent adapter (input_ids-or-latent decoder with a "
             "latent_next output); the bundle declares language.latent_reasoning."

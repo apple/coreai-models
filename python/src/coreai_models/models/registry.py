@@ -116,7 +116,8 @@ class ModelEntry:
     drafter_model_id: str | None = None
     drafter_config: dict | None = None
     # Extra model-specific fields of metadata.json's ``language`` block, built at export
-    # time from ``(hf_model_id, hf_config)`` (e.g. HybridAgent's ``latent_reasoning``).
+    # time from ``(model_id_or_path, hf_config)`` (e.g. HybridAgent's ``latent_reasoning``);
+    # the first argument is resolved through the export backend (``hub.resolve_local``).
     language_metadata: Callable[[str, Any], dict[str, Any]] | None = None
 
 

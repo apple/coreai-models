@@ -560,9 +560,17 @@ async def _async_export_model(config: ExportConfig) -> str:
     resolved = resolve_model(config)
     entry, hf_config, model_type = resolved.entry, resolved.hf_config, resolved.model_type
     target_dtype, max_context_length = resolved.target_dtype, resolved.max_context_length
-    # Built before the long load/quantize/export so bad checkpoint data fails fast.
+    # Built before the long load/quantize/export so bad checkpoint data fails fast. Resolved
+    # like the bundled tokenizer, so the token ids come from the same source.
     extra_language = (
-        entry.language_metadata(config.hf_model_id, hf_config)
+        entry.language_metadata(
+            resolve_local(
+                config.hf_model_id,
+                config.backend,
+                [*SNAPSHOT_PATTERNS, "generation_config.json"],
+            ),
+            hf_config,
+        )
         if entry.language_metadata is not None
         else None
     )

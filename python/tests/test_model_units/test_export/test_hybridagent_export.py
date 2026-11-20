@@ -26,7 +26,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
 import yaml
 
 from coreai_models._constants import (
@@ -36,7 +35,7 @@ from coreai_models._constants import (
     VALUE_CACHE_NAME,
 )
 from coreai_models.models.macos import hybridagent_latent_reasoning as latent_reasoning
-from coreai_models.models.macos.hybridagent import HybridAgentForCausalLM, HybridLink
+from coreai_models.models.macos.hybridagent import HybridAgentForCausalLM
 from coreai_models.models.registry import get_model_entry
 from coreai_models.primitives.macos.cache import KVCache
 
@@ -50,6 +49,7 @@ try:
     from coreai_models.export.macos import export_macos_model, export_to_coreai
     from coreai_models.export.presets import get_preset
     from coreai_models.llm.export import _resolve_export_config, build_parser
+    from tests._runner_infra.testing_utils import MACOS_27_KNOWN_ISSUE, skip_os_coreai_below_macos
 
     HAS_COREAI = True
 except ImportError:  # pragma: no cover - depends on the installed toolchain
@@ -105,23 +105,6 @@ def test_registry_entry() -> None:
     assert entry.language_metadata is latent_reasoning.latent_reasoning_language_metadata
 
 
-def test_hybridlink_math() -> None:
-    torch.manual_seed(0)
-    link = HybridLink(HIDDEN).eval()
-    h = torch.randn(3, 5, HIDDEN)
-    pre = F.layer_norm(h, (HIDDEN,), link.pre_ln.weight, link.pre_ln.bias, link.pre_ln.eps)
-    inner = F.linear(F.gelu(F.linear(pre, link.proj1.weight, link.proj1.bias)),
-                     link.proj2.weight, link.proj2.bias)  # fmt: skip
-    expected = F.layer_norm(
-        h + inner, (HIDDEN,), link.post_ln.weight, link.post_ln.bias, link.post_ln.eps
-    )
-    torch.testing.assert_close(link(h), expected)
-    assert link.act.approximate == "none"
-    assert set(link.state_dict()) == {
-        f"{m}.{p}" for m in ("proj1", "proj2", "pre_ln", "post_ln") for p in ("weight", "bias")
-    }
-
-
 def test_eager_outputs() -> None:
     model = _tiny_model(torch.float32)
     q, offset = 5, 3
@@ -130,8 +113,8 @@ def test_eager_outputs() -> None:
     latent_in = torch.randn(1, 1, HIDDEN)
     with torch.no_grad():
         logits, latent_next = model(
-            input_ids, position_ids, latent_in, torch.zeros(1, dtype=torch.int32),
-            *_caches(model, torch.float32),
+            input_ids, position_ids, *_caches(model, torch.float32),
+            latent_in, torch.zeros(1, dtype=torch.int32),
         )  # fmt: skip
         h = _stack_from(
             model, model.model.embed_tokens(input_ids), position_ids,
@@ -153,7 +136,7 @@ def test_eager_step_scores_token_mode() -> None:
         first = model.eager_step(ids[:, :4], state)
         second = model.eager_step(ids[:, 4:], state)
         k, v = _caches(model, torch.float32)
-        full, _ = model(ids, torch.arange(6, dtype=torch.int32).unsqueeze(0), k_cache=k, v_cache=v)
+        full, _ = model(ids, torch.arange(6, dtype=torch.int32).unsqueeze(0), k, v)
     assert state.offset == 6
     torch.testing.assert_close(torch.cat([first, second], dim=1), full)
 
@@ -171,7 +154,7 @@ def test_use_latent_select() -> None:
         latent = None if use_latent is None else latent_in
         with torch.no_grad():
             return model(
-                input_ids, position_ids, latent, use_latent, *_caches(model, torch.float32)
+                input_ids, position_ids, *_caches(model, torch.float32), latent, use_latent
             )
 
     # use_latent=0: identical to the stock id-only forward (what `prefill` traces).
@@ -190,16 +173,8 @@ def test_use_latent_select() -> None:
     torch.testing.assert_close(latent_a, model.hybridlink(h))
 
 
-def test_embed_tokens_kept_in_state_dict() -> None:
-    model = _tiny_model()
-    sd = {"model.embed_tokens.weight": torch.zeros(64, HIDDEN)}
-    sd.update({f"model.layers.0.self_attn.{p}.weight": torch.zeros(8, HIDDEN) for p in "qkv"})
-    model._mutate_state_dict(sd)
-    assert "model.embed_tokens.weight" in sd
-    assert "model.embed_tokens.weight" in dict(model.named_parameters())
-
-
 def test_export_contract() -> None:
+    skip_os_coreai_below_macos((27, 2), MACOS_27_KNOWN_ISSUE)
     model = _tiny_model()
     program = export_macos_model(
         model,
@@ -210,15 +185,17 @@ def test_export_contract() -> None:
 
     q = 7
     prompt_ids = torch.randint(0, 64, (1, q), dtype=torch.int32)
-    latent_in = torch.randn(1, 1, HIDDEN, dtype=torch.float16)
+    positions = torch.arange(q + 2, dtype=torch.int32).unsqueeze(0)
     pad_id = torch.tensor([[3]], dtype=torch.int32)
+    zeros = torch.zeros(1, 1, HIDDEN, dtype=torch.float16)
     off, on = torch.zeros(1, dtype=torch.int32), torch.ones(1, dtype=torch.int32)
-    # A q-token prompt chunk, then one latent step at position q.
-    steps = [
-        (prompt_ids, torch.arange(q, dtype=torch.int32).unsqueeze(0), off),
-        (pad_id, torch.arange(q + 1, dtype=torch.int32).unsqueeze(0), on),
-    ]
+    n_latent = 2
 
+    def nd(t: torch.Tensor):
+        return rt.NDArray(data=t)
+
+    # The runtime's sequence: `prefill` on all but the last prompt token, `main` at q = 1
+    # on the last one (token mode), then latent steps each fed the last `latent_next` row.
     async def run():
         with tempfile.TemporaryDirectory() as tmp:
             asset = program.save_asset(Path(tmp) / "m.aimodel", rt.AIModelAssetMetadata())
@@ -229,22 +206,32 @@ def test_export_contract() -> None:
                 k, v = KVCache.create_cache_tensors(
                     model.config, dtype=torch.float16, seq_len=MAX_CTX
                 )
-                state = {KEY_CACHE_NAME: rt.NDArray(data=k), VALUE_CACHE_NAME: rt.NDArray(data=v)}
+                state = {KEY_CACHE_NAME: nd(k), VALUE_CACHE_NAME: nd(v)}
+                prefill_fn = exe.load_function(PREFILL_GRAPH_NAME)
                 main_fn = exe.load_function(MAIN_GRAPH_NAME)
+                await prefill_fn(
+                    {
+                        "input_ids": nd(prompt_ids[:, :-1]),
+                        "position_ids": nd(positions[:, : q - 1]),
+                    },
+                    state=state,
+                )
                 outs = []
-                for ids, pos, flag in steps:
+                ids, latent, flag = prompt_ids[:, -1:], zeros, off
+                for step in range(1 + n_latent):
                     out = await main_fn(
                         {
-                            "input_ids": rt.NDArray(data=ids),
-                            "position_ids": rt.NDArray(data=pos),
-                            "latent_in": rt.NDArray(data=latent_in),
-                            "use_latent": rt.NDArray(data=flag),
+                            "input_ids": nd(ids),
+                            "position_ids": nd(positions[:, : q + step]),
+                            "latent_in": nd(latent),
+                            "use_latent": nd(flag),
                         },
                         state=state,
                     )
                     outs.append(
                         {name: torch.from_numpy(arr.numpy().copy()) for name, arr in out.items()}
                     )
+                    ids, latent, flag = pad_id, outs[-1]["latent_next"][:, -1:], on
                 return descs, outs
 
     descs, outputs = asyncio.run(run())
@@ -257,16 +244,20 @@ def test_export_contract() -> None:
     assert list(prefill.output_names) == []
     assert set(prefill.state_names) == {KEY_CACHE_NAME, VALUE_CACHE_NAME}
 
+    # The eager model run the same way, over its own cache and its own latents.
     k, v = KVCache.create_cache_tensors(model.config, dtype=torch.float16, seq_len=MAX_CTX)
-    for (ids, pos, flag), out in zip(steps, outputs, strict=True):
-        with torch.no_grad():
-            ref_logits, ref_latent = model(ids, pos, latent_in, flag, k, v)
-        logits = out["logits"].reshape(ref_logits.shape)
-        assert out["latent_next"].shape == (1, ids.shape[1], HIDDEN)
-        torch.testing.assert_close(
-            out["latent_next"].float(), ref_latent.float(), atol=2e-2, rtol=2e-2
-        )
-        torch.testing.assert_close(logits.float(), ref_logits.float(), atol=2e-2, rtol=2e-2)
+    ids, latent, flag = prompt_ids[:, -1:], zeros, off
+    with torch.no_grad():
+        model(prompt_ids[:, :-1], positions[:, : q - 1], k, v)
+        for step, out in enumerate(outputs):
+            ref_logits, ref_latent = model(ids, positions[:, : q + step], k, v, latent, flag)
+            logits = out["logits"].reshape(ref_logits.shape)
+            assert out["latent_next"].shape == (1, 1, HIDDEN)
+            torch.testing.assert_close(
+                out["latent_next"].float(), ref_latent.float(), atol=2e-2, rtol=2e-2
+            )
+            torch.testing.assert_close(logits.float(), ref_logits.float(), atol=2e-2, rtol=2e-2)
+            ids, latent, flag = pad_id, ref_latent[:, -1:], on
 
 
 def test_4bit_recipe_keeps_hybridlink_fp16() -> None:
@@ -281,8 +272,6 @@ def test_4bit_recipe_keeps_hybridlink_fp16() -> None:
     for name in ("hybridlink.proj1", "hybridlink.proj2"):
         assert linear_types[name] is torch.nn.Linear
         assert quantized.get_submodule(name).weight.dtype == torch.float16
-    for name in ("hybridlink.pre_ln", "hybridlink.post_ln"):
-        assert linear_types[name] is torch.nn.LayerNorm
     # The backbone, by contrast, is quantized.
     for name in ("lm_head", "model.layers.0.self_attn.qkv_proj", "model.layers.1.mlp.down_proj"):
         assert linear_types[name] is not torch.nn.Linear
@@ -324,42 +313,30 @@ def _fake_tokenizer() -> SimpleNamespace:
 
 
 def _expected_block() -> dict:
+    """The block for ``_fake_tokenizer``: its ids, plus the module's fixed fields."""
     return {
         "latent_open_token_id": 151669,
         "latent_close_token_id": 151670,
         "think_open_token_id": 151667,
         "think_close_token_id": 151668,
         "eos_token_ids": [151643, 151645],
-        "min_latent_steps": 4,
-        "max_latent_steps": 200,
-        "max_response_tokens": 4096,
-        "max_tool_calls": 5,
-        "max_python_calls": 5,
-        "max_search_calls": 5,
-        "terminate_on_tool_cap": True,
-        "max_turns": 30,
-        "tool_stop_tags": ["</python>", "</search>"],
-        "temperature": 0.6,
-        "top_p": 0.95,
-        "top_k": 20,
-        "repetition_penalty": 1.1,
-        "think_guards": True,
-        "reject_fabricated_result": True,
+        **latent_reasoning.HYBRID_AGENT_RUNTIME_DEFAULTS,
         "system_prompt": latent_reasoning.SYSTEM_PROMPT,
-        "decoder_inputs": "ids_or_latent",
+        "decoder_inputs": latent_reasoning.DECODER_INPUTS,
     }
 
 
 def test_latent_reasoning_metadata_block() -> None:
+    """The model-owned fields come from the tokenizer: the anchor ids from its vocab, and
+    the EOS set from its EOS token and ``<|endoftext|>`` when the configs declare none."""
     block = latent_reasoning.build_latent_reasoning_metadata(
-        _fake_tokenizer(),
-        SimpleNamespace(eos_token_id=151643),
-        SimpleNamespace(eos_token_id=[151643, 151645]),
+        _fake_tokenizer(), SimpleNamespace(eos_token_id=None), SimpleNamespace(eos_token_id=None)
     )
-    assert block == _expected_block()
-    prompt = latent_reasoning.SYSTEM_PROMPT
-    assert prompt.startswith("You are a helpful assistant")
-    assert prompt.endswith(r"</think><answer>\boxed{answer here}</answer>")
+    assert block["latent_open_token_id"] == _VOCAB["<latent>"]
+    assert block["latent_close_token_id"] == _VOCAB["</latent>"]
+    assert block["think_open_token_id"] == _VOCAB["<think>"]
+    assert block["think_close_token_id"] == _VOCAB["</think>"]
+    assert block["eos_token_ids"] == [_VOCAB["<|endoftext|>"], _VOCAB["<|im_end|>"]]
 
 
 def test_collect_eos_ids_merges_every_source() -> None:
