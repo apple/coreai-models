@@ -374,6 +374,9 @@ let package = Package(
             ],
             path: "swift/Tests/LanguageModelsTests",
             resources: [
+                .copy("Resources/ByteLevelEmojiTokenizer"),
+                .copy("Resources/GraphemeByteFallbackTokenizer"),
+                .copy("Resources/MetaspaceByteFallbackTokenizer"),
                 .copy("Resources/MinimalTokenizer"),
                 .copy("Resources/QwenSplitTokenizer"),
                 .copy("Resources/hybridagent_latent_reasoning.json"),
