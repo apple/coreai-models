@@ -201,6 +201,20 @@ class TestPhi3ForCausalLM:
         assert key in sd
         assert sd[key].shape == (2 * intermediate, hidden)
 
+    @pytest.mark.parametrize("make_config", [_phi4_mini_config, _phi35_mini_config])
+    def test_fused_qkv_proj_loads_directly(self, make_config):
+        """HF qkv_proj loads as one fused weight for GQA (Phi-4-mini) and MHA (Phi-3.5) alike."""
+        config = make_config(num_hidden_layers=1)
+        hf_sd = HFPhi3ForCausalLM(config).state_dict()
+        our_model = Phi3ForCausalLM(config, model_device="cpu")
+
+        sd = dict(hf_sd)
+        our_model._mutate_state_dict(sd)
+        key = "model.layers.0.self_attn.qkv_proj.weight"
+        assert torch.equal(sd[key], hf_sd[key])
+        assert not any(f".{p}_proj." in k for k in sd for p in ("q", "k", "v"))
+        assert our_model.state_dict()[key].shape == hf_sd[key].shape
+
     def test_tie_word_embeddings(self):
         """When tie_word_embeddings=True, lm_head shares embedding weights."""
         config = _phi35_mini_config(tie_word_embeddings=True)
