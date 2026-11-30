@@ -91,6 +91,8 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
     /// Unlike TopP, it does not require sorting — it operates as a simple threshold in logit space.
     public let minP: Double?
 
+    // MARK: Penalties and logit bias
+
     /// Repetition penalty factor applied to tokens that appear in the generation history.
     ///
     /// - **nil** or **1.0**: No penalty (disabled)
@@ -110,6 +112,36 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
     /// - **64**: Only penalize tokens from the last 64 steps
     /// - **256**: Moderate window
     public let repetitionPenaltyWindow: Int?
+
+    /// Additive penalty scaled by how many times a token has appeared in the recent history.
+    ///
+    /// - **nil** or **0**: No penalty (disabled)
+    /// - **positive**: Discourages repetition; applied as `logit -= frequencyPenalty * count`
+    /// - **negative**: Encourages repetition
+    ///
+    /// Valid range is [-2, 2]. Unlike `repetitionPenalty` (multiplicative, count-agnostic),
+    /// this is additive and scales with occurrence count.
+    public let frequencyPenalty: Double?
+
+    /// Additive penalty applied once to any token that has appeared in the recent history.
+    ///
+    /// - **nil** or **0**: No penalty (disabled)
+    /// - **positive**: Discourages reusing tokens already seen; applied as `logit -= presencePenalty`
+    /// - **negative**: Encourages reuse
+    ///
+    /// Valid range is [-2, 2]. Independent of how many times the token appeared.
+    public let presencePenalty: Double?
+
+    /// Fixed additive bias per token id, applied to the logits before sampling.
+    ///
+    /// - **nil**: No bias
+    /// - Keyed by token id; each entry adds `bias` to that token's logit (`logit += bias`)
+    ///
+    /// Typical values are in [-100, 100]; large magnitudes effectively force or ban a token.
+    /// This is a static, request-level vector — it does not depend on generation history.
+    public let logitBias: [Int32: Float]?
+
+    // MARK: Execution options
 
     /// A boolean flag that requests the sampling operation be combined
     /// with logit inference.
@@ -174,6 +206,9 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
     ///   - repetitionPenaltyWindow: Optional window size. Must be > 0 if set.
     ///   - combined: Whether to combine sampling with logit inference. Defaults to true.
     ///   - seed: Optional seed for reproducible sampling. Defaults to nil (system generator).
+    ///   - frequencyPenalty: Optional additive count-scaled penalty. Must be in [-2, 2] if set.
+    ///   - presencePenalty: Optional additive presence penalty. Must be in [-2, 2] if set.
+    ///   - logitBias: Optional per-token-id additive bias applied before sampling.
     ///   - backend: The sampler implementation. Defaults to `.default`. `.bnns` can't be combined
     ///     with `seed`.
     public init(
@@ -185,10 +220,14 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
         repetitionPenaltyWindow: Int? = nil,
         combined: Bool = true,
         seed: UInt64? = nil,
+        frequencyPenalty: Double? = nil,
+        presencePenalty: Double? = nil,
+        logitBias: [Int32: Float]? = nil,
         backend: Backend = .default
     ) {
         if let error = Self.parameterError(
-            temperature, topK, topP, minP, repetitionPenalty, repetitionPenaltyWindow, seed: seed,
+            temperature, topK, topP, minP, repetitionPenalty, repetitionPenaltyWindow,
+            frequencyPenalty: frequencyPenalty, presencePenalty: presencePenalty, seed: seed,
             backend: backend)
         {
             preconditionFailure(error.message(naming: error.parameter.rawValue))
@@ -202,6 +241,9 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
         self.repetitionPenaltyWindow = repetitionPenaltyWindow
         self.combined = combined
         self.seed = seed
+        self.frequencyPenalty = frequencyPenalty
+        self.presencePenalty = presencePenalty
+        self.logitBias = logitBias
         self.backend = backend
     }
 
@@ -213,6 +255,8 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
         _ minP: Double? = nil,
         _ repetitionPenalty: Double? = nil,
         _ repetitionPenaltyWindow: Int? = nil,
+        frequencyPenalty: Double? = nil,
+        presencePenalty: Double? = nil,
         seed: UInt64? = nil,
         backend: Backend = .default
     ) -> SamplingParameterError? {
@@ -236,6 +280,14 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
         if let repetitionPenaltyWindow, !(repetitionPenaltyWindow > 0) {
             return SamplingParameterError(
                 parameter: .repetitionPenaltyWindow, requirement: "> 0", value: "\(repetitionPenaltyWindow)")
+        }
+        if let frequencyPenalty, !(frequencyPenalty >= -2 && frequencyPenalty <= 2) {
+            return SamplingParameterError(
+                parameter: .frequencyPenalty, requirement: "in [-2, 2]", value: "\(frequencyPenalty)")
+        }
+        if let presencePenalty, !(presencePenalty >= -2 && presencePenalty <= 2) {
+            return SamplingParameterError(
+                parameter: .presencePenalty, requirement: "in [-2, 2]", value: "\(presencePenalty)")
         }
         // BNNSGraphSampler walks tokens in token-id order, so it can't reproduce seeded output.
         if seed != nil, backend == .bnns {
@@ -279,6 +331,22 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
     public var needsRepetitionPenalty: Bool {
         guard let penalty = repetitionPenalty else { return false }
         return penalty > 1.0
+    }
+
+    /// Whether an additive frequency or presence penalty is active.
+    public var needsAdditivePenalty: Bool {
+        (frequencyPenalty ?? 0) != 0 || (presencePenalty ?? 0) != 0
+    }
+
+    /// Whether a per-token logit bias is active.
+    public var needsLogitBias: Bool {
+        guard let bias = logitBias else { return false }
+        return !bias.isEmpty
+    }
+
+    /// Whether any logit modification beyond the multiplicative repetition penalty is active.
+    public var needsAdditiveLogitProcessing: Bool {
+        needsAdditivePenalty || needsLogitBias
     }
 
     /// Validates the configuration and returns warnings for potentially suboptimal settings.
@@ -353,8 +421,10 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
     ///
     /// - Returns: A new configuration with redundant settings removed.
     public func normalized() -> SamplingConfiguration {
-        // topK=1 with temperature>0 is equivalent to greedy — promote it
-        if let k = topK, k == 1, temperature > 0 {
+        // topK=1 with temperature>0 is equivalent to greedy — promote it, unless additive
+        // logit processing (frequency/presence penalty or logit bias) is configured, since the
+        // bare .greedy configuration would drop those fields.
+        if let k = topK, k == 1, temperature > 0, !needsAdditiveLogitProcessing {
             CLILogger.log(
                 "⚠️ SamplingConfiguration: topK=1 normalized to greedy (temperature=0)",
                 component: "Sampling")
@@ -386,6 +456,9 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
             repetitionPenaltyWindow: repetitionPenaltyWindow,
             combined: combined,
             seed: seed,
+            frequencyPenalty: frequencyPenalty,
+            presencePenalty: presencePenalty,
+            logitBias: logitBias,
             backend: backend
         )
     }
@@ -394,7 +467,8 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
 /// An out-of-range `SamplingConfiguration` parameter, from `SamplingConfiguration.parameterError`.
 package struct SamplingParameterError: Error, Equatable, Sendable {
     package enum Parameter: String, Sendable {
-        case temperature, topK, topP, minP, repetitionPenalty, repetitionPenaltyWindow, backend
+        case temperature, topK, topP, minP, repetitionPenalty, repetitionPenaltyWindow
+        case frequencyPenalty, presencePenalty, backend
     }
 
     package let parameter: Parameter
@@ -426,6 +500,11 @@ extension SamplingConfiguration {
             !needsRepetitionPenalty,
             "Use cpuSampler(from:tokenHistory:) when repetition penalty is configured"
         )
+        // Frequency/presence penalties require token history; the logit bias does not, so it is
+        // still honored on this history-free path.
+        if needsLogitBias {
+            AdditivePenaltyProcessor.applyLogitBias(to: &logits, logitBias: logitBias!)
+        }
         return sampleToken(from: &logits, step: step)
     }
 
@@ -458,6 +537,17 @@ extension SamplingConfiguration {
                 to: &logits,
                 recentTokenIds: recentTokens,
                 penalty: Float(repetitionPenalty!)
+            )
+        }
+        if needsAdditiveLogitProcessing {
+            let window = repetitionPenaltyWindow.map { min($0, tokenHistory.count) } ?? tokenHistory.count
+            let recentTokens = tokenHistory.suffix(window)
+            AdditivePenaltyProcessor.apply(
+                to: &logits,
+                recentTokenIds: recentTokens,
+                frequencyPenalty: frequencyPenalty ?? 0,
+                presencePenalty: presencePenalty ?? 0,
+                logitBias: logitBias
             )
         }
         return sampleToken(from: &logits, step: step)
