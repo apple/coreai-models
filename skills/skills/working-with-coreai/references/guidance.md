@@ -68,4 +68,4 @@ If you override the default and set a preferred compute unit explicitly, align t
 | Neural Engine | Static shapes, palettized weights (not linear per-block quantization), optimized for energy efficiency |
 | GPU | Linear quantization, no chunked dynamic shapes, optimized to scale with available compute |
 
-Whichever unit you pin, compare the compressed model's output against an fp32 reference on that unit. A per-block quantized `Linear` has been reported to return wrong values on the GPU as well as the Neural Engine on macOS (see [issue #279](https://github.com/apple/coreai-models/issues/279)), and the runtime gives no warning.
+Whichever unit you pin, compare the compressed model's output against an fp32 reference on that unit. Per-block quantization is wrong on the Neural Engine; it has also been reported wrong on macOS with the GPU preferred, which is still under investigation (see [issue #279](https://github.com/apple/coreai-models/issues/279)). The runtime gives no warning in either case.
