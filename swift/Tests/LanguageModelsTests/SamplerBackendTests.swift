@@ -80,6 +80,24 @@ struct SamplerBackendTests {
         }
     }
 
+    @Test("The bnns backend samples after the logit bias and additive penalties")
+    func bnnsHonorsAdditiveProcessing() {
+        // Token 3 leads token 5 by 2; at temperature 0.1 that is a 20-nat margin either way.
+        var row = [LogitsScalarType](repeating: -20, count: 1000)
+        row[3] = 10
+        row[5] = 8
+        let biased = SamplingConfiguration(temperature: 0.1, topK: 40, logitBias: [5: 4], backend: .bnns)
+        let penalized = SamplingConfiguration(temperature: 0.1, topK: 40, frequencyPenalty: 2, backend: .bnns)
+        for _ in 0..<16 {
+            var a = row
+            var b = row
+            var c = row
+            #expect(biased.cpuSampler(from: &a) == 5)
+            #expect(biased.cpuSampler(from: &b, tokenHistory: [Int32]()) == 5)
+            #expect(penalized.cpuSampler(from: &c, tokenHistory: [3, 3] as [Int32]) == 5)
+        }
+    }
+
     @Test(
         "The pipelined engine rejects an explicit CPU backend",
         arguments: [SamplingConfiguration.Backend.reference, .bnns])
