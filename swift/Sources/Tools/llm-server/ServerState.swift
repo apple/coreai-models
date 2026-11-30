@@ -525,6 +525,7 @@ extension SamplingParameterError.Parameter {
         case .repetitionPenaltyWindow: "repetition_penalty_window"
         case .frequencyPenalty: "frequency_penalty"
         case .presencePenalty: "presence_penalty"
+        case .backend: "sampler"
         }
     }
 }
