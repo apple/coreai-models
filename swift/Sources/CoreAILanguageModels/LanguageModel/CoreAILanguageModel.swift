@@ -561,7 +561,7 @@ public struct CoreAILanguageModel: LanguageModel {
                 inferenceEngine: engine,
                 samplingConfiguration: samplingConfig,
                 options: InferenceOptions(maxTokens: maxTokens),
-                stopSequences: stopSequences
+                decoderOptions: DecoderOptions(stopSequences: stopSequences)
             )
 
             // Bridge AsyncThrowingStream -> LanguageModelExecutorGenerationChannel
@@ -799,7 +799,7 @@ public struct CoreAILanguageModel: LanguageModel {
             base: SamplingConfiguration
         ) -> SamplingConfiguration {
             if let temperature = options.temperature {
-                return SamplingConfiguration(temperature: temperature)
+                return SamplingConfiguration(temperature: temperature, backend: base.backend)
             }
             return base
         }

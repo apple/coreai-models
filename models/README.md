@@ -374,3 +374,9 @@ States the map leaves out keep their inferred kind. Only `kv_cache` states may h
 ## Compiling models
 
 Models can optionally be ahead-of-time compiled. Run `xcrun coreai-build compile --help` for usage. If you compile a model, replace the corresponding asset in the bundle directory and update `metadata.json` to reference the new filename.
+
+The iOS LLM exports prefer the Neural Engine. Pass that preference when you compile them (without it, they run on the GPU, several times slower):
+
+```bash
+xcrun coreai-build compile <bundle>/<name>.aimodel --platform macOS --architecture <arch> --preferred-compute neural-engine
+```
