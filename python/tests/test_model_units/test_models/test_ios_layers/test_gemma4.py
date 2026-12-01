@@ -1040,7 +1040,8 @@ def test_geglu_mlp_puts_tokens_in_the_conv_width():
         reference = mlp.down_proj(mlp.up_proj(xb) * gate).reshape(1, seq, 1, dim)
 
     assert shapes[0] == (1, dim, 1, seq)
-    assert torch.equal(out, reference)
+    # Same values in a different layout; the conv backend may sum in a different order.
+    torch.testing.assert_close(out, reference, rtol=1e-3, atol=1e-3)
 
 
 def test_activation_scales_quantize_only_projection_inputs():
