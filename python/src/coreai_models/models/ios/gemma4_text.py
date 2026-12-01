@@ -170,16 +170,17 @@ def _quantize_activation(x: torch.Tensor, scale: float) -> torch.Tensor:
     """Static symmetric INT8 quantize-dequantize of an activation, as the QAT checkpoints were
     trained with (``transformers.integrations.gemma_quant.apply_srq``): ``x`` is rounded to the
     nearest multiple of ``scale`` within ``[-128, 127]`` steps. A ``scale`` of 0 means the layer
-    is uncalibrated and leaves ``x`` unchanged, adding nothing to the graph.
+    is uncalibrated and leaves ``x`` unchanged, adding nothing to the graph; so does a nonzero
+    ``scale`` that rounds to 0 in ``x``'s dtype.
 
     Written as CoreAI's native ``quantize``/``dequantize`` pair, which the converter keeps as
     real INT8 quantization ops; a generic ``round`` would not stay on the static-shape engine.
     """
-    if not scale:
-        return x
     # The scale in the activation's dtype, as the checkpoint applies it: rounding is decided at
     # the boundaries, so the scale's own precision matters.
     scale_t = torch.tensor(scale, dtype=x.dtype)
+    if scale_t.item() == 0:
+        return x
     q = torch.ops.coreai.quantize(x, scale_t, torch.int8)
     return torch.ops.coreai.dequantize(q, scale_t, input_dtype=torch.int8, output_dtype=x.dtype)
 

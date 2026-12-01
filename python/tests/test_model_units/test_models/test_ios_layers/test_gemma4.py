@@ -994,6 +994,27 @@ def test_native_quant_conv1x1_activation_quant_matches_hf_srq():
     assert not torch.allclose(mod(x), plain)
 
 
+def test_activation_scale_that_rounds_to_zero_leaves_the_input_unquantized():
+    """A nonzero scale that rounds to 0 in the activation's float16 dtype adds no
+    quantize/dequantize, the same as a 0 (uncalibrated) scale, instead of dividing by zero."""
+    assert torch.tensor(1e-9, dtype=torch.float16).item() == 0
+    conv = NativeQuantConv1x1(4, 4, nbits=4).half().eval()
+    x = torch.randn(1, 4, 1, 3, dtype=torch.float16)
+    conv.input_activation_scale = conv.output_activation_scale = 0.0
+    with torch.no_grad():
+        plain = conv(x)
+        conv.input_activation_scale = conv.output_activation_scale = 1e-9
+        assert torch.equal(conv(x), plain)
+        assert torch.isfinite(conv(x)).all()
+
+    ops = {
+        str(node.target)
+        for node in torch.export.export(conv, (x,)).graph.nodes
+        if node.op == "call_function"
+    }
+    assert "coreai.quantize.default" not in ops
+
+
 def test_geglu_mlp_puts_tokens_in_the_conv_width():
     """The MLP runs its 1x1 convs with the tokens in their width, (B, D, 1, S), and computes
     exactly what the per-token batch layout, (B*S, D, 1, 1), computes, activation quantization
