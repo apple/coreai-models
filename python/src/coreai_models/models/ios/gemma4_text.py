@@ -154,14 +154,14 @@ class RMSNormNoScale(nn.Module):
 def _rms_norm(config, dim: int, eps: float) -> nn.Module:
     """RMSNorm over the last axis. Native-quantized (QAT) checkpoints use the float16-overflow-safe
     max-abs form: their activations exceed the ~256 magnitude past which squaring overflows."""
-    if getattr(config, "native_quantized", False):
+    if _uses_native_quantization(config):
         return MaxAbsRMSNorm(dim, eps=eps)
     return RMSNorm(dim, eps=eps)
 
 
 def _rms_norm_no_scale(config, eps: float) -> nn.Module:
     """``_rms_norm`` without a learnable scale."""
-    if getattr(config, "native_quantized", False):
+    if _uses_native_quantization(config):
         return MaxAbsRMSNormNoScale(eps=eps)
     return RMSNormNoScale(eps=eps)
 
@@ -1564,13 +1564,13 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
                 # The untied `lm_head` sits outside the `model.language_model.` prefix.
                 text_sd[k] = v
 
-        # The checkpoint's static INT8 activation scales, by text-model module name (see
+        # The checkpoint's static INT8 activation scales, by this model's module name (see
         # `_quantize_activation`); applied to the matching native modules once they are loaded.
         activation_scales = (
             {
-                name[len(hf_prefix) :]: (
-                    float(module.input_activation_scale),
-                    float(module.output_activation_scale),
+                _native_module_name(name, hf_prefix): (
+                    float(module.input_activation_scale.detach()),
+                    float(module.output_activation_scale.detach()),
                 )
                 for name, module in modules_by_name.items()
                 if isinstance(module, QuantizedLinear) and name.startswith(hf_prefix)
@@ -1735,7 +1735,8 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
 
     def _apply_activation_scales(self, scales: dict[str, tuple[float, float]]) -> None:
         """Set each native quantized projection's static input activation scale from ``scales``,
-        keyed by text-model module name (``layers.<i>.self_attn.q_proj`` and so on). Layers
+        keyed by this model's module name (``extend.model.layers.<i>.self_attn.q_proj`` and so
+        on, see ``_native_module_name``). Layers
         this model does not build (the shared-KV layers' ``k_proj``/``v_proj``) are skipped.
 
         Only each projection's input is quantized; the checkpoint's output scales are not
@@ -1743,14 +1744,12 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
         MLP's GELU, for one), which keeps the Neural Engine compiler from fusing the input
         quantize into an integer convolution, and the next projection quantizes its own input
         anyway. ``lm_head`` is not a 1x1-conv projection and keeps a float input."""
-        root = "extend.model."
         applied = 0
+        skipped = 0
         for name, module in self.named_modules():
-            if not name.startswith(root) or not isinstance(
-                module, (NativeQuantConv1x1, NativeLutQuantConv1x1)
-            ):
+            if not isinstance(module, (NativeQuantConv1x1, NativeLutQuantConv1x1)):
                 continue
-            entry = scales.get(name[len(root) :])
+            entry = scales.get(name)
             if entry is None:
                 raise ValueError(f"No activation scales in the checkpoint for {name}")
             input_scale, _ = entry
@@ -1761,8 +1760,12 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
                 # engine. Left unquantized until the compiler handles it.
                 input_scale = 0.0
             module.input_activation_scale, module.output_activation_scale = input_scale, 0.0
-            applied += 1
-        logger.info(f"Applied static INT8 activation quantization to {applied} projections.")
+            applied += input_scale != 0
+            skipped += name.endswith(".self_attn.o_proj")
+        logger.info(
+            f"Static INT8 input activation quantization on {applied} projections "
+            f"({skipped} o_proj inputs left in float16)."
+        )
 
     def _mutate_native_quantized_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
         """``_mutate_state_dict``'s native-quantized counterpart.

@@ -1068,7 +1068,7 @@ def test_activation_scales_quantize_only_projection_inputs():
 
     names = ["layers.0.mlp.gate_proj", "layers.0.mlp.down_proj", "layers.0.self_attn.o_proj"]
     root = tree([f"extend.model.{n}" for n in names])
-    scales = {n: (0.02 + i * 0.01, 0.5) for i, n in enumerate(names)}
+    scales = {f"extend.model.{n}": (0.02 + i * 0.01, 0.5) for i, n in enumerate(names)}
     Gemma4ForCausalLMForiOS._apply_activation_scales(root, scales)
 
     modules = dict(root.named_modules())
