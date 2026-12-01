@@ -16,6 +16,15 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     public let topP: Double?
     public let topK: Int?
     public let seed: UInt64?
+    /// Additive penalty scaled by how often a token has already appeared (range [-2, 2]).
+    /// Applied as `logit -= frequencyPenalty * count`.
+    public let frequencyPenalty: Double?
+    /// Additive penalty applied once if a token has appeared at all (range [-2, 2]).
+    /// Applied as `logit -= presencePenalty` for any seen token.
+    public let presencePenalty: Double?
+    /// Per-token logit bias keyed by token-ID string → bias value (range [-100, 100]).
+    /// Applied as `logit += bias` before sampling.
+    public let logitBias: [String: Double]?
     public let stream: Bool?
     public let stop: [String]?
     public let responseFormat: ResponseFormat?
@@ -26,6 +35,9 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// Reasoning-effort control, OpenAI-compatible. Canonical values are none, low, medium, high;
     /// other values pass through to the model's chat template.
     public let reasoningEffort: String?
+    /// Return the prompt's token IDs and each choice's generated token IDs (vLLM's field). Off by
+    /// default, and then the response has neither and generation records nothing.
+    public let returnTokenIds: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, temperature, stream, stop, tools, raw, seed
@@ -33,10 +45,14 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         case maxCompletionTokens = "max_completion_tokens"
         case topP = "top_p"
         case topK = "top_k"
+        case frequencyPenalty = "frequency_penalty"
+        case presencePenalty = "presence_penalty"
+        case logitBias = "logit_bias"
         case responseFormat = "response_format"
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
+        case returnTokenIds = "return_token_ids"
     }
 
     public init(from decoder: Decoder) throws {
@@ -49,6 +65,9 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         topP = try container.decodeIfPresent(Double.self, forKey: .topP)
         topK = try container.decodeIfPresent(Int.self, forKey: .topK)
         seed = try container.decodeIfPresent(UInt64.self, forKey: .seed)
+        frequencyPenalty = try container.decodeIfPresent(Double.self, forKey: .frequencyPenalty)
+        presencePenalty = try container.decodeIfPresent(Double.self, forKey: .presencePenalty)
+        logitBias = try container.decodeIfPresent([String: Double].self, forKey: .logitBias)
         stream = try container.decodeIfPresent(Bool.self, forKey: .stream)
         responseFormat = try container.decodeIfPresent(ResponseFormat.self, forKey: .responseFormat)
         tools = try container.decodeIfPresent([ToolDefinition].self, forKey: .tools)
@@ -56,6 +75,7 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         parallelToolCalls = try container.decodeIfPresent(Bool.self, forKey: .parallelToolCalls)
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
 
         if let arr = try? container.decode([String].self, forKey: .stop) {
             stop = arr
@@ -64,6 +84,11 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         } else {
             stop = nil
         }
+    }
+
+    /// Whether any message has an `image_url` content part.
+    public var hasImageInput: Bool {
+        messages.contains { !$0.content.imageDataURLs.isEmpty }
     }
 }
 
@@ -81,13 +106,37 @@ public struct ResponseFormat: Decodable, Sendable {
     public struct JSONSchemaSpec: Decodable, Sendable {
         public let name: String?
         public let schema: JSONValue
+        /// The schema as the request wrote it, when the decoder had the request's text
+        /// (``JSONSourceText``). It keeps the order of `properties`, which `schema` can't. The
+        /// grammar session makes it strict JSON, whatever leniency `JSONDecoder` allowed. A key
+        /// repeated inside the schema stays as written, and the grammar compiler keeps its last
+        /// value where `schema` keeps the first.
+        let schemaText: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name, schema
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            schema = try container.decode(JSONValue.self, forKey: .schema)
+            schemaText = (decoder.userInfo[JSONSourceText.userInfoKey] as? Data)
+                .flatMap { JSONSourceText.text(at: decoder.codingPath + [CodingKeys.schema], in: $0) }
+        }
     }
 
+    /// The schema to constrain generation with. A grammar generates an object's properties in the
+    /// order its schema lists them, so this is the request's own text where the decoder had it.
+    /// Otherwise it is `schema` re-encoded with sorted keys: a fixed order, though not the client's.
     public var extractedSchema: String? {
         switch type {
         case "json_schema":
             guard let spec = jsonSchema else { return nil }
-            if let data = try? JSONEncoder().encode(spec.schema),
+            if let text = spec.schemaText { return text }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(spec.schema),
                 let str = String(data: data, encoding: .utf8)
             {
                 return str
@@ -250,9 +299,12 @@ public enum ContentPart: Decodable, Sendable {
             let text = try container.decode(String.self, forKey: .text)
             self = .text(text)
         case "image_url":
-            let imageContainer = try container.nestedContainer(keyedBy: ImageURLKeys.self, forKey: .imageURL)
-            let url = try imageContainer.decode(String.self, forKey: .url)
-            self = .imageURL(url)
+            if let url = try? container.decode(String.self, forKey: .imageURL) {
+                self = .imageURL(url)
+            } else {
+                let imageContainer = try container.nestedContainer(keyedBy: ImageURLKeys.self, forKey: .imageURL)
+                self = .imageURL(try imageContainer.decode(String.self, forKey: .url))
+            }
         default:
             self = .text("")
         }
@@ -269,12 +321,14 @@ public struct ChatCompletionResponse: Encodable, Sendable {
     public let choices: [Choice]
     public let usage: Usage?
     public let systemFingerprint: String?
+    /// The prompt's token IDs, for a request with `return_token_ids`; left out otherwise.
+    public let promptTokenIds: [Int32]?
 
     public init(
         id: String, object: String = "chat.completion",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [Choice], usage: Usage? = nil,
-        systemFingerprint: String? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
     ) {
         self.id = id
         self.object = object
@@ -283,25 +337,32 @@ public struct ChatCompletionResponse: Encodable, Sendable {
         self.choices = choices
         self.usage = usage
         self.systemFingerprint = systemFingerprint
+        self.promptTokenIds = promptTokenIds
     }
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, model, choices, usage
         case systemFingerprint = "system_fingerprint"
+        case promptTokenIds = "prompt_token_ids"
     }
 
     public struct Choice: Encodable, Sendable {
         public let index: Int
         public let message: ResponseMessage
         public let finishReason: String?
-        public init(index: Int, message: ResponseMessage, finishReason: String?) {
+        /// Every token the model generated for this choice, the one that ended it included, so as
+        /// many as `usage.completion_tokens`. For a request with `return_token_ids`; left out otherwise.
+        public let tokenIds: [Int32]?
+        public init(index: Int, message: ResponseMessage, finishReason: String?, tokenIds: [Int32]? = nil) {
             self.index = index
             self.message = message
             self.finishReason = finishReason
+            self.tokenIds = tokenIds
         }
         enum CodingKeys: String, CodingKey {
             case index, message
             case finishReason = "finish_reason"
+            case tokenIds = "token_ids"
         }
     }
 
@@ -356,12 +417,14 @@ public struct ChatCompletionChunk: Encodable, Sendable {
     public let model: String
     public let choices: [ChunkChoice]
     public let systemFingerprint: String?
+    /// The prompt's token IDs, on the first chunk of a request with `return_token_ids`.
+    public let promptTokenIds: [Int32]?
 
     public init(
         id: String, object: String = "chat.completion.chunk",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [ChunkChoice],
-        systemFingerprint: String? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
     ) {
         self.id = id
         self.object = object
@@ -369,25 +432,33 @@ public struct ChatCompletionChunk: Encodable, Sendable {
         self.model = model
         self.choices = choices
         self.systemFingerprint = systemFingerprint
+        self.promptTokenIds = promptTokenIds
     }
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, model, choices
         case systemFingerprint = "system_fingerprint"
+        case promptTokenIds = "prompt_token_ids"
     }
 
     public struct ChunkChoice: Encodable, Sendable {
         public let index: Int
         public let delta: Delta
         public let finishReason: String?
-        public init(index: Int, delta: Delta, finishReason: String?) {
+        /// The tokens generated since the previous chunk, for a request with `return_token_ids`:
+        /// joined over the stream, every generated token, the one that ended it included (on the
+        /// finish chunk). Left out otherwise.
+        public let tokenIds: [Int32]?
+        public init(index: Int, delta: Delta, finishReason: String?, tokenIds: [Int32]? = nil) {
             self.index = index
             self.delta = delta
             self.finishReason = finishReason
+            self.tokenIds = tokenIds
         }
         enum CodingKeys: String, CodingKey {
             case index, delta
             case finishReason = "finish_reason"
+            case tokenIds = "token_ids"
         }
     }
 
@@ -437,16 +508,25 @@ public struct ModelsResponse: Encodable, Sendable {
         public let object: String
         public let created: Int
         public let ownedBy: String
+        /// What the model can do, in Ollama's vocabulary: `completion`, plus `vision` when it accepts
+        /// image input.
+        public let capabilities: [String]
 
-        public init(id: String, created: Int, ownedBy: String) {
+        public init(id: String, created: Int, ownedBy: String, capabilities: [String] = ["completion"]) {
             self.id = id
             self.object = "model"
             self.created = created
             self.ownedBy = ownedBy
+            self.capabilities = capabilities
+        }
+
+        /// `["completion"]`, plus `"vision"` for a model that accepts image input.
+        public static func capabilities(vision: Bool) -> [String] {
+            vision ? ["completion", "vision"] : ["completion"]
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, object, created
+            case id, object, created, capabilities
             case ownedBy = "owned_by"
         }
     }
@@ -456,7 +536,22 @@ public struct ModelsResponse: Encodable, Sendable {
 
 public struct HealthResponse: Encodable, Sendable {
     public let status: String
-    public init(status: String) { self.status = status }
+    public let modalities: Modalities
+
+    public init(status: String, modalities: Modalities) {
+        self.status = status
+        self.modalities = modalities
+    }
+}
+
+/// Input modalities the served model accepts besides text, in the shape of llama.cpp's `/props`.
+public struct Modalities: Codable, Sendable, Equatable {
+    /// Whether chat requests can carry `image_url` content parts.
+    public let vision: Bool
+
+    public init(vision: Bool) {
+        self.vision = vision
+    }
 }
 
 // MARK: - Error Response
@@ -664,15 +759,22 @@ public struct ReadyResponse: Codable, Sendable {
     public let busy: Bool
     public let cache: CacheStatus
     public let toolCalling: Bool
-    /// Memory held by the server's sessions, estimated from their arrays' shapes and element sizes.
+    /// Input modalities the model accepts besides text.
+    public let modalities: Modalities?
+    /// Memory the server's sessions were sized for at load, computed from their arrays' shapes and
+    /// element sizes. It does not follow the caches as they grow; ``deviceMemory`` does.
     public let estimatedMemory: EstimatedMemory?
+    /// Memory measured at the time of the call: what Metal has allocated and what the kernel charges
+    /// the process, against what the device recommends, and whether new requests are being refused.
+    public let deviceMemory: DeviceMemoryStatus?
     /// Batch scheduler occupancy, present when the server decodes requests in batches.
     public let batching: BatchingStatus?
 
     public init(
         status: String, model: String, maxContextLength: Int,
-        busy: Bool, cache: CacheStatus, toolCalling: Bool,
-        estimatedMemory: EstimatedMemory? = nil, batching: BatchingStatus? = nil
+        busy: Bool, cache: CacheStatus, toolCalling: Bool, modalities: Modalities? = nil,
+        estimatedMemory: EstimatedMemory? = nil, deviceMemory: DeviceMemoryStatus? = nil,
+        batching: BatchingStatus? = nil
     ) {
         self.status = status
         self.model = model
@@ -680,8 +782,45 @@ public struct ReadyResponse: Codable, Sendable {
         self.busy = busy
         self.cache = cache
         self.toolCalling = toolCalling
+        self.modalities = modalities
         self.estimatedMemory = estimatedMemory
+        self.deviceMemory = deviceMemory
         self.batching = batching
+    }
+
+    /// Device memory in megabytes, measured rather than estimated.
+    public struct DeviceMemoryStatus: Codable, Sendable, Equatable {
+        /// What Metal has allocated on the device: weights, sessions and the framework's scratch.
+        public let metalAllocatedMB: Double
+        /// What the device recommends this process stay under; zero when it gives no figure.
+        public let recommendedMB: Double
+        /// What the kernel charges this process, which leaves out clean file-backed pages.
+        public let footprintMB: Double
+        /// This process's resident memory-mapped file pages, such as the model's weights. Requests are
+        /// refused while the footprint and these together reach the recommendation.
+        public let mappedMB: Double
+        /// Why new requests are being refused with 503 `out_of_memory`, or nil while they are not. It
+        /// clears once the process is back under the line. While it is set, `/ready` answers 503 and
+        /// `status` is `"refusing"`.
+        public let refusing: String?
+
+        public init(
+            metalAllocatedMB: Double, recommendedMB: Double, footprintMB: Double, mappedMB: Double, refusing: String?
+        ) {
+            self.metalAllocatedMB = metalAllocatedMB
+            self.recommendedMB = recommendedMB
+            self.footprintMB = footprintMB
+            self.mappedMB = mappedMB
+            self.refusing = refusing
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case metalAllocatedMB = "metal_allocated_mb"
+            case recommendedMB = "recommended_mb"
+            case footprintMB = "footprint_mb"
+            case mappedMB = "mapped_mb"
+            case refusing
+        }
     }
 
     /// Memory held by the server's sessions in megabytes, estimated from their arrays' shapes and
@@ -751,7 +890,9 @@ public struct ReadyResponse: Codable, Sendable {
         case maxContextLength = "max_context_length"
         case busy, cache
         case toolCalling = "tool_calling"
+        case modalities
         case estimatedMemory = "estimated_memory"
+        case deviceMemory = "device_memory"
         case batching
     }
 }

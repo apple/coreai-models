@@ -6,11 +6,14 @@
 import ArgumentParser
 import CoreAI
 import CoreAILanguageModels
+import CoreAIMemoryMeasurement
 import CoreAIShared
 import CoreImage
 import Darwin
 import Foundation
 import Tokenizers
+
+extension SamplingConfiguration.Backend: ExpressibleByArgument {}
 
 /// Warmup mode for inference engines.
 ///
@@ -63,6 +66,17 @@ extension FrameSamplingStrategy: ExpressibleByArgument {
 @main
 struct Main {
     static func main() async throws {
+        #if os(macOS)
+        // llm-runner relaunches itself under sudo as the helper that reads the Neural Engine services' memory.
+        let arguments = CommandLine.arguments
+        if arguments.count == 3, arguments[1] == RootMemoryHelper.argument, let clientPid = pid_t(arguments[2]) {
+            RootMemoryHelper.run(clientPid: clientPid)
+            return
+        }
+        if arguments.count > 3, arguments[1] == RootMemoryHelper.terminalArgument {
+            RootMemoryHelper.runOnTerminal(arguments[2], command: Array(arguments[3...]))
+        }
+        #endif
         await LLMRunner.main()
     }
 }
@@ -131,6 +145,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Option(help: "Sampling strategy. Options: 'temperature' (default), 'greedy'")
     var samplingStrategy: String = "temperature"
 
+    @Option(
+        name: .customLong("sampler"),
+        help:
+            "Sampler backend: 'default' (the best known sampler; today 'reference'), 'reference', or 'bnns' (BNNSGraph, the same distribution; not with --seed). The GPU pipelined engine accepts only 'default'."
+    )
+    var sampler: SamplingConfiguration.Backend = .default
+
     @Flag(help: "Use synchronous sampling (disabled by default). Useful for isolating inference bottlenecks")
     var synchronousSampling: Bool = false
 
@@ -154,7 +175,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Flag(
         name: .customLong("speculative"),
         help:
-            "Self-speculative decoding with the bundle's draft head (the 'drafter' component of metadata.json, added by models/gemma4/export_drafter.py --bundle). The head drafts from the target's hidden states and shared K/V, so --model must be exported with --emit-hidden-states. Greedy only; combines with --prompt-lookup and --json-schema."
+            "Self-speculative decoding with the bundle's draft head (the 'drafter' component of metadata.json, added by models/gemma4/export_drafter.py --bundle). The head drafts from the target's hidden states and shared K/V, so --model must be exported with --emit-hidden-states. Combines with --prompt-lookup and, under greedy decoding, --json-schema."
     )
     var speculative: Bool = false
 
@@ -164,6 +185,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "With --speculative: centroids whose candidates the draft head's scan scores (default: \(DraftScan.defaultTopK))."
     )
     var drafterTopK: Int?
+
+    @Option(
+        name: .customLong("draft-head-pack"),
+        help:
+            "With --speculative: run the draft head on the CPU from this pack (draft_head.safetensors from models/gemma4/export_draft_pack.py) instead of the bundle's draft head program, which the bundle then need not ship. The target still needs --emit-hidden-states."
+    )
+    var draftHeadPack: String?
 
     @Option(
         name: .customLong("grammar-proposal-max"),
@@ -194,6 +222,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         help: "Additional stop tokens that will halt generation. Can be specified multiple times."
     )
     var stopTokens: [String] = []
+
+    @Flag(
+        name: .customLong("ignore-eos"),
+        help:
+            "Disable all stop sequences (incl. EOS / end-of-turn) so generation always runs the full --max-tokens. For benchmarking decode throughput."
+    )
+    var ignoreEos: Bool = false
 
     @Option(help: "Save logits to JSON file (path to output file)")
     var saveLogits: String?
@@ -237,6 +272,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "Query length bucket granularity for CoreAI (0 to disable, default: 64)", visibility: .hidden)
     )
     var bucketSize: Int?
+
+    @OptionGroup var prefixCache: PrefixCacheOptions
 
     @Option(
         name: .customLong("chunk-size"),
@@ -300,6 +337,20 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     var batchPrototypeRows: Int?
 
     @Option(
+        name: .customLong("prompt-list"),
+        help:
+            "Run each non-blank line of this file as its own prompt, several at once through the continuous-batching scheduler, and report per-request and aggregate tokens/sec. Needs the coreai-sequential engine and a model exported with --attention-mask batched --dynamic-batch-size N."
+    )
+    var promptList: String?
+
+    @Option(
+        name: .customLong("concurrent-requests"),
+        help:
+            "With --prompt-list: rows that decode at once, a number up to the model's max batch size (default: every prompt, up to that size; unlike llm-server's, no 'auto'). The other prompts wait for a free row."
+    )
+    var concurrentRequests: Int?
+
+    @Option(
         name: .customLong("draft-model"),
         help:
             "Path to a draft model bundle to enable speculative decoding. Must share the tokenizer/vocabulary with --model. The static-shape engine verifies and drafts."
@@ -335,7 +386,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Flag(
         name: .customLong("prompt-lookup"),
         help:
-            "Speculative decoding from the running context: a block whose recent tokens recur earlier proposes what followed. Alone it needs no draft model; with --draft-model, a recurring block is proposed from the context and any other from the draft model. Greedy only."
+            "Speculative decoding from the running context: a block whose recent tokens recur earlier proposes what followed. Alone it needs no draft model; with --draft-model, a recurring block is proposed from the context and any other from the draft model."
     )
     var promptLookup: Bool = false
 
@@ -346,7 +397,43 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     )
     var promptLookupMinNgram: Int = SpeculativeDefaults.lookupMinNgram
 
+    @OptionGroup var memoryOptions: MemoryOptions
+
     func validate() throws {
+        try prefixCache.validate(defaultMB: 0)
+        if promptList != nil, !prefixCache.givenFlags.isEmpty {
+            // --prompt-list batches on the sequential engine, which keeps no prefix cache.
+            throw ValidationError(
+                "\(prefixCache.givenFlags.joined(separator: " and ")) can't be used with --prompt-list")
+        }
+        if let n = concurrentRequests {
+            if n < 1 { throw ValidationError("--concurrent-requests must be >= 1") }
+            if promptList == nil { throw ValidationError("--concurrent-requests applies to --prompt-list") }
+        }
+        if promptList != nil {
+            let conflicting = [
+                prompt != nil ? "--prompt" : nil,
+                promptFile != nil ? "--prompt-file" : nil,
+                rawTokens != nil ? "--raw-tokens" : nil,
+                jsonSchema != nil ? "--json-schema" : nil,
+                continuation != nil ? "--continuation" : nil,
+                rawContinuation != nil ? "--raw-continuation" : nil,
+                saveLogits != nil ? "--save-logits" : nil,
+                printLogits ? "--print-logits" : nil,
+                imagePath != nil ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                draftModel != nil ? "--draft-model" : nil,
+                promptLookup ? "--prompt-lookup" : nil,
+                speculative ? "--speculative" : nil,
+            ].compactMap { $0 }
+            if !conflicting.isEmpty {
+                throw ValidationError("--prompt-list cannot be used with \(conflicting.joined(separator: ", "))")
+            }
+            if !["default", "auto", "coreai-sequential"].contains(inferenceEngineVariant) {
+                throw ValidationError("--prompt-list runs on the coreai-sequential engine")
+            }
+        }
         if let rows = batchPrototypeRows {
             if rows < 1 { throw ValidationError("--batch-prototype must be >= 1") }
             if !["default", "auto", "coreai-sequential"].contains(inferenceEngineVariant) {
@@ -371,6 +458,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if imagePath != nil && videoPath != nil {
             throw ValidationError("--image and --video cannot be used together")
         }
+        if memoryOptions.measuresMemory && (imagePath != nil || videoPath != nil || batchPrototypeRows != nil) {
+            throw ValidationError("Memory measurement doesn't support --image, --video, or --batch-prototype")
+        }
         if videoFrames < 1 {
             throw ValidationError("--video-frames must be >= 1")
         }
@@ -379,6 +469,27 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
         if repetitionPenaltyWindow != nil && repetitionPenalty == nil {
             throw ValidationError("--repetition-penalty-window requires --repetition-penalty")
+        }
+        if ignoreEos {
+            // --ignore-eos only reaches plain text generation; every other path keeps its stops.
+            let conflicting = [
+                jsonSchema != nil ? "--json-schema" : nil,
+                imagePath != nil ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+                promptList != nil ? "--prompt-list" : nil,
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                draftModel != nil ? "--draft-model" : nil,
+                promptLookup ? "--prompt-lookup" : nil,
+                speculative ? "--speculative" : nil,
+                continuation != nil ? "--continuation" : nil,
+                rawContinuation != nil ? "--raw-continuation" : nil,
+                stopTokens.isEmpty ? nil : "--stop-tokens",
+            ].compactMap { $0 }
+            if !conflicting.isEmpty {
+                throw ValidationError(
+                    "--ignore-eos applies to plain text generation only; it cannot be used with "
+                        + conflicting.joined(separator: ", "))
+            }
         }
         if repetitionPenalty != nil && jsonSchema != nil {
             throw ValidationError(
@@ -399,9 +510,26 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         {
             throw ValidationError(problem)
         }
+        if let problem = SpeculativeDecodingOptions.draftHeadPackProblem(
+            hasPack: draftHeadPack != nil, draftHead: speculative)
+        {
+            throw ValidationError(problem)
+        }
+        if let draftHeadPack, !FileManager.default.fileExists(atPath: draftHeadPack) {
+            throw ValidationError("--draft-head-pack \(draftHeadPack) does not exist")
+        }
         let speculating = draftModel != nil || promptLookup || speculative
         if seed != nil && !speculating {
-            throw ValidationError("--seed applies to speculative decoding (--draft-model or --prompt-lookup)")
+            throw ValidationError(
+                "--seed applies to speculative decoding (--draft-model, --prompt-lookup or --speculative)")
+        }
+        // Speculative decoding samples with the reference sampler's math, and the
+        // --batch-prototype rows are greedy or seeded, which always use the reference sampler.
+        if sampler != .default && speculating {
+            throw ValidationError("--sampler doesn't apply to speculative decoding, which uses the reference sampler")
+        }
+        if sampler != .default && batchPrototypeRows != nil {
+            throw ValidationError("--sampler doesn't apply to --batch-prototype, whose rows use the reference sampler")
         }
         if let problem = SpeculativeDecodingOptions.grammarProposalProblem(
             grammarProposalMax, speculating: speculating, hasSchema: jsonSchema != nil)
@@ -419,9 +547,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 throw ValidationError(problem)
             }
             let greedy = samplingStrategy.lowercased() == "greedy" || temperature == 0
-            if let problem = SpeculativeDecodingOptions.samplingProblem(
-                greedy: greedy, promptLookup: promptLookup, draftHead: speculative)
-                ?? SpeculativeDecodingOptions.grammarSamplingProblem(greedy: greedy, hasSchema: jsonSchema != nil)
+            if let problem = SpeculativeDecodingOptions.grammarSamplingProblem(
+                greedy: greedy, hasSchema: jsonSchema != nil)
                 ?? SpeculativeDecodingOptions.imageProblem(hasImage: imagePath != nil, hasRawTokens: rawTokens != nil)
             {
                 throw ValidationError(problem)
@@ -559,8 +686,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // decoding stops at those that are one token; see `SpeculativeDecodingOptions.stopTokenIds`.
         let stopSequences = try validateAndEncodeStopTokens(
             stopTokens: stopTokens, tokenizer: tokenizer,
-            additionalEosTokenIds: RunnerPrompting.additionalStopTokenIds(
-                tokenizerDirectory: targetBundle.tokenizerPath, tokenizer: tokenizer))
+            additionalEosTokenIds: RunnerPrompting.additionalStopTokenIds(bundle: targetBundle, tokenizer: tokenizer))
         let stops = SpeculativeDecodingOptions.stopTokenIds(stopSequences)
         if let warning = SpeculativeDecodingOptions.multiTokenStopWarning(
             stops.ignored.map { tokenizer.decode(tokens: $0.map(Int.init)) })
@@ -628,20 +754,21 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         let useGreedy = samplingStrategy.lowercased() == "greedy" || temperature == 0
 
         // The speculative path samples with temperature only (or takes the argmax).
-        let ignoredOptions = [
-            topK != nil ? "--top-k" : nil,
-            topP != nil ? "--top-p" : nil,
-            minP != nil ? "--min-p" : nil,
-            repetitionPenalty != nil ? "--repetition-penalty" : nil,
-            repetitionPenaltyWindow != nil ? "--repetition-penalty-window" : nil,
-            synchronousSampling ? "--synchronous-sampling" : nil,
-            saveLogits != nil ? "--save-logits" : nil,
-            printLogits ? "--print-logits" : nil,
-            bucketSize != nil ? "--bucket-size" : nil,
-            chunkSize != nil ? "--chunk-size" : nil,
-            chunkThreshold != nil ? "--chunk-threshold" : nil,
-            imageStrategy != nil ? "--image-strategy" : nil,
-        ].compactMap { $0 }
+        let ignoredOptions =
+            [
+                topK != nil ? "--top-k" : nil,
+                topP != nil ? "--top-p" : nil,
+                minP != nil ? "--min-p" : nil,
+                repetitionPenalty != nil ? "--repetition-penalty" : nil,
+                repetitionPenaltyWindow != nil ? "--repetition-penalty-window" : nil,
+                synchronousSampling ? "--synchronous-sampling" : nil,
+                saveLogits != nil ? "--save-logits" : nil,
+                printLogits ? "--print-logits" : nil,
+                bucketSize != nil ? "--bucket-size" : nil,
+                chunkSize != nil ? "--chunk-size" : nil,
+                chunkThreshold != nil ? "--chunk-threshold" : nil,
+                imageStrategy != nil ? "--image-strategy" : nil,
+            ].compactMap { $0 } + prefixCache.givenFlags
         if let warning = SpeculativeDecodingOptions.ignoredWarning(ignored: ignoredOptions) {
             print(warning)
         }
@@ -674,8 +801,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                     draftTokens: numDraftTokens, alignDraftsToVerifyTile: !noAlignProposals,
                     adaptiveDraftCount: adaptive,
                     promptLookupMinNgram: promptLookup ? promptLookupMinNgram : nil,
-                    drafterTopK: drafterTopK))
-            drafterLabel = promptLookup ? "draft head + prompt-lookup" : "draft head"
+                    drafterTopK: drafterTopK, cpuPack: draftHeadPack.map { URL(fileURLWithPath: $0) }))
+            let head = draftHeadPack == nil ? "draft head" : "draft head (CPU)"
+            drafterLabel = promptLookup ? "\(head) + prompt-lookup" : head
         } else if let draftEngine {
             decoder = SpeculativeDecoder(
                 draft: draftEngine, target: targetEngine,
@@ -871,6 +999,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             try RawTokenScoring.checkFits(
                 rawScoring, vocabSize: bundle.vocabSize, maxContextLength: bundle.maxContextLength)
         }
+        // Read and size a prompt list before the model loads, so a bad file or width fails fast.
+        let promptBatch = try promptList.map { path in
+            let prompts = try Self.readPromptList(path)
+            let width = try Self.batchWidth(
+                requested: concurrentRequests, promptCount: prompts.count, maxBatchSize: bundle.maxBatchSize)
+            return (prompts: prompts, width: width)
+        }
 
         // Resolve component model URLs once; reused for the cache check and model loading below.
         // An LLM bundle has only `main`; VLM bundles also have `vision`, plus `embedding` unless the
@@ -903,6 +1038,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             cacheHit = PreparedModel.isCached(at: languageModelURL)
         }
 
+        // Initialize memory measurement, if activated by memoryOptions flag(s)
+        // Do this before starting "Preparing..."
+        let measurement = MemoryMeasurement(
+            options: memoryOptions, modelPath: bundle.bundlePath.path, runPhase: "inference")
+        // Restart the overall timer so Total Time and Overall Throughput leave out the sudo prompt.
+        if measurement != nil { await PerformanceMetrics.shared.startOverallTiming() }
+
         if !CLILogger.isVerbose {
             print("\n⏳ Preparing AI asset from \(languageModelURL.lastPathComponent)...", terminator: "")
             fflush(stdout)
@@ -926,9 +1068,14 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: resolvedChunkSize,
             prefillChunkThreshold: resolvedChunkThreshold,
-            tensorData: bundle.tensorData
+            tensorData: bundle.tensorData,
+            prefixCacheBytes: prefixCache.memoryBytes(defaultMB: 0),
+            prefixCacheDiskBytes: prefixCache.diskBytes,
+            prefixCacheDirectory: prefixCache.diskBytes > 0
+                ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil
         )
 
+        measurement?.begin("prepare")
         // Parallel loading: engine compilation + tokenizer are independent.
         let modelLoadSpan = InstrumentsProfiler.beginModelLoad(name: bundle.name)
         let tokenizerLoadSpan = InstrumentsProfiler.beginTokenizerLoad(id: modelFile)
@@ -946,10 +1093,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "Tokenizer loaded from \(bundle.hasEmbeddedTokenizer ? "embedded bundle" : "HuggingFace")",
             component: "Main")
 
-        // Read additional stop token IDs from tokenizer_config.json (e.g. <end_of_turn> for Gemma)
-        // and, for agentic models, the end-of-turn token.
-        let additionalEosTokenIds = RunnerPrompting.additionalStopTokenIds(
-            tokenizerDirectory: bundle.tokenizerPath, tokenizer: tokenizer)
+        // Additional stop token IDs: from tokenizer_config.json (e.g. <end_of_turn> for Gemma), the
+        // bundle's eos_token_ids, and, for agentic models, the end-of-turn token.
+        let additionalEosTokenIds = RunnerPrompting.additionalStopTokenIds(bundle: bundle, tokenizer: tokenizer)
         if !additionalEosTokenIds.isEmpty {
             CLILogger.log(
                 "Found \(additionalEosTokenIds.count) additional stop token(s): \(additionalEosTokenIds.sorted())",
@@ -962,8 +1108,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         // Validate that the sampling strategy is supported by this engine
         try inferenceEngine.validateSamplingStrategy(samplingConfiguration)
+        if let warning = prefixCache.ignoredWarning(cacheEnabled: inferenceEngine.prefixCacheEnabled) {
+            print(warning)
+        }
 
         // Warmup: trigger kernel compilation before first inference
+        if warmup != .off { measurement?.begin("warmup") }
         try await performWarmup(
             mode: warmup,
             warmupLength: warmupLength,
@@ -975,6 +1125,17 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             let prepareElapsed = await PerformanceMetrics.shared.modelLoadTime
             let cacheSuffix = cacheHit ? " (cache hit)" : ""
             print(" done in \(String(format: "%.3f", prepareElapsed))s\(cacheSuffix)\n")
+        }
+
+        if let promptBatch {
+            try await runBatchGeneration(
+                prompts: promptBatch.prompts,
+                width: promptBatch.width,
+                inferenceEngine: inferenceEngine,
+                tokenizer: tokenizer,
+                samplingConfiguration: samplingConfiguration,
+                additionalEosTokenIds: additionalEosTokenIds)
+            return
         }
 
         // Resolve prompt input and tokenize
@@ -1059,6 +1220,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
 
         // Build text generator with preloaded inference engine
+        measurement?.begin("inference")
         CLILogger.log("Building text generator...", component: "Main")
 
         let generator = try await TextGeneratorBuilder()
@@ -1074,6 +1236,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         await PerformanceMetrics.shared.recordPromptTokens(promptTokens.count)
 
         CLILogger.log("Generating text...", component: "Main")
+        SamplerUsage.reset()
         CLILogger.log("Input: \(displayPrompt)", component: "Main")
         CLILogger.log("Max tokens: \(maxTokens)", component: "Main")
 
@@ -1111,6 +1274,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 saveJsonPath: saveLogits,
                 printToConsole: printLogits
             )
+            try await reportMemory(measurement, generator: generator, input: input, cacheHit: cacheHit)
             return
         }
 
@@ -1173,11 +1337,14 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             let decodingID = InstrumentsProfiler.beginDecoding(strategy: "vanilla")
 
             // Encode stop tokens to sequences
-            let stopSequences = try validateAndEncodeStopTokens(
-                stopTokens: stopTokens,
-                tokenizer: tokenizer,
-                additionalEosTokenIds: additionalEosTokenIds
-            )
+            let stopSequences =
+                ignoreEos
+                ? StopSequences(sequences: [])
+                : try validateAndEncodeStopTokens(
+                    stopTokens: stopTokens,
+                    tokenizer: tokenizer,
+                    additionalEosTokenIds: additionalEosTokenIds
+                )
 
             // Check if logits are requested
             let needsLogits = saveLogits != nil || printLogits
@@ -1213,6 +1380,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             // End overall timing now that core inference is complete
             await PerformanceMetrics.shared.endOverallTiming()
 
+            // A reply that ends at a stop sequence leaves the engine's generation task winding down.
+            // Wait for it, so it does not release the model while the process exits (#535).
+            try? await inferenceEngine.cancel()
+
             // Extract only the generated part (remove prompt from output)
             let formattedPrompt = tokenizer.decode(tokens: promptTokens)
             let generatedOnly =
@@ -1240,17 +1411,47 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         // Print performance summary
         await PerformanceMetrics.shared.printSummary(verbose: CLILogger.isVerbose)
+        // Which CPU sampler implementation sampled the tokens (a backend can hand rows to another).
+        if sampler != .default || verbose {
+            print(SamplerUsage.snapshot().summary)
+        }
 
         // Print detailed profiling statistics table when --verbose is enabled
         if verbose {
             await StatsReporter(storage: .shared).printVerboseTable()
         }
 
+        try await reportMemory(measurement, generator: generator, input: input, cacheHit: cacheHit)
+
         // Log final memory usage
         InstrumentsProfiler.logMemoryUsage(phase: "ModelFinal")
 
         // Cleanup
         CLILogger.log("Resources cleaned up", component: "Main")
+    }
+
+    // MARK: - Memory Measurement
+
+    /// Ends the memory measurement and prints what `--measure-peak-memory` and the other memory flags ask for; does
+    /// nothing without them. Generates a few tokens after dropping the mapped model files, to see which the
+    /// model needs, with logging off so the engine's per-token logs don't repeat. `--print-memory-chart` adds each
+    /// phase's peak and what peak memory is made of.
+    private func reportMemory(
+        _ measurement: MemoryMeasurement?, generator: TextGenerator, input: Input, cacheHit: Bool
+    ) async throws {
+        guard let measurement else { return }
+        let memory = await measurement.finish {
+            let logLevel = CLILogger.level
+            CLILogger.level = 0
+            defer { CLILogger.level = logLevel }
+            _ = try? await generator.generate(input: input, maxTokens: 16, stopSequences: StopSequences(sequences: []))
+        }
+        print("\n📊 Memory Summary:")
+        print(String(repeating: "=", count: 50))
+        for line in memory.summaryLines() { print(line) }
+        print(String(repeating: "=", count: 50))
+        measurement.chart(memory: memory, cacheHit: cacheHit)
+        try measurement.writeCSVIfRequested()
     }
 
     // MARK: - Constrained Generation Helper
@@ -1318,7 +1519,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             inferenceEngine: inferenceEngine,
             samplingConfiguration: samplingConfiguration,
             options: InferenceOptions(maxTokens: maxTokens),
-            stopSequences: stopSequences
+            decoderOptions: DecoderOptions(stopSequences: stopSequences)
         )
 
         var promptSpan: ProfileSpan? = InstrumentsProfiler.beginPrompt(
@@ -1357,7 +1558,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 minP: minP,
                 repetitionPenalty: repetitionPenalty,
                 repetitionPenaltyWindow: repetitionPenaltyWindow,
-                combined: !synchronousSampling
+                combined: !synchronousSampling,
+                backend: sampler
             )
         case "greedy":
             if topK != nil || topP != nil || minP != nil {
@@ -1369,7 +1571,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 temperature: 0,
                 repetitionPenalty: repetitionPenalty,
                 repetitionPenaltyWindow: repetitionPenaltyWindow,
-                combined: !synchronousSampling
+                combined: !synchronousSampling,
+                backend: sampler
             )
         default:
             print("Error: Unknown sampling strategy '\(samplingStrategy)'")
@@ -1713,7 +1916,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         let w = Int(ciImage.extent.width)
         let h = Int(ciImage.extent.height)
         CLILogger.log("Injected image info: \(w)x\(h)", component: "VLM")
-        return "Image: \(w)x\(h)\n\(displayPrompt)"
+        return ImagePlaceholders.imageInfoText(width: w, height: h) + displayPrompt
     }
 
     /// Prompt tokens for an image prompt: the tokenizer's chat template with the image placeholder
@@ -1744,38 +1947,17 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         imageTokenId: Int32,
         tokenizer: any Tokenizer
     ) throws -> [Int32]? {
-        // Use the tokenizer's applyChatTemplate with a multimodal message.
-        // The template should emit a single <image> token that we expand.
-        let imageToken = tokenizer.convertIdToToken(Int(imageTokenId)) ?? "<image>"
-        let templatedPrompt = "\(imageToken)\n\(prompt)"
+        // The template should emit the single image token, which is expanded to the image's tokens.
+        let imageToken = ImagePlaceholders.text(imageTokenId: imageTokenId, tokenizer: tokenizer)
         guard
             let tokens = try? PromptUtils.maybeApplyTokenizerChatTemplate(
-                .prompt(templatedPrompt), tokenizer: tokenizer
+                .prompt("\(imageToken)\n\(prompt)"), tokenizer: tokenizer
             )
         else {
             return nil
         }
-
-        // Expand the single image placeholder to imageTokenCount copies
-        var result: [Int32] = []
-        result.reserveCapacity(tokens.count + imageTokenCount - 1)
-        var foundPlaceholder = false
-        for tokenInt in tokens {
-            let token = Int32(tokenInt)
-            if token == imageTokenId && !foundPlaceholder {
-                result.append(contentsOf: [Int32](repeating: imageTokenId, count: imageTokenCount))
-                foundPlaceholder = true
-            } else if token == imageTokenId {
-                // Skip additional single image tokens (already expanded the first one)
-                continue
-            } else {
-                result.append(token)
-            }
-        }
-
-        // If we never found the placeholder, the template didn't produce it — fall back
-        guard foundPlaceholder else { return nil }
-        return result
+        return ImagePlaceholders.expand(
+            tokens.map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: [imageTokenCount])
     }
 
     // MARK: - Warmup

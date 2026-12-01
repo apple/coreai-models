@@ -13,8 +13,8 @@ torch.nn.Module wrapper that normalises the HF output, and a factory for
 dummy inputs.
 """
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import torch
@@ -38,6 +38,9 @@ from coreai_models.diffusion.flux2 import (
     dummy_flux2_vae_decoder_half,
     dummy_flux2_vae_encoder,
     dummy_flux2_vae_encoder_half,
+    flux2_transformer_dynamic_shapes,
+    flux2_vae_decoder_dynamic_shapes,
+    flux2_vae_encoder_dynamic_shapes,
 )
 from coreai_models.diffusion.models import unknown_pipeline_type_error
 from coreai_models.diffusion.sana import (
@@ -193,6 +196,27 @@ class MultiFunctionComponentSpec:
         Weights are shared, so just grab the first one.
         """
         return self.quant_dummy_fn or self.functions[0].dummy_fn
+
+
+def _to_float16(module: torch.nn.Module) -> torch.nn.Module:
+    return module.half()
+
+
+@dataclass(frozen=True)
+class NeuralEngineComponentSpec:
+    """A component re-authored for the Neural Engine, exported as one static function ``main``.
+
+    ``build_fn(hf_pipe)`` returns the module in float32, with constants folded into its weights
+    (the pipeline is loaded in float32). The export quantizes and palettizes it as the compression
+    preset says, then ``cast_fn`` sets its export dtypes.
+    """
+
+    asset_name: str
+    input_names: tuple[str, ...]
+    output_names: tuple[str, ...]
+    build_fn: Callable
+    dummy_fn: Callable
+    cast_fn: Callable[[torch.nn.Module], torch.nn.Module] = _to_float16
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +436,26 @@ FLUX2_MULTIFUNCTION_COMPONENTS: dict[str, ComponentSpec | MultiFunctionComponent
 ALL_FLUX2_MULTIFUNCTION_COMPONENTS: list[str] = list(FLUX2_MULTIFUNCTION_COMPONENTS.keys())
 
 
+# --dynamic: one symbolic "main" per asset replaces the size variants and the multi-function
+# entrypoints. Asset names match the static registry, so the export gets its own directory.
+FLUX2_DYNAMIC_COMPONENTS: dict[str, ComponentSpec | MultiFunctionComponentSpec] = {
+    "transformer": replace(
+        FLUX2_COMPONENTS["transformer"],
+        wrapper_fn=lambda p: Flux2TransformerWrapper(p.transformer, dynamic=True),
+        dynamic_shapes_fn=flux2_transformer_dynamic_shapes,
+    ),
+    "text_encoder": FLUX2_COMPONENTS["text_encoder"],
+    "vae_decoder": replace(
+        FLUX2_COMPONENTS["vae_decoder"], dynamic_shapes_fn=flux2_vae_decoder_dynamic_shapes
+    ),
+    "vae_encoder": replace(
+        FLUX2_COMPONENTS["vae_encoder"], dynamic_shapes_fn=flux2_vae_encoder_dynamic_shapes
+    ),
+}
+
+ALL_FLUX2_DYNAMIC_COMPONENTS: list[str] = list(FLUX2_DYNAMIC_COMPONENTS.keys())
+
+
 WAN_COMPONENTS: dict[str, ComponentSpec] = {
     "transformer": ComponentSpec(
         asset_name="Transformer",
@@ -487,7 +531,9 @@ def get_component_registry(
     hf_pipe: Any,
     pipeline_type: str,
     multifunction: bool = False,
-) -> dict[str, ComponentSpec | MultiFunctionComponentSpec]:
+    dynamic: bool = False,
+    neural_engine: bool = False,
+) -> Mapping[str, ComponentSpec | MultiFunctionComponentSpec | NeuralEngineComponentSpec]:
     """Return the component registry for the given pipeline type.
 
     Args:
@@ -495,22 +541,38 @@ def get_component_registry(
             available for future introspection).
         pipeline_type: One of "flux2", "wan", or "sana_sprint".
         multifunction: If True, use multi-function export for FLUX.2 transformer
-            (5 functions in one .aimodel: main, half, img2img_quarter/half/full).
+            (8 functions in one .aimodel: main, half, and six img2img variants).
+        dynamic: If True, use the FLUX.2 dynamic registry: one symbolic "main" per
+            asset. Takes precedence over ``multifunction`` if True.
+        neural_engine: If True, use the Sana Sprint components re-authored for the
+            Neural Engine.
     """
     if pipeline_type == "flux2":
+        if dynamic:
+            return FLUX2_DYNAMIC_COMPONENTS
         if multifunction:
             return FLUX2_MULTIFUNCTION_COMPONENTS
         return FLUX2_COMPONENTS
     if pipeline_type == "wan":
         return WAN_COMPONENTS
     if pipeline_type == "sana_sprint":
+        if neural_engine:
+            from coreai_models.diffusion.sana_neural_engine import (
+                SANA_SPRINT_NEURAL_ENGINE_COMPONENTS,
+            )
+
+            return SANA_SPRINT_NEURAL_ENGINE_COMPONENTS
         return SANA_SPRINT_COMPONENTS
     raise unknown_pipeline_type_error(pipeline_type)
 
 
-def get_valid_components(pipeline_type: str, multifunction: bool = False) -> list[str]:
+def get_valid_components(
+    pipeline_type: str, multifunction: bool = False, dynamic: bool = False
+) -> list[str]:
     """Return valid component names for a given pipeline type."""
     if pipeline_type == "flux2":
+        if dynamic:
+            return ALL_FLUX2_DYNAMIC_COMPONENTS
         if multifunction:
             return ALL_FLUX2_MULTIFUNCTION_COMPONENTS
         return ALL_FLUX2_COMPONENTS

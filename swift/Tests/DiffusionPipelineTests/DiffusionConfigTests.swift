@@ -25,6 +25,15 @@ struct DiffusionConfigTests {
         #expect(config.textDim == nil)
     }
 
+    @Test("GPU-only pipelines accept GPU or unlisted compute units and refuse any other")
+    func requiresGPUComputeUnits() throws {
+        try DiffusionConfig(type: .flux2).requireGPUComputeUnits()
+        try DiffusionConfig(type: .flux2, computeUnits: ["transformer": ["gpu"]]).requireGPUComputeUnits()
+        let neuralEngine = DiffusionConfig(
+            type: .flux2, computeUnits: ["text_encoder": ["gpu"], "transformer": ["neural_engine"]])
+        #expect(throws: PipelineLoadError.self) { try neuralEngine.requireGPUComputeUnits() }
+    }
+
     @Test("Decodes a FLUX.2 diffusion block")
     func decodesFlux2() throws {
         let config = try decode(
@@ -49,6 +58,32 @@ struct DiffusionConfigTests {
         #expect(config.decoderShiftFactor == 0.1159)
         #expect(config.ropeAxesDims == [32, 32, 32, 32])
         #expect(config.defaultSteps == 4)
+        #expect(config.dynamicShapes == nil)
+    }
+
+    /// Keys as `_build_flux2_config(dynamic=True)` writes them. A mismatch on either side
+    /// would silently leave a dynamic bundle treated as static.
+    @Test("Decodes a dynamic FLUX.2 block's shape bounds")
+    func decodesDynamicFlux2() throws {
+        let config = try decode(
+            """
+            {
+                "type": "flux2",
+                "image_size": 1024,
+                "dynamic_shapes": true,
+                "min_image_size": 256,
+                "max_image_size": 1024,
+                "image_size_multiple": 16,
+                "max_image_tokens": 16384,
+                "min_reference_size": 128
+            }
+            """)
+        #expect(config.dynamicShapes == true)
+        #expect(config.minImageSize == 256)
+        #expect(config.maxImageSize == 1024)
+        #expect(config.imageSizeMultiple == 16)
+        #expect(config.maxImageTokens == 16384)
+        #expect(config.minReferenceSize == 128)
     }
 
     @Test("Decodes a Wan video block; unknown type decodes to nil")

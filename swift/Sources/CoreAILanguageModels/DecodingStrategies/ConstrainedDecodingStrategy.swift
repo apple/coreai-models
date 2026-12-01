@@ -50,8 +50,9 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
         inferenceEngine: any InferenceEngine,
         samplingConfiguration: SamplingConfiguration,
         options: InferenceOptions,
-        stopSequences: StopSequences
+        decoderOptions: DecoderOptions
     ) async throws -> ConstrainedDecodedSequence {
+        let stopSequences = decoderOptions.stopSequences
         CLILogger.log(
             "Starting constrained decoding strategy with schema",
             component: "ConstrainedDecodingStrategy"
@@ -77,7 +78,8 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
             prepared: ConstrainedDecodedSequence.Prepared(
                 session: consume session,
                 inputTokens: inputTokens,
-                maxTokens: maxTokens
+                maxTokens: maxTokens,
+                tokenIds: decoderOptions.recordTokenIds ? TokenIdStore() : nil
             ),
             tokenizer: tokenizer,
             inferenceEngine: inferenceEngine,
@@ -159,6 +161,19 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
                 penalty: Float(penalty)
             )
         }
+        if samplingConfiguration.needsAdditiveLogitProcessing {
+            let window =
+                samplingConfiguration.repetitionPenaltyWindow.map { min($0, generatedTokens.count) }
+                ?? generatedTokens.count
+            AdditivePenaltyProcessor.apply(
+                to: &maskedLogits,
+                recentTokenIds: generatedTokens.suffix(window),
+                frequencyPenalty: samplingConfiguration.frequencyPenalty ?? 0,
+                presencePenalty: samplingConfiguration.presencePenalty ?? 0,
+                logitBias: samplingConfiguration.logitBias
+            )
+        }
+        // Apply the grammar mask last so its token bans stay authoritative over any bias.
         _ = session.applyMask(to: &maskedLogits)
 
         let bestToken = samplingConfiguration.sampleToken(from: &maskedLogits, step: generatedTokens.count)
@@ -221,7 +236,7 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
 
 extension ConstrainedDecodingStrategy {
     /// Async sequence of `GenerationResult` produced by `decode()`.
-    public struct ConstrainedDecodedSequence: AsyncSequence {
+    public struct ConstrainedDecodedSequence: AsyncSequence, DecodeOutcomeReporting {
         public typealias Element = GenerationResult
         public typealias Failure = Error
 
@@ -240,6 +255,12 @@ extension ConstrainedDecodingStrategy {
                 stopSequences: stopSequences
             )
         }
+
+        public var stopReason: StopReason? { prepared.outcome.stopReason }
+
+        public var tokensGenerated: Int { prepared.tokenCount.count }
+
+        public func generatedTokenIds(from start: Int) -> [Int32]? { prepared.tokenIds?.ids(from: start) }
     }
 }
 
@@ -249,15 +270,23 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
         var session: ConstrainedGenerationSession?
         let inputTokens: [Int32]
         let maxTokens: Int
+        /// Why the stream ended, for ``ConstrainedDecodedSequence/stopReason``.
+        let outcome = StopReasonStore()
+        /// Tokens sampled, the one that ended the reply included, for ``tokensGenerated``.
+        let tokenCount = TokenCountStore()
+        /// Their IDs, when the caller asked for them.
+        let tokenIds: TokenIdStore?
 
         init(
             session: consuming ConstrainedGenerationSession,
             inputTokens: [Int32],
-            maxTokens: Int
+            maxTokens: Int,
+            tokenIds: TokenIdStore?
         ) {
             self.session = consume session
             self.inputTokens = inputTokens
             self.maxTokens = maxTokens
+            self.tokenIds = tokenIds
         }
     }
 }
@@ -281,6 +310,9 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
         private var previousDecodedText: String = ""
         private var tokenStep: Int = 0
         private var finished: Bool = false
+        private let outcome: StopReasonStore
+        private let tokenCount: TokenCountStore
+        private let tokenIds: TokenIdStore?
 
         fileprivate init(
             prepared: ConstrainedDecodingStrategy.ConstrainedDecodedSequence.Prepared,
@@ -293,6 +325,9 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
             self.session = prepared.session.take()
             self.inputTokens = prepared.inputTokens
             self.maxTokens = prepared.maxTokens
+            self.outcome = prepared.outcome
+            self.tokenCount = prepared.tokenCount
+            self.tokenIds = prepared.tokenIds
             self.tokenizer = tokenizer
             self.inferenceEngine = inferenceEngine
             self.samplingConfiguration = samplingConfiguration
@@ -309,10 +344,12 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
 
                 guard var session = self.session.take() else {
                     finished = true
+                    outcome.setIfUnset(.error)
                     return nil
                 }
                 if session.isTerminated {
                     finished = true
+                    outcome.setIfUnset(.eos)
                     return nil
                 }
 
@@ -328,6 +365,7 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
                     )
                 } catch {
                     finished = true
+                    outcome.setIfUnset(.error)
                     // Drop session — generation failed, no further use.
                     throw error
                 }
@@ -337,20 +375,28 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
 
                 guard let bestToken = result.0, let logits = result.1 else {
                     finished = true
+                    outcome.setIfUnset(.error)
                     return nil
                 }
 
                 if stopSequences.matches(recentTokens: [bestToken]) {
+                    // Sampled, and paid for, though not part of the reply.
+                    tokenCount.set(generatedTokens.count + 1)
+                    tokenIds?.append(bestToken)
                     finished = true
+                    outcome.setIfUnset(.stopSequence(tokenizer.decode(tokens: [Int(bestToken)])))
                     return nil
                 }
 
                 inputTokens.append(bestToken)
                 generatedTokens.append(bestToken)
+                tokenCount.set(generatedTokens.count)
+                tokenIds?.append(bestToken)
                 tokenStep += 1
 
                 if terminatedAfterAccept {
                     finished = true
+                    outcome.setIfUnset(.eos)
                     return nil
                 }
 
@@ -365,6 +411,7 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
             }
 
             finished = true
+            outcome.setIfUnset(.maxTokens)
             return nil
         }
     }

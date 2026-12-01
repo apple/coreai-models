@@ -27,6 +27,12 @@ extension FlowTransformerPipeline {
             self = try await Self.loadSanaSprint(from: url, bundle: bundle, mode: mode)
             return
         }
+        try config.requireGPUComputeUnits()
+
+        if config.dynamicShapes == true {
+            self = try await Self.loadDynamicFlux2(from: url, bundle: bundle, mode: mode)
+            return
+        }
 
         // Resolve .auto → best available mode
         let resolvedMode: DecodeResolution
@@ -34,6 +40,11 @@ extension FlowTransformerPipeline {
             resolvedMode = try Self.bestAvailableMode(bundle: bundle)
         } else {
             resolvedMode = mode
+        }
+        if resolvedMode == .tiled, try Self.optionalAsset(AssetKey.transformer, in: bundle) == nil {
+            throw PipelineLoadError.unsupportedConfiguration(
+                "tiled decode needs the full-size transformer, which this bundle doesn't have. "
+                    + "Decode at half size, or export the transformer component.")
         }
 
         let textEncoderURL = try resolveDeclaredPipelineAsset(AssetKey.textEncoder, in: bundle)
@@ -154,7 +165,8 @@ extension FlowTransformerPipeline {
         func component(_ name: String, _ path: String?) throws -> CoreAIDiffusionModelFunction {
             guard let path else { throw PipelineLoadError.missingComponent(name) }
             let assetURL = try resolveExistingPipelineAsset(path, in: url, component: name)
-            return CoreAIDiffusionModelFunction(modelURL: assetURL)
+            return CoreAIDiffusionModelFunction(
+                modelURL: assetURL, computeUnit: try bundle.config.computeUnit(for: name))
         }
 
         return Self(
@@ -168,6 +180,30 @@ extension FlowTransformerPipeline {
             batchNormMean: nil,
             batchNormVar: nil,
             batchNormEps: 0)
+    }
+
+    /// A `--dynamic` FLUX.2 bundle: one symbolic `main` per asset, so every mode loads the
+    /// same assets. The mode only sets the default output size (`.half` → half the
+    /// bundle's size) and whether the decoder runs in tiles; `imageSize` overrides the size.
+    private static func loadDynamicFlux2(
+        from url: URL, bundle: DiffusionBundle, mode: DecodeResolution
+    ) async throws -> Self {
+        func function(_ url: URL) -> CoreAIDiffusionModelFunction {
+            CoreAIDiffusionModelFunction(modelURL: url, expectFrequentReshapes: true)
+        }
+        return Self(
+            config: bundle.config,
+            mode: mode == .auto ? .full : mode,
+            transformer: function(try resolveDeclaredPipelineAsset(AssetKey.transformer, in: bundle)),
+            // The text encoder stays fixed-shape under --dynamic.
+            textEncoder: CoreAIDiffusionModelFunction(
+                modelURL: try resolveDeclaredPipelineAsset(AssetKey.textEncoder, in: bundle)),
+            decoder: function(try resolveDeclaredPipelineAsset(AssetKey.vaeDecoder, in: bundle)),
+            encoder: try optionalAsset(AssetKey.vaeEncoder, in: bundle).map(function),
+            tokenizer: try await AutoTokenizer.from(modelFolder: url.appendingPathComponent("tokenizer")),
+            batchNormMean: loadNpyFloat32(url.appendingPathComponent("vae_bn_mean.npy")),
+            batchNormVar: loadNpyFloat32(url.appendingPathComponent("vae_bn_var.npy")),
+            batchNormEps: bundle.config.batchNormEps ?? DiffusionDefaults.Image.batchNormEps)
     }
 
     /// `metadata.json` asset keys for FLUX.2. The manifest is the only source of asset
@@ -229,6 +265,32 @@ extension FlowTransformerPipeline {
         let rawData = data[dataStart...]
         return rawData.withUnsafeBytes { ptr in
             Array(ptr.bindMemory(to: Float32.self))
+        }
+    }
+}
+
+extension DiffusionConfig {
+    /// The compute unit `component`'s asset was exported for: its first `compute_units` entry, or
+    /// the GPU if it has none. Throws on a unit the diffusion runtime does not load.
+    func computeUnit(for component: String) throws -> ComputeUnitKind {
+        switch computeUnits?[component]?.first {
+        case nil, "gpu":
+            return .gpu
+        case "neural_engine":
+            return .neuralEngine
+        case let unit?:
+            throw PipelineLoadError.unsupportedConfiguration(
+                "Unsupported compute unit '\(unit)' for component '\(component)'.")
+        }
+    }
+
+    /// Throws unless every asset is listed for the GPU, for pipelines that only load on the GPU
+    /// (FLUX.2, Wan): an asset exported for another unit must not load on the GPU unnoticed.
+    public func requireGPUComputeUnits() throws {
+        for component in (computeUnits ?? [:]).keys.sorted() where try computeUnit(for: component) != .gpu {
+            throw PipelineLoadError.unsupportedConfiguration(
+                "Component '\(component)' is exported for \(computeUnits?[component] ?? []); "
+                    + "this pipeline loads on the GPU only.")
         }
     }
 }

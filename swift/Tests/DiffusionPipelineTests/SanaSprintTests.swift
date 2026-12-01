@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAIShared
 import Foundation
 import Testing
 
@@ -13,7 +14,7 @@ struct SanaSprintTests {
     @Test("Sequential torch draws match torch.randn with a shared generator (seed=42)")
     func torchStreamContinuesAcrossDraws() {
         // g = torch.Generator("cpu").manual_seed(42); torch.randn(1,32,32,32, generator=g) twice
-        var rng = TorchRandomSource(seed: 42)
+        var rng = CoreAIShared.TorchRandomSource(seed: 42)
         let first = rng.normalArray([32 * 32 * 32])
         let second = rng.normalArray([32 * 32 * 32])
         let expectedFirst: [Float] = [1.9269150, 1.4872842, 0.9007172, -2.1055214]
@@ -121,8 +122,34 @@ struct SanaSprintTests {
         #expect(descriptor.promptPrefix == "Prefix:\nUser Prompt: ")
         #expect(descriptor.textInputLength == 506)
         #expect(descriptor.textSequenceLength == 300)
+        #expect(descriptor.computeUnits == nil)
         #expect(bundle.transformerFilename == "Transformer.aimodel")
         #expect(bundle.textEncoderFilename == "TextEncoder.aimodel")
         #expect(bundle.vaeDecoderFilename == "VAEDecoder.aimodel")
+    }
+
+    @Test("Decodes per-component compute units of a Neural Engine bundle")
+    func decodesComputeUnits() throws {
+        let json = """
+            {"type": "sana-sprint", "compute_units": {"transformer": ["neural_engine"], "vae_decoder": ["neural_engine"]}}
+            """
+        let config = try JSONDecoder().decode(DiffusionConfig.self, from: Data(json.utf8))
+        #expect(config.computeUnits?[DiffusionComponentKey.transformer] == ["neural_engine"])
+        #expect(config.computeUnits?[DiffusionComponentKey.vaeDecoder] == ["neural_engine"])
+        #expect(config.computeUnits?[DiffusionComponentKey.textEncoder] == nil)
+    }
+
+    @Test("Maps each component's compute units to the unit it loads on")
+    func mapsComputeUnits() throws {
+        let config = DiffusionConfig(
+            type: .sanaSprint,
+            computeUnits: ["transformer": ["neural_engine"], "text_encoder": ["gpu"], "vae_decoder": ["cpu"]])
+        #expect(try config.computeUnit(for: DiffusionComponentKey.transformer) == .neuralEngine)
+        #expect(try config.computeUnit(for: DiffusionComponentKey.textEncoder) == .gpu)
+        #expect(try DiffusionConfig(type: .sanaSprint).computeUnit(for: "transformer") == .gpu)
+        #expect(try config.computeUnit(for: DiffusionComponentKey.vaeEncoder) == .gpu)
+        #expect(throws: PipelineLoadError.self) {
+            try config.computeUnit(for: DiffusionComponentKey.vaeDecoder)
+        }
     }
 }

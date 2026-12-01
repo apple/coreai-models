@@ -12,7 +12,11 @@ from pathlib import Path
 
 from coreai_models.diffusion.components import get_valid_components
 from coreai_models.diffusion.models import get_pipeline_type
-from coreai_models.diffusion.pipeline import DiffusionExportConfig, export_diffusion
+from coreai_models.diffusion.pipeline import (
+    DiffusionExportConfig,
+    export_diffusion,
+    resolve_palettization,
+)
 from coreai_models.diffusion.presets import DEFAULT_COMPRESSION_PRESET
 from coreai_models.model_registry import try_lookup_preset, try_lookup_preset_by_hf_id
 
@@ -72,8 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--platform",
         default=None,
         choices=["iOS", "macOS"],
-        help="Target platform. iOS defaults to 512 resolution, --single-function, and "
-        "the half img2img reference grid; macOS defaults to 1024 and the full grid.",
+        help="Target platform. FLUX.2: iOS defaults to 512 resolution, --single-function, and "
+        "the half img2img reference grid; macOS defaults to 1024 and the full grid. "
+        "Sana Sprint: iOS exports the float16 Neural Engine build, at the model's native "
+        "resolution, to <model>-ios/.",
     )
     parser.add_argument(
         "--resolution",
@@ -96,6 +102,15 @@ def build_parser() -> argparse.ArgumentParser:
         "the resolution/grid you export. Default: off (one multi-function asset with 8 "
         "entrypoints sharing weights). Needed to name a per-resolution transformer in "
         "--components; implied by --platform iOS.",
+    )
+    parser.add_argument(
+        "--dynamic",
+        action="store_true",
+        help="FLUX.2 only. Export every asset as one 'main' with symbolic shape axes, so a "
+        "single transformer serves any resolution (256-1024), any reference size, and "
+        "multiple img2img reference images. Writes to <output-dir>/<model>-dynamic/. "
+        "Replaces the multi-function and per-resolution variants. Not available with "
+        "--platform iOS.",
     )
     parser.add_argument(
         "--experimental",
@@ -166,6 +181,12 @@ def main() -> None:
             )
     else:
         preset = try_lookup_preset_by_hf_id(args.model, model_type="diffusion")
+    # A platform's own preset (Sana Sprint's iOS build) replaces the default one.
+    if preset is not None and args.platform is not None:
+        platform_preset = try_lookup_preset(
+            preset.short_name, model_type="diffusion", variant=args.platform
+        )
+        preset = platform_preset or preset
 
     if preset is not None:
         hf_model_id = preset.hf_id
@@ -193,7 +214,31 @@ def main() -> None:
 
     pipeline_type = get_pipeline_type(hf_model_id)
 
-    if args.components and args.platform:
+    # Sana Sprint's iOS build is the one re-authored for the Neural Engine.
+    neural_engine = args.platform == "iOS" and pipeline_type == "sana_sprint"
+    if neural_engine and args.compute_precision not in (None, "float16"):
+        parser.error(
+            f"Sana Sprint's --platform iOS build is float16; got --compute-precision "
+            f"{args.compute_precision}."
+        )
+    if neural_engine:
+        for flag, given in [
+            ("--resolution", args.resolution is not None),
+            ("--low-memory", args.low_memory),
+        ]:
+            if given:
+                parser.error(
+                    f"{flag} does not apply to Sana Sprint's --platform iOS build: it is fixed "
+                    "at the model's native resolution."
+                )
+    # Checked here so --dry-run refuses the same presets the export does.
+    try:
+        resolve_palettization(compression, neural_engine)
+    except ValueError as e:
+        parser.error(str(e))
+
+    # Sana Sprint's --platform only picks the build, so it combines with --components.
+    if args.components and args.platform and pipeline_type != "sana_sprint":
         parser.error("Cannot specify both --components and --platform. Use only one.")
 
     # iOS forces single-function: multi-function saves disk but raises peak memory.
@@ -202,8 +247,31 @@ def main() -> None:
     if args.platform == "iOS":
         multifunction = False
 
+    if args.dynamic:
+        if pipeline_type == "wan":
+            parser.error(
+                "--dynamic is not needed for Wan: its transformer is always exported with a "
+                "dynamic frame count. The flag only selects FLUX.2's dynamic registry."
+            )
+        if pipeline_type != "flux2":
+            parser.error(f"--dynamic is only supported for FLUX.2, not {pipeline_type}.")
+        if args.platform == "iOS":
+            parser.error(
+                "--dynamic is not supported with --platform iOS: its peak memory depends on the "
+                "sizes requested at runtime. Drop --platform iOS to export a dynamic bundle."
+            )
+        # One symbolic asset per component, so there are no variants to select.
+        for flag, given in [
+            ("--platform", args.platform is not None),
+            ("--single-function", args.single_function),
+            ("--resolution", args.resolution is not None),
+            ("--low-memory", args.low_memory),
+        ]:
+            if given:
+                _warn(f"{flag} is ignored with --dynamic: one asset serves every resolution.")
+        multifunction = False
     # Warn of unused flags with multifunction.
-    if args.platform is None:
+    elif args.platform is None:
         if args.resolution is not None:
             _warn(
                 "--resolution only applies with --platform; every component is exported without it."
@@ -217,7 +285,7 @@ def main() -> None:
             _warn(
                 f"--resolution {args.resolution} is not used without --single-function: one "
                 "asset holds both resolutions. Select at runtime with the pipeline's "
-                "--decode-resolution, or export with --single-function."
+                "--image-size, or export with --single-function."
             )
         if args.low_memory:
             _warn(
@@ -226,14 +294,16 @@ def main() -> None:
             )
 
     if args.components:
-        valid = get_valid_components(pipeline_type, multifunction=multifunction)
+        valid = get_valid_components(
+            pipeline_type, multifunction=multifunction, dynamic=args.dynamic
+        )
         invalid = [c for c in args.components if c not in valid]
         if invalid:
             # Per-resolution names only exist under --single-function.
             hint = (
                 " Per-resolution/grid names (e.g. transformer_512, "
                 "transformer_img2img_full) require --single-function."
-                if multifunction
+                if multifunction and not args.dynamic
                 else ""
             )
             parser.error(
@@ -242,7 +312,8 @@ def main() -> None:
 
     # Platform-based component selection (FLUX.2 only)
     target_components: list[str] | None = None
-    if args.platform and pipeline_type == "flux2":
+    # --dynamic needs no selection: its registry is exactly the four components to export.
+    if args.platform and pipeline_type == "flux2" and not args.dynamic:
         # Resolve effective resolution: --resolution overrides platform default
         resolution = args.resolution
         if resolution is None:
@@ -298,9 +369,11 @@ def main() -> None:
         components=args.components or target_components,
         compute_precision=compute_precision,
         compression=compression,
+        neural_engine=neural_engine,
         overwrite=args.overwrite,
         include_debug_info=args.include_debug_info,
         multifunction=multifunction,
+        dynamic=args.dynamic,
     )
 
     if args.dry_run:
@@ -314,6 +387,8 @@ def main() -> None:
         else:
             print("  components:        all")
         print(f"  multifunction:     {config.multifunction}")
+        print(f"  dynamic:           {config.dynamic}")
+        print(f"  neural_engine:     {config.neural_engine}")
         print(f"  overwrite:         {config.overwrite}")
         print(f"  include_debug_info: {config.include_debug_info}")
         return

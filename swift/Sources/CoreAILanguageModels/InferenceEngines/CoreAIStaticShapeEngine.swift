@@ -29,6 +29,9 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
     private static let valueCacheName = "value_cache"
     private static let embeddingTableName = "embedding_table"
     private static let hiddenStatesOutputName = "hidden_states"
+    // Per-row scale of a native-quantized (QAT) embedding table: a second `load_embeddings`
+    // output and a third `gather_embeddings` input, present only for those models.
+    private static let embeddingScaleName = "embedding_scale"
     private static let tokenIDsInputName = "in_new_token_ids"
     private static let gatheredOutputName = "out_transformer_input"
 
@@ -84,6 +87,8 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
     // Embedding table loaded once at init.
     private let embeddingTable: NDArray
+    // Its companion per-row scale, for native-quantized checkpoints only (nil otherwise).
+    private let embeddingScale: NDArray?
 
     // Largest query length across all extend functions — used as prefill threshold.
     private let maxQueryLength: Int
@@ -101,6 +106,8 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
     // Token history for implicit prefix caching
     private var history = TokenHistory()
     public private(set) var lastPrefixHitCount: Int = 0
+
+    public var hasRecurrentState: Bool { states.rollback == .startOnly }
 
     // Track in-flight generation via token
     private let tokenBox = GenerationTokenBox()
@@ -203,13 +210,14 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
         try Self.validateIOContract(descriptor: referenceDescriptor, contextBucket: largestContext)
 
-        self.embeddingTable = try await Self.loadEmbeddingTable(from: model)
+        (self.embeddingTable, self.embeddingScale) = try await Self.loadEmbeddingTable(from: model)
 
         // States: classified fixed vs per-bucket from the asset itself.
         self.states = try StaticStateFactory.makeStateSet(
             descriptorsByContext: descriptorsByContext,
             referenceDescriptor: referenceDescriptor,
-            slidingWindow: configuration.overrides?.slidingWindow)
+            slidingWindow: configuration.overrides?.slidingWindow,
+            stateKinds: configuration.states)
 
         // Inputs: the standard filler, plus whichever optional handlers the graph asks for.
         var handlers: [any StaticInputHandler] = []
@@ -267,6 +275,24 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
                 try SlidingWindowInputHandler(
                     window: window, ringDepth: ringDepth,
                     maskDescriptors: slidingMask, stepDescriptors: slidingStep))
+        }
+
+        let deltaNetFlag = BucketedInputDescriptors.collect(
+            DeltaNetInputHandler.updateFlagInputName, from: functionsByKey)
+        let deltaNetConvStep = BucketedInputDescriptors.collect(
+            DeltaNetInputHandler.convStepInputName, from: functionsByKey)
+        let deltaNetSelector = BucketedInputDescriptors.collect(
+            DeltaNetInputHandler.seedSelectorInputName, from: functionsByKey)
+        if !deltaNetFlag.isEmpty || !deltaNetConvStep.isEmpty || !deltaNetSelector.isEmpty {
+            try DeltaNetInputHandler.validate(rollback: self.states.rollback)
+            try DeltaNetInputHandler.validate(
+                updateFlag: deltaNetFlag, convStep: deltaNetConvStep, seedSelector: deltaNetSelector)
+            CLILogger.log("Input handler: gated DeltaNet (recurrent state + conv ring)")
+            handlers.append(
+                DeltaNetInputHandler(
+                    updateFlagDescriptors: deltaNetFlag,
+                    convStepDescriptors: deltaNetConvStep,
+                    seedSelectorDescriptors: deltaNetSelector))
         }
 
         if referenceDescriptor.inputNames.contains(PerLayerEmbeddingsInputHandler.inputName) {
@@ -405,7 +431,7 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         }
     }
 
-    private static func loadEmbeddingTable(from model: AIModel) async throws -> NDArray {
+    private static func loadEmbeddingTable(from model: AIModel) async throws -> (NDArray, NDArray?) {
         CLILogger.log("Loading embeddings...")
         guard let embeddingFunction = try model.loadFunction(named: "load_embeddings") else {
             throw InferenceRuntimeError.invalidState("Cannot load 'load_embeddings'")
@@ -421,13 +447,16 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         var outputViews = InferenceFunction.MutableViews()
         outputViews.insert(&embeddingArray, for: embeddingTableName)
 
-        _ = try await embeddingFunction.run(
+        // A native-quantized table also returns its per-row scale; `run` hands back any output
+        // it was not given a view for.
+        var outputs = try await embeddingFunction.run(
             inputs: [:],
             outputViews: consume outputViews
         )
+        let embeddingScale = outputs.remove(embeddingScaleName)?.ndArray
 
         CLILogger.log("Embeddings loaded: shape=\(embeddingArray.shape)")
-        return embeddingArray
+        return (embeddingArray, embeddingScale)
     }
 
     // MARK: - Function Loading (lazy)
@@ -497,6 +526,47 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
                 "No \(prefix) graph with cache_len > \(currentPosition) and seq_len = \(selectedSeq)")
         }
         return "\(prefix)_\(selected.contextLength)_\(selected.queryLength)"
+    }
+
+    /// Whether the step at `currentPosition` with `remaining` tokens runs a prefill graph. A model
+    /// with recurrent state takes one only when its block starts at the cursor: the states it saved
+    /// (see ``prepareRecurrentStates(blockStart:tokensInBlock:batchSize:cursor:)``) are those at
+    /// the start of the last decode block, not of a wider one.
+    private func usesPrefill(remaining: Int, currentPosition: Int) throws -> Bool {
+        guard remaining > maxQueryLength else { return false }
+        guard hasRecurrentState else { return true }
+        let graphName = try forwardGraph(
+            numInputTokens: remaining, currentPosition: currentPosition, isPrefill: true)
+        return currentPosition % (try queryLength(of: graphName)) == 0
+    }
+
+    /// Readies a model's recurrent states for a block of `batchSize` slots from `blockStart`, the
+    /// first `tokensInBlock` of them tokens, with `cursor` tokens processed; returns the position
+    /// the block's new tokens start at.
+    ///
+    /// A block starts on a multiple of its query length, so it can send processed tokens again.
+    /// A recurrent state already includes them, and their K/V and conv inputs recomputed against
+    /// it would overwrite the cached values with different ones. So the states are saved before a
+    /// block that ends mid-block, and the next block from the same start restores them and
+    /// processes every one of its tokens as new, which writes the same values again. Other models
+    /// keep their states and treat the tokens before `cursor` as already processed.
+    private func prepareRecurrentStates(
+        blockStart: Int, tokensInBlock: Int, batchSize: Int, cursor: Int
+    ) throws -> Int {
+        guard hasRecurrentState, let fixed = states.fixed else { return cursor }
+        if blockStart < cursor {
+            guard fixed.checkpointPosition == blockStart else {
+                throw InferenceRuntimeError.invalidState(
+                    "a block from position \(blockStart) sends processed tokens again, but the "
+                        + "recurrent state was saved "
+                        + (fixed.checkpointPosition.map { "at \($0)" } ?? "at no position"))
+            }
+            fixed.restoreCheckpoint()
+        } else if tokensInBlock < batchSize {
+            fixed.saveCheckpoint(at: blockStart)
+        }
+        if tokensInBlock == batchSize { fixed.discardCheckpoint() }
+        return blockStart
     }
 
     // MARK: - Generate (primary API)
@@ -586,7 +656,7 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             LogitSoftcapProcessor.apply(to: &actualLogits!, cap: Float(softcap))
         }
         let sampleSpan = InstrumentsProfiler.beginSample(strategy: "cpu-fallback")
-        let nextToken = samplingConfig.fallbackSampler(
+        let nextToken = samplingConfig.cpuSampler(
             from: &logitBuffer, tokenHistory: inputTokens[generationStartOffset...], step: step,
             logitSoftcap: softcap)
         sampleSpan.end()
@@ -609,7 +679,7 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
         while currentPosition < totalTokenCount {
             let remaining = totalTokenCount - currentPosition
-            let usePrefill = remaining > maxQueryLength
+            let usePrefill = try usesPrefill(remaining: remaining, currentPosition: currentPosition)
             let graphName = try forwardGraph(
                 numInputTokens: remaining, currentPosition: currentPosition, isPrefill: usePrefill)
             let contextBucket = try contextLength(of: graphName)
@@ -622,31 +692,36 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             let batchStartToken = (currentPosition / batchSize) * batchSize
             let batchEndToken = min(batchStartToken + batchSize - 1, totalTokenCount - 1)
             let tokensInBatch = batchEndToken - batchStartToken + 1
+            let newTokensFrom = try prepareRecurrentStates(
+                blockStart: batchStartToken, tokensInBlock: tokensInBatch, batchSize: batchSize,
+                cursor: currentPosition)
 
             CLILogger.log("Graph: \(graphName), batch=\(batchSize), step=\(batchStartToken), tokens=\(tokensInBatch)")
 
-            let prepareSpan = InstrumentsProfiler.beginPrepareStep(
-                operation: "buildInputs", engine: "StaticShape")
-            let inputs = try await buildInputs(
-                graphName: graphName,
-                batchTokens: inputTokens[batchStartToken...batchEndToken],
-                batchSize: batchSize,
-                alignedStep: batchStartToken,
-                contextBucket: contextBucket
-            )
-            prepareSpan.end()
+            // `profile` ends each span when its body throws too, so a failed step leaves no span open.
+            let inputs = try await InstrumentsProfiler.profile(
+                InstrumentsProfiler.beginPrepareStep(operation: "buildInputs", engine: "StaticShape")
+            ) {
+                try await buildInputs(
+                    graphName: graphName,
+                    batchTokens: inputTokens[batchStartToken...batchEndToken],
+                    batchSize: batchSize,
+                    alignedStep: batchStartToken,
+                    contextBucket: contextBucket,
+                    processedTokenCount: newTokensFrom
+                )
+            }
 
-            let logitsSpan = InstrumentsProfiler.beginLogitsInference(
-                step: batchStartToken, tokens: tokensInBatch, engine: "StaticShape")
-
-            let fn = try loadFunction(named: graphName)
-            let desc = try functionDescriptor(for: graphName)
-
-            var outputs = try await runStaticStep(
-                function: fn, descriptor: desc, inputs: inputs, states: states)
-
-            let logitsArray = outputs.remove(Self.logitsOutputName)?.ndArray
-            logitsSpan.end()
+            let logitsArray = try await InstrumentsProfiler.profile(
+                InstrumentsProfiler.beginLogitsInference(
+                    step: batchStartToken, tokens: tokensInBatch, engine: "StaticShape")
+            ) {
+                let fn = try loadFunction(named: graphName)
+                let desc = try functionDescriptor(for: graphName)
+                var outputs = try await runStaticStep(
+                    function: fn, descriptor: desc, inputs: inputs, states: states)
+                return outputs.remove(Self.logitsOutputName)?.ndArray
+            }
 
             // Extract logits from the last token position.
             if !usePrefill, let logitsArray {
@@ -776,7 +851,7 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
         while processedTokenCount < total {
             let remaining = total - processedTokenCount
-            let usePrefill = remaining > maxQueryLength
+            let usePrefill = try usesPrefill(remaining: remaining, currentPosition: processedTokenCount)
             let graphName = try forwardGraph(
                 numInputTokens: remaining, currentPosition: processedTokenCount, isPrefill: usePrefill)
             let contextBucket = try contextLength(of: graphName)
@@ -796,12 +871,16 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             let newInBatch = tokens[(processedTokenCount - captureFrom)...(batchEndToken - captureFrom)]
             let batchTokens = history.tokens[batchStartToken..<processedTokenCount] + newInBatch
 
+            let newTokensFrom = try prepareRecurrentStates(
+                blockStart: batchStartToken, tokensInBlock: tokensInBatch, batchSize: batchSize,
+                cursor: processedTokenCount)
             let inputs = try await buildInputs(
                 graphName: graphName,
                 batchTokens: batchTokens,
                 batchSize: batchSize,
                 alignedStep: batchStartToken,
-                contextBucket: contextBucket)
+                contextBucket: contextBucket,
+                processedTokenCount: newTokensFrom)
 
             let fn = try loadFunction(named: graphName)
             let desc = try functionDescriptor(for: graphName)
@@ -1024,7 +1103,8 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         batchTokens: Tokens,
         batchSize: Int,
         alignedStep: Int,
-        contextBucket: Int
+        contextBucket: Int,
+        processedTokenCount: Int
     ) async throws -> [String: NDArray] {
         let desc = try functionDescriptor(for: graphName)
 
@@ -1033,7 +1113,8 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             alignedStep: alignedStep,
             batchSize: batchSize,
             slidingWindow: nil,
-            contextBucket: contextBucket)
+            contextBucket: contextBucket,
+            processedTokenCount: processedTokenCount)
 
         // Multimodal: HF masks image-placeholder positions to the pad token BEFORE the
         // per-layer-embedding gather (`llm_input_ids = where(image_mask, pad_token_id,
@@ -1051,7 +1132,8 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
                 alignedStep: alignedStep,
                 batchSize: batchSize,
                 slidingWindow: config.overrides?.slidingWindow,
-                contextBucket: contextBucket)
+                contextBucket: contextBucket,
+                processedTokenCount: processedTokenCount)
         } else {
             pleContext = context
         }
@@ -1077,9 +1159,9 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
                 throw InferenceRuntimeError.invalidState(
                     "No gather function '\(gatherName)' for batch size \(batchSize)")
             }
-            let gatherSpan = InstrumentsProfiler.beginGatherEmbeddings()
-            let gatherResult = try await runGather(tokenIDs: Array(batchTokens), batchSize: batchSize)
-            gatherSpan.end()
+            let gatherResult = try await InstrumentsProfiler.profile(InstrumentsProfiler.beginGatherEmbeddings()) {
+                try await runGather(tokenIDs: Array(batchTokens), batchSize: batchSize)
+            }
             guard var gathered = gatherResult else {
                 throw InferenceRuntimeError.invalidState("Gather '\(gatherName)' returned no output")
             }
@@ -1126,6 +1208,9 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
         var inputs: [String: NDArray] = [Self.tokenIDsInputName: tokenArray]
         inputs[Self.embeddingTableName] = embeddingTable
+        if let embeddingScale, desc.inputNames.contains(Self.embeddingScaleName) {
+            inputs[Self.embeddingScaleName] = embeddingScale
+        }
 
         var outputs = try await fn.run(
             inputs: inputs,
@@ -1153,13 +1238,18 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
     }
 
     /// Rewinds to `tokenIndex` processed tokens. Throws, leaving the engine unchanged, when
-    /// the index is out of range or the sliding-window ring no longer holds the keys the
-    /// restarted forward needs.
+    /// the index is out of range or the states cannot rewind there: a start-only state set
+    /// (recurrent state) only to 0 or the current position, and a sliding-window ring only
+    /// while it still holds the keys the restarted forward needs.
     public func reset(to tokenIndex: Int) async throws {
         try Self.validateResetTarget(tokenIndex, processed: processedTokenCount)
         guard canRewind(to: tokenIndex, alignment: verifyTileWidth ?? 1) else {
+            let reason =
+                states.rollback == .startOnly
+                ? "the model's recurrent state summarizes the whole prefix"
+                : "it needs keys the sliding-window ring has overwritten"
             throw InferenceRuntimeError.invalidState(
-                "reset(to: \(tokenIndex)) needs keys the sliding-window ring has overwritten "
+                "reset(to: \(tokenIndex)) is not possible: \(reason) "
                     + "(\(processedTokenCount) tokens processed). Use reset(to: 0) and replay "
                     + "the prefix.")
         }
@@ -1252,11 +1342,14 @@ extension StaticShapeEngine {
 }
 
 extension StaticShapeEngine.GenerationSequence {
-    public struct Iterator: AsyncIteratorProtocol {
+    /// A class, so that a caller who stops iterating early (a stop sequence, a dropped stream) still
+    /// gives back the engine's active token in `deinit`, as the loop's own finish does.
+    public final class Iterator: AsyncIteratorProtocol {
         public typealias Element = InferenceOutput
         public typealias Failure = Error
 
         private let engine: StaticShapeEngine
+        private let generationToken: GenerationToken
         private var loop: DecodeLoop
 
         init(
@@ -1268,6 +1361,7 @@ extension StaticShapeEngine.GenerationSequence {
             generationToken: GenerationToken
         ) {
             self.engine = engine
+            self.generationToken = generationToken
             self.loop = DecodeLoop(
                 input: input,
                 samplingConfiguration: samplingConfiguration,
@@ -1280,7 +1374,11 @@ extension StaticShapeEngine.GenerationSequence {
             )
         }
 
-        public mutating func next() async throws -> InferenceOutput? {
+        deinit {
+            engine.clearTokenIfActive(generationToken)
+        }
+
+        public func next() async throws -> InferenceOutput? {
             guard loop.shouldContinue() else { return nil }
             let engine = self.engine
             return try await loop.decodeStep { inputTokens in
