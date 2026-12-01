@@ -237,6 +237,10 @@ public protocol InferenceEngine: Sendable {
     /// Defaults to `false`.
     var hasRecurrentState: Bool { get }
 
+    /// Throws when the engine can't serve `config` (for example a sampler backend it doesn't run).
+    /// A requirement, so engines that override it are reached through `any InferenceEngine`.
+    func validateSamplingStrategy(_ config: SamplingConfiguration) throws
+
     /// Whether the engine keeps a prefix cache, as ``EngineOptions/prefixCacheBytes`` asks: only the
     /// pipelined engine does, and only for a model whose state it can copy. Defaults to `false`.
     var prefixCacheEnabled: Bool { get }
@@ -392,6 +396,8 @@ public enum InferenceRuntimeError: Error, LocalizedError {
     case bufferAllocationFailed(String)
     /// The scheduler's wait queue is full. `depth` is the queue limit.
     case queueFull(depth: Int)
+    /// The decoding strategy cannot honor a `DecoderOptions` setting the caller asked for.
+    case unsupportedDecoderOption(String)
     case genericError(String)
 
     /// True for `.queueFull`.
@@ -435,6 +441,8 @@ public enum InferenceRuntimeError: Error, LocalizedError {
             return "GPU buffer allocation failed: \(details)"
         case .queueFull(let depth):
             return "Request queue full (depth: \(depth))"
+        case .unsupportedDecoderOption(let description):
+            return "Unsupported decoder option: \(description)"
         case .genericError(let message):
             return message
         }
