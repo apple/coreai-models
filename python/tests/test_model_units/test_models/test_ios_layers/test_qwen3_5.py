@@ -464,6 +464,131 @@ class TestConvRingWrap:
 
 
 # ---------------------------------------------------------------------------
+# The engine's block protocol
+# ---------------------------------------------------------------------------
+#
+# `CoreAIStaticShapeEngine` starts a block on a multiple of its query length, so a block can
+# send processed tokens again. For a model with recurrent state it saves the conv and
+# recurrent states before a block that ends mid-block, restores them when the next block
+# re-sends from the same start, and flags every real slot new (`ssm_update_flag` 1), so the
+# re-sent tokens' K/V and conv inputs are recomputed from the same state and written with the
+# same values. Only padding slots get flag 0. Run in float64 with large weights, so the
+# DeltaNet output is not drowned out and the comparisons can be tight.
+
+F64 = torch.float64
+
+
+def _float64_model(seed: int) -> Qwen3_5ForCausalLMForiOS:
+    torch.manual_seed(seed)
+    cfg = tiny_config()
+    model = Qwen3_5ForCausalLMForiOS(cfg, torch.device("cpu")).eval().double()
+    for p in model.parameters():  # weights large enough that DeltaNet output matters
+        if p.numel() <= 1:
+            continue
+        if p.is_floating_point():
+            p.data = torch.randn_like(p) * 0.3
+        else:  # int8 embedding table
+            p.data = torch.randint(-8, 9, p.shape, dtype=p.dtype)
+    return model
+
+
+def _block_call(model, state, ids, start, flag) -> torch.Tensor:
+    """One graph call on the block ``ids`` ``(1, q)`` at ``start``; returns ``(q, vocab)``."""
+    kv, v, conv, rec, dims = state
+    q = ids.shape[1]
+    with torch.no_grad():
+        out = model(
+            ids,
+            (torch.arange(q) + start).to(torch.uint16).unsqueeze(0),
+            torch.tensor([start], dtype=torch.int32),
+            causal_mask(CTX, start, q).to(F64),
+            flag.to(F64).unsqueeze(0),
+            torch.tensor([start % dims["ring_width"]], dtype=torch.int32),
+            SSMStateHandler.build_seed_selector(
+                dims["ring_width"], dims["kernel_window"], start, q, dtype=F64
+            ),
+            kv,
+            v,
+            conv,
+            rec,
+        )
+    return out.reshape(q, -1)
+
+
+def _one_shot_logits(model, cfg, ids) -> torch.Tensor:
+    """Every position's logits from one call over the whole sequence, ``(n, vocab)``."""
+    n = ids.shape[1]
+    state = [t.double() if torch.is_tensor(t) else t for t in fresh_state(cfg)]
+    return _block_call(model, state, ids, 0, torch.ones(n))
+
+
+def _engine_logits(model, cfg, ids, prompt_len, query_len, restore=True) -> torch.Tensor:
+    """Every position's logits as the static-shape engine produces them: the prompt in
+    query-length blocks, then one new token per step, each block starting on a multiple of
+    ``query_len``. ``restore=False`` is the mutation: no saved state, and re-sent slots flagged
+    as processed (0) instead of new."""
+    n = ids.shape[1]
+    state = [t.double() if torch.is_tensor(t) else t for t in fresh_state(cfg)]
+    conv, rec = state[2], state[3]
+    checkpoint = None  # (position, conv, recurrent)
+    logits = torch.zeros(n, model.config.vocab_size, dtype=F64)
+    cursor = 0
+    while cursor < n:
+        total = prompt_len if cursor < prompt_len else cursor + 1
+        start = (cursor // query_len) * query_len
+        tokens = min(start + query_len, total) - start
+        new_from = cursor
+        if restore:  # `prepareRecurrentStates`
+            if start < cursor:
+                assert checkpoint is not None and checkpoint[0] == start
+                conv.copy_(checkpoint[1])
+                rec.copy_(checkpoint[2])
+            elif tokens < query_len:
+                checkpoint = (start, conv.clone(), rec.clone())
+            if tokens == query_len:
+                checkpoint = None
+            new_from = start
+        block = torch.zeros(1, query_len, dtype=torch.int32)
+        block[0, :tokens] = ids[0, start : start + tokens]
+        slots = torch.arange(query_len)
+        flag = ((slots < tokens) & (start + slots >= new_from)).to(F64)
+        out = _block_call(model, state, block, start, flag)
+        logits[cursor : start + tokens] = out[cursor - start : tokens]
+        cursor = start + tokens
+    return logits
+
+
+@pytest.mark.parametrize("prompt_len", [13, 17, 21, 23])
+def test_engine_block_protocol_matches_one_shot(prompt_len):
+    """With the engine's save/restore, re-sent slots write the same K/V and conv values, so
+    every token's logits match a single call over the whole sequence."""
+    model = _float64_model(seed=prompt_len)
+    cfg = model.config
+    n = prompt_len + 6
+    ids = torch.randint(1, cfg.vocab_size, (1, n), dtype=torch.int32)
+    reference = _one_shot_logits(model, cfg, ids)
+    got = _engine_logits(model, cfg, ids, prompt_len, QUERY_LEN)
+    scale = reference.abs().max().item()
+    assert scale > 1e-3
+    assert (got - reference).abs().max().item() < 1e-9 * scale
+
+
+@pytest.mark.parametrize("prompt_len", [13, 21])
+def test_engine_block_protocol_without_restore_breaks_parity(prompt_len):
+    """Mutation check: without the saved state, a re-sent slot's K/V and conv input are
+    recomputed against a recurrent state that already includes it, and the logits drift. If
+    this passes, `test_engine_block_protocol_matches_one_shot` is inert."""
+    model = _float64_model(seed=prompt_len)
+    cfg = model.config
+    n = prompt_len + 6
+    ids = torch.randint(1, cfg.vocab_size, (1, n), dtype=torch.int32)
+    reference = _one_shot_logits(model, cfg, ids)
+    got = _engine_logits(model, cfg, ids, prompt_len, QUERY_LEN, restore=False)
+    scale = reference.abs().max().item()
+    assert (got - reference).abs().max().item() > 1e-3 * scale
+
+
+# ---------------------------------------------------------------------------
 # Export contract
 # ---------------------------------------------------------------------------
 

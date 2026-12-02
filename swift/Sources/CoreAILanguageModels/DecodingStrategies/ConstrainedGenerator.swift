@@ -76,15 +76,22 @@ public struct ConstrainedGenerator: DecodingStrategy {
     /// Unlike `ConstrainedDecodingStrategy` which streams per-token, this emits the
     /// entire JSON string as one result after generation completes. The `tokenId` is
     /// set to `invalidTokenId` since this represents aggregated output, not a single token.
+    ///
+    /// Throws `InferenceRuntimeError.unsupportedDecoderOption` for ``DecoderOptions/recordTokenIds``:
+    /// the one result stands for the whole reply, so there are no per-token IDs to record.
     public func decode(
         from input: Input,
         tokenizer: any Tokenizer,
         inferenceEngine: any InferenceEngine,
         samplingConfiguration: SamplingConfiguration,
         options: InferenceOptions,
-        stopSequences: StopSequences
-    ) -> ConstrainedGeneratedSequence {
-        ConstrainedGeneratedSequence(
+        decoderOptions: DecoderOptions
+    ) throws -> ConstrainedGeneratedSequence {
+        if decoderOptions.recordTokenIds {
+            throw InferenceRuntimeError.unsupportedDecoderOption(
+                "ConstrainedGenerator returns the whole reply as one result and cannot record token IDs")
+        }
+        return ConstrainedGeneratedSequence(
             jsonSchema: jsonSchema,
             vocabSize: vocabSize,
             invalidTokenId: Self.invalidTokenId,
@@ -216,6 +223,19 @@ public struct ConstrainedGenerator: DecodingStrategy {
                     penalty: Float(penalty)
                 )
             }
+            if samplingConfiguration.needsAdditiveLogitProcessing {
+                let window =
+                    samplingConfiguration.repetitionPenaltyWindow.map { min($0, generatedTokens.count) }
+                    ?? generatedTokens.count
+                AdditivePenaltyProcessor.apply(
+                    to: &maskedLogits,
+                    recentTokenIds: generatedTokens.suffix(window),
+                    frequencyPenalty: samplingConfiguration.frequencyPenalty ?? 0,
+                    presencePenalty: samplingConfiguration.presencePenalty ?? 0,
+                    logitBias: samplingConfiguration.logitBias
+                )
+            }
+            // Apply the grammar mask last so its token bans stay authoritative over any bias.
             _ = session.applyMask(to: &maskedLogits)
 
             let bestToken = samplingConfiguration.sampleToken(from: &maskedLogits, step: generatedTokens.count)
