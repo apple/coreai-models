@@ -47,6 +47,13 @@ public struct ThinkTagParser {
             self.open = open
             self.close = close
         }
+
+        /// The exit markers for a reply that may hold tool calls: the detected format's, when tools are
+        /// offered and the model has one, and none otherwise.
+        public static func forToolCalls(_ detection: ToolCallDetection?, offered: Bool) -> [ExitMarker] {
+            guard offered, let detection else { return [] }
+            return [ExitMarker(open: detection.openMarker, close: detection.closeMarker)]
+        }
     }
 
     private let format: Format
