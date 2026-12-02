@@ -12,7 +12,8 @@ import Tokenizers
 /// Two formats are supported:
 ///
 /// **Tag-pair**: symmetric open/close markers wrap
-/// reasoning content inline: `<think>reasoning</think>response`.
+/// reasoning content inline: `<think>reasoning</think>response`. A tool call's open marker, given as
+/// an exit marker, also ends the reasoning: a model can write its call before it closes the block.
 ///
 /// **Agentic**: multi-turn message routing where reasoning
 /// is emitted as `to=self` messages and responses as `to=user` messages,
@@ -37,25 +38,38 @@ public struct ThinkTagParser {
     }
 
     private let format: Format
+    /// Markers that end a tag-pair reasoning block as the close does, but stay in the text that
+    /// follows it, such as a tool call's open marker.
+    private let exitMarkers: [String]
     private var buffer: String = ""
     private var insideThink: Bool = false
+    /// Set when reasoning ended at an exit marker: the close the model may still write after the call
+    /// closes nothing, so it is dropped rather than shown as text.
+    private var closeStillDue = false
 
-    public init(open: String = "<think>", close: String = "</think>") {
+    /// - Parameter exitMarkers: Markers that also end a reasoning block and are kept in the text,
+    ///   such as a tool call's open marker. Tag-pair format only.
+    public init(open: String = "<think>", close: String = "</think>", exitMarkers: [String] = []) {
         self.format = .tagPair(open: open, close: close)
+        self.exitMarkers = exitMarkers.filter { !$0.isEmpty }
     }
 
-    public init(format: Format) {
+    public init(format: Format, exitMarkers: [String] = []) {
         self.format = format
+        self.exitMarkers = exitMarkers.filter { !$0.isEmpty }
         if case .agentic = format {
             self.insideThink = true
         }
     }
 
-    /// - Parameter startsInReasoning: The prompt already ends inside a reasoning block, so the
-    ///   output begins as reasoning and the first marker the model writes is the close. See
-    ///   ``promptOpensReasoning(_:tokenizer:format:)``.
-    public init(format: Format, startsInReasoning: Bool) {
-        self.init(format: format)
+    /// - Parameters:
+    ///   - startsInReasoning: The prompt already ends inside a reasoning block, so the output begins
+    ///     as reasoning and the first marker the model writes is the close. See
+    ///     ``promptOpensReasoning(_:tokenizer:format:)``.
+    ///   - exitMarkers: Markers that also end a reasoning block and are kept in the text, such as a
+    ///     tool call's open marker. Tag-pair format only.
+    public init(format: Format, startsInReasoning: Bool, exitMarkers: [String] = []) {
+        self.init(format: format, exitMarkers: exitMarkers)
         if case .tagPair = format, startsInReasoning {
             self.insideThink = true
         }
@@ -112,6 +126,27 @@ public struct ThinkTagParser {
     private mutating func drainTagPair(isFinal: Bool) -> [Event] {
         var events: [Event] = []
         while true {
+            if insideThink, let exit = earliestExitMarker(),
+                buffer.range(of: closeMarkerForTagPair).map({ exit.lowerBound < $0.lowerBound }) ?? true
+            {
+                // A tool call before the close: the reasoning ends here, and the marker stays in the
+                // buffer, as text, so the tool call parser that reads the text sees the call whole.
+                let before = String(buffer[buffer.startIndex..<exit.lowerBound])
+                if !before.isEmpty { events.append(.reasoning(before)) }
+                buffer = String(buffer[exit.lowerBound...])
+                insideThink = false
+                closeStillDue = true
+                continue
+            }
+            if !insideThink, closeStillDue, let close = buffer.range(of: closeMarkerForTagPair),
+                buffer.range(of: openMarkerForTagPair).map({ close.lowerBound < $0.lowerBound }) ?? true
+            {
+                let before = String(buffer[buffer.startIndex..<close.lowerBound])
+                if !before.isEmpty { events.append(.text(before)) }
+                buffer = String(buffer[close.upperBound...])
+                closeStillDue = false
+                continue
+            }
             let marker = insideThink ? closeMarkerForTagPair : openMarkerForTagPair
             let makeEvent: (String) -> Event = insideThink ? { .reasoning($0) } : { .text($0) }
 
@@ -120,8 +155,17 @@ public struct ThinkTagParser {
                 if !before.isEmpty { events.append(makeEvent(before)) }
                 buffer = String(buffer[range.upperBound...])
                 insideThink.toggle()
+                closeStillDue = false
             } else {
-                let safe = isFinal ? buffer.endIndex : lastSafeIndex(forTag: marker)
+                // Also held back: the start of an exit marker inside reasoning, so `<tool_` at the end
+                // of one delta is not emitted as reasoning before the rest arrives, and the start of a
+                // close that is still due.
+                let held =
+                    insideThink
+                    ? [marker] + exitMarkers
+                    : closeStillDue ? [marker, closeMarkerForTagPair] : [marker]
+                let safe =
+                    isFinal ? buffer.endIndex : held.map { lastSafeIndex(forTag: $0) }.min() ?? buffer.endIndex
                 if safe > buffer.startIndex {
                     let toEmit = String(buffer[buffer.startIndex..<safe])
                     if !toEmit.isEmpty { events.append(makeEvent(toEmit)) }
@@ -130,6 +174,11 @@ public struct ThinkTagParser {
                 return events
             }
         }
+    }
+
+    /// The earliest exit marker in the buffer.
+    private func earliestExitMarker() -> Range<String.Index>? {
+        exitMarkers.compactMap { buffer.range(of: $0) }.min { $0.lowerBound < $1.lowerBound }
     }
 
     private var openMarkerForTagPair: String {

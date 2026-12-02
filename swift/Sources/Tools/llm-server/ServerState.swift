@@ -301,6 +301,14 @@ final class ServerState: @unchecked Sendable {
     /// Input modalities the model accepts besides text.
     var modalities: Modalities { Modalities(vision: vision != nil) }
 
+    /// Markers that end a reasoning block for `request` as well as the close: its tool call format's
+    /// open marker, when it offers tools. A reasoning model can write its call before it closes the
+    /// block, and only text outside reasoning reaches the tool call parser.
+    func reasoningExitMarkers(for request: ChatCompletionRequest) -> [String] {
+        guard request.tools?.isEmpty == false, let detection = toolCallDetection else { return [] }
+        return [detection.openMarker]
+    }
+
     func makeToolCallParser() -> ToolCallParser? {
         guard let detection = toolCallDetection else { return nil }
         return ToolCallParser(
