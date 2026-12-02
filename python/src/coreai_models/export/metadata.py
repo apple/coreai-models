@@ -258,7 +258,8 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Gemma 4 E2B IT QAT is a ~5B-parameter instruction-tuned on-device model from "
             "Google's Gemma 4 family using Per-Layer Embeddings, trained with quantization-aware "
             "training; this export targets the text decoder and keeps the checkpoint's own "
-            "quantized weights. "
+            "quantized weights and, unless exported weights-only, its static INT8 activation "
+            "quantization. "
             "Source: https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers"
         ),
     ),
