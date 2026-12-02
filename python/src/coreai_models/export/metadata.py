@@ -85,6 +85,16 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "family. Source: https://huggingface.co/Qwen/Qwen3-8B"
         ),
     ),
+    "togethercomputer/HybridAgent-8B-Agentic": AIModelMetadataFields(
+        author="Together AI",
+        license="MIT",
+        model_description=(
+            "HybridAgent-8B-Agentic is a Qwen3-8B based tool-using agent that "
+            "interleaves text reasoning with latent steps fed back through a "
+            "HybridLink adapter. "
+            "Source: https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic"
+        ),
+    ),
     "Qwen/Qwen3-Coder-30B-A3B-Instruct": AIModelMetadataFields(
         author="Qwen Team",
         license="Apache-2.0",

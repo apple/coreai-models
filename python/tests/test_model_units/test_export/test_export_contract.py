@@ -265,6 +265,27 @@ class TestValidateExportContract:
         with pytest.raises(ValueError, match="do not match reference inputs"):
             model.validate_export_contract(refs, shapes)
 
+    @pytest.mark.parametrize(
+        ("prefill_inputs", "match"),
+        [
+            (("position_ids", "input_ids"), "in-order subsequence"),
+            (("position_ids",), "drops 'input_ids'"),
+        ],
+    )
+    def test_rejects_bad_prefill_inputs(self, config, prefill_inputs, match) -> None:
+        """Prefill inputs must keep main's order, and may only drop defaulted params."""
+
+        class _BadPrefill(_StandardLM):
+            exports_prefill_graph = True
+
+            @override
+            def export_prefill_input_names(self) -> tuple[str, ...]:
+                return prefill_inputs
+
+        m = _BadPrefill(config)
+        with pytest.raises(ValueError, match=match):
+            m.validate_export_contract(*self._built(m, config))
+
 
 class TestReferenceInputsAsArgs:
     """Positional conversion for the quantizer, which takes a tuple not kwargs."""
@@ -517,11 +538,14 @@ class TestRegisteredModelsSatisfyTheContract:
         # checkpoint-derived config, so this stock-default contract check does not
         # apply. Its export contract is covered by the DiffusionGemma model tests.
         contract_skip = {"diffusion_gemma_text"}
+        # Registry keys selected by `model_type_override` whose checkpoints report a
+        # stock transformers model_type.
+        hf_model_type = {"hybridagent": "qwen3"}
 
         for model_type, entry in self._macos_entries():
             if model_type in contract_skip:
                 continue
-            raw = AutoConfig.for_model(model_type)
+            raw = AutoConfig.for_model(hf_model_type.get(model_type, model_type))
             cfg = (
                 getattr(raw, entry.hf_config_attr)
                 if entry.hf_config_attr and hasattr(raw, entry.hf_config_attr)
