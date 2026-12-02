@@ -9,13 +9,27 @@ import Foundation
 import FoundationModels
 
 /// Debug-only `--replay-trajectory`: teacher-forces the latent-reasoning decoder along a reference
-/// trajectory of the reference engine (`parity/reference_greedy.py`, prepared by
-/// `parity/replay_prep.py`) and records, at every decision, what our loop would have done.
+/// trajectory of the reference engine (a greedy run of its `HybridGenerationEngine`) and records, at
+/// every decision, what our loop would have done.
 ///
 /// Text steps feed the reference token; latent steps feed our own `latent_next` and exit exactly
 /// where the reference span ended; tool calls feed the reference's observation tokens.
 
-/// The reference JSON plus the fields `replay_prep.py` adds (HF tokenizer, as `engine.py` uses it).
+/// The reference trajectory, a JSON object with snake_case keys, token ids from the bundle's
+/// tokenizer (`tokenizer(text, add_special_tokens=False)["input_ids"]` for text):
+///
+/// - `prompt_ids`, `prompt_len`: the chat-formatted prompt and its length;
+/// - `generated_ids`: every id after the prompt, `</latent>` included (latent steps are not ids),
+///   observations excluded;
+/// - `latent_span_steps`, `latent_span_exits`: per span, the vectors fed and how it ended
+///   (`anchor`, `max_steps`);
+/// - `observations`: per tool call, `after` (the `generated_ids` count when it was fed), `tag`
+///   (`python`, `search`), `content` (the call's content), `text` (`<result>…</result>` as fed) and
+///   `token_ids` (its tokenization);
+/// - `output`, `end_reason`; `end_tool_tag` (`</python>`, `</search>`), required when `end_reason` is
+///   `tool_cap`: the stop tag of the final, capped tool request;
+/// - optional counters, reported beside ours: `generation_steps`, `latent_steps`, `latent_spans`,
+///   `anchor_exits`, `forced_exits`, `python_calls`, `tool_requests`, `turns`.
 struct ReplayReference: Decodable {
     struct Observation: Decodable {
         /// Number of `generated_ids` before the observation was fed.
@@ -177,6 +191,10 @@ final class TrajectoryReplay: LatentReasoningReplay, @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         self.ref = try decoder.decode(ReplayReference.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        guard ref.endReason != "tool_cap" || ref.endToolTag != nil else {
+            throw InferenceRuntimeError.invalidArgument(
+                "\(path): end_reason tool_cap needs end_tool_tag, the stop tag of the capped tool request")
+        }
         self.config = config
         self.codec = codec
         let firstDiff = Self.firstDiff(ourPrompt, ref.promptIds)
@@ -294,7 +312,8 @@ final class TrajectoryReplay: LatentReasoningReplay, @unchecked Sendable {
         if obsIndex < ref.observations.count && ref.observations[obsIndex].after == pos {
             refTag = "</\(ref.observations[obsIndex].tag)>"
         } else if pos == ref.generatedIds.count && ref.endReason == "tool_cap" {
-            refTag = ref.endToolTag ?? ours ?? "</python>"
+            // Recorded by the reference (required for tool_cap when the file loads).
+            refTag = ref.endToolTag
         } else {
             refTag = nil
         }

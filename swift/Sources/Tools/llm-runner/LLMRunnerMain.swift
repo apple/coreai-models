@@ -113,11 +113,15 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     )
     var rawContinuation: String?
 
+    /// Defaults of `--max-tokens` and `--temperature`, which a latent-reasoning run refuses when changed.
+    static let defaultMaxTokens = 50
+    static let defaultTemperature = 0.7
+
     @Option(help: "Maximum number of tokens to generate (default: 50)")
-    var maxTokens: Int = 50
+    var maxTokens: Int = LLMRunner.defaultMaxTokens
 
     @Option(help: "Temperature for sampling (0.0 = greedy, higher = more random)")
-    var temperature: Double = 0.7
+    var temperature: Double = LLMRunner.defaultTemperature
 
     @Option(name: .customLong("top-k"), help: "Top-K sampling: only consider K most likely tokens (e.g., 50)")
     var topK: Int?
@@ -367,7 +371,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Option(
         name: .customLong("seed"),
         help:
-            "Speculative decoding with temperature sampling: seed the random number generator so a run is reproducible (default: the system generator)."
+            "Speculative decoding with temperature sampling, and latent reasoning: seed the random number generator so a run is reproducible (default: the system generator; latent reasoning: 0)."
     )
     var seed: UInt64?
 
@@ -398,13 +402,6 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     var promptLookupMinNgram: Int = SpeculativeDefaults.lookupMinNgram
 
     @OptionGroup var memoryOptions: MemoryOptions
-
-    @Flag(
-        name: .customLong("no-latent-reasoning"),
-        help:
-            "Decode a bundle that declares `language.latent_reasoning` in metadata.json as plain text generation instead of a latent-reasoning trajectory."
-    )
-    var noLatentReasoning: Bool = false
 
     @Option(
         name: .customLong("trace-json-output"),
@@ -443,7 +440,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Option(
         name: .customLong("replay-trajectory"),
         help:
-            "Latent reasoning, debug: teacher-force the trajectory along this reference (JSON from parity/replay_prep.py) and record where our loop's decisions differ; needs a temperature-0 bundle."
+            "Latent reasoning, debug: teacher-force the trajectory along this reference trajectory (JSON with snake_case keys: prompt_ids, prompt_len, generated_ids, latent_span_steps, latent_span_exits, observations [{after, tag, content, text, token_ids}], output, end_reason, and end_tool_tag when end_reason is tool_cap) and record where our loop's decisions differ; needs a temperature-0 bundle."
     )
     var replayTrajectory: String?
 
@@ -627,11 +624,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         // A bundle that declares `language.latent_reasoning` runs a latent-reasoning trajectory, or
         // scores text when logits are requested.
-        let bundle = try? LanguageModelBundle(from: resolvedPath)
+        let bundle = try LanguageModelBundle(from: resolvedPath)
         let speculating = draftModel != nil || promptLookup || speculative
-        if usesLatentReasoning(bundleConfig: bundle?.language.latentReasoning), let bundle,
-            let config = bundle.language.latentReasoning
-        {
+        if let config = bundle.language.latentReasoning {
             if scoresLatentLogits {
                 if let problem = latentScoringProblem(speculating: speculating) {
                     print("Error: \(problem)")

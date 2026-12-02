@@ -54,16 +54,12 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
     ) throws {
         let model = try LatentDecoderModel(
             config: config, main: preparedModel, options: options, queueLabel: "LatentReasoningPipelinedEngine.queue")
-        guard model.useLatentType == .int32 else {
-            throw InferenceRuntimeError.invalidInputType(
-                "\(config.name): the pipelined latent-reasoning engine needs an int32 "
-                    + "'\(LatentDecoderModel.useLatentInputName)', got \(model.useLatentType)")
-        }
+        try reasoning.validate(vocabSize: model.vocabSize)
         let control = try LatentPipelineControlGraph(
             device: model.device,
             configuration: LatentPipelineControlGraph.Configuration(reasoning, vocabSize: model.vocabSize))
         let depth = Self.depth
-        let logitsBytes = try model.logitsStrides(rows: 1)[1] * 2
+        let logitsBytes = model.logitsBytes
         self.model = model
         self.control = control
         self.recordBuffers = try (0..<depth).map { _ in
@@ -118,29 +114,27 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
             try model.encodePrefill(chunk)
             remaining = remaining.dropFirst(chunk.count)
         }
-        let first = nextUnit
         let firstPosition = model.position
+        var window = LatentPipelineWindow(
+            first: nextUnit, firstPosition: firstPosition, maxSteps: maxSteps,
+            maxContextLength: model.maxContextLength)
+        let first = window.first
         LatentPipelineControlGraph.Record(state: state, nextInput: last).write(to: recordBuffers[first % Self.depth])
         presenceBuffers[first % 2].contents().copyMemory(
             from: presence.buffer.contents(), byteCount: model.vocabSize * MemoryLayout<Float16>.size)
 
-        // Unit u reports step u + 1. One unit past maxSteps keeps the forward of the last reported
-        // step's input encoded before its report is handled.
-        let lastUnit = first + maxSteps
         let (reports, continuation) = AsyncThrowingStream<
             (Int, LatentPipelineControlGraph.Record, ContinuousClock.Instant), Error
         >
         .makeStream()
-        var encoded = first - 1
         func encodeUnit() throws {
-            encoded += 1
-            try encode(unit: encoded, continuation: continuation)
+            try encode(unit: window.advance(), continuation: continuation)
         }
         var stop: Int?
         var timing = LatentPipelineTiming(steps: 0, seconds: 0)
         var failure: Error?
         do {
-            while encoded < min(first + Self.depth - 1, lastUnit) { try encodeUnit() }
+            repeat { try encodeUnit() } while window.encodesAhead(depth: Self.depth)
             var pending: [Int: (LatentPipelineControlGraph.Record, ContinuousClock.Instant)] = [:]
             var next = first + 1
             var received = 0
@@ -154,14 +148,15 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
                     firstDone = firstAt
                     timing = LatentPipelineTiming(steps: next - first - 1, seconds: (done - firstAt).inSeconds)
                     let report = try record.report()
-                    if try !onStep(report) || next == first + maxSteps {
+                    if try !onStep(report) || next == window.lastUnit {
                         stop = next
-                    } else if encoded < lastUnit {
-                        try encodeUnit()
+                    } else {
+                        if window.canEncode { try encodeUnit() }
+                        try window.requireForward(ofStep: next)
                     }
                     next += 1
                 }
-                if stop != nil && received == encoded - first + 1 { break }
+                if stop != nil && received == window.encoded - first + 1 { break }
             }
         } catch {
             failure = error
@@ -172,13 +167,12 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
             await drainQueue()
         }
         await model.stream.currentWorkCompleted()
-        nextUnit = encoded + 1
+        nextUnit = window.encoded + 1
         if let failure { throw failure }
         guard let stop else {
-            throw InferenceRuntimeError.invalidState("pipelined run ended before step \(first + maxSteps)")
+            throw InferenceRuntimeError.invalidState("pipelined run ended before step \(window.lastUnit)")
         }
-        // Keep the forwards through that of the stop step's input (unit `stop`).
-        model.rewind(to: firstPosition + stop - first + 1)
+        model.rewind(to: window.keptPosition(stop: stop))
         return timing
     }
 
@@ -195,10 +189,9 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
         let nextSlot = (u + 1) % depth
         let record = recordBuffers[slot]
         try model.encodeMain(
-            q: 1,
             inputIds: try model.tokenIdsValue(
                 buffer: record, byteOffset: LatentPipelineControlGraph.Record.nextInputOffset, count: 1),
-            latentIn: latentBuffers[(u + depth - 1) % depth], latentInOffset: 0,
+            latentIn: latentBuffers[(u + depth - 1) % depth],
             useLatent: model.useLatentValue(
                 buffer: record, byteOffset: LatentPipelineControlGraph.Record.useLatentOffset),
             logits: logitsBuffers[slot], latentOut: latentBuffers[slot])
@@ -228,4 +221,54 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
             commandBuffer.commit()
         }
     }
+}
+
+/// The units one pipelined run encodes. Unit `u` forwards step `u`'s input (step `first`'s is the
+/// last fed token) at position `firstPosition + u - first` and reports step `u + 1`; up to `depth`
+/// units are in flight. Units past the context are never encoded ahead: the run fails only when a
+/// step it goes on from needs its input forwarded past the context, where the synchronous engine's
+/// forward fails too.
+struct LatentPipelineWindow: Equatable {
+    let first: Int
+    let firstPosition: Int
+    /// The forward of the last reported step's input: one unit past `maxSteps` keeps it encoded
+    /// before that step's report is handled.
+    let lastUnit: Int
+    /// The last unit encoded ahead: `lastUnit`, or the last whose forward fits the context.
+    let encodeLimit: Int
+    /// The last unit encoded so far.
+    private(set) var encoded: Int
+
+    init(first: Int, firstPosition: Int, maxSteps: Int, maxContextLength: Int) {
+        self.first = first
+        self.firstPosition = firstPosition
+        lastUnit = first + maxSteps
+        encodeLimit = min(lastUnit, first + maxContextLength - firstPosition - 1)
+        encoded = first - 1
+    }
+
+    /// Takes the next unit to encode.
+    mutating func advance() -> Int {
+        encoded += 1
+        return encoded
+    }
+
+    /// Whether another unit goes in flight before the first report (the run's first unit is
+    /// always encoded, so a run that starts past the context fails on its forward).
+    func encodesAhead(depth: Int) -> Bool { encoded < min(first + depth - 1, encodeLimit) }
+
+    /// Whether a handled step that goes on encodes one more unit ahead.
+    var canEncode: Bool { encoded < encodeLimit }
+
+    /// Throws unless the input of `step`, which the run goes on from, is forwarded (unit `step`).
+    func requireForward(ofStep step: Int) throws {
+        guard encoded >= step else {
+            throw InferenceRuntimeError.invalidState(
+                "Context full: step \(step - first) of the run needs position \(firstPosition + step - first)")
+        }
+    }
+
+    /// The positions kept after the run stops at `stop`: through the forward of its input (unit
+    /// `stop`), when it fit the context.
+    func keptPosition(stop: Int) -> Int { firstPosition + min(stop, encoded) - first + 1 }
 }

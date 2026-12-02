@@ -120,6 +120,10 @@ struct LLMBenchmark: AsyncParsableCommand {
 
         let bundle = try LanguageModelBundle(from: model)
         try bundle.modelBundle.validateModelAssets()
+        // Refused before the cache is cleared or memory measurement starts.
+        if bundle.language.latentReasoning != nil, let problem = latentReasoningProblem {
+            throw ValidationError(problem)
+        }
         let vocabSize = bundle.vocabSize
 
         let modelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
@@ -222,6 +226,22 @@ struct LLMBenchmark: AsyncParsableCommand {
         }
     }
 
+    /// Why a latent-reasoning bundle cannot run with these options, or nil: it runs one request on
+    /// the pipelined latent-reasoning engine.
+    var latentReasoningProblem: String? {
+        if inferenceEngineVariant != "default" {
+            return "--inference-engine-variant does not apply to a latent-reasoning bundle, which runs on the "
+                + "pipelined latent-reasoning engine"
+        }
+        if let b = batchSize, b > 1 {
+            return "--batch-size above 1 is not supported for a latent-reasoning bundle"
+        }
+        if concurrency > 1 {
+            return "--concurrency above 1 is not supported for a latent-reasoning bundle"
+        }
+        return nil
+    }
+
     /// A bundle that declares `language.latent_reasoning` runs on the pipelined latent-reasoning
     /// engine: the prompt is prefilled, then exactly `generationTokens` single-position steps run,
     /// with EOS and tool calls ignored. The model's control graph decides each step, so some steps
@@ -231,17 +251,6 @@ struct LLMBenchmark: AsyncParsableCommand {
         bundle: LanguageModelBundle, reasoning base: LatentReasoningConfig, options: EngineOptions,
         cacheHit: Bool, measurement: MemoryMeasurement?
     ) async throws {
-        if inferenceEngineVariant != "default" {
-            throw ValidationError(
-                "--inference-engine-variant does not apply to a latent-reasoning bundle, which runs on the "
-                    + "pipelined latent-reasoning engine")
-        }
-        if let b = batchSize, b > 1 {
-            throw ValidationError("--batch-size above 1 is not supported for a latent-reasoning bundle")
-        }
-        if concurrency > 1 {
-            throw ValidationError("--concurrency above 1 is not supported for a latent-reasoning bundle")
-        }
         var reasoning = base
         // One uniform draw per step of the fixed-length decode.
         reasoning.maxResponseTokens = generationTokens

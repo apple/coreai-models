@@ -5,6 +5,7 @@
 
 import ArgumentParser
 import CoreAILanguageModels
+import CoreAIMemoryMeasurement
 import CoreAIShared
 import Foundation
 import Tokenizers
@@ -18,8 +19,8 @@ enum LatentEngineChoice: String, ExpressibleByArgument, CaseIterable, Sendable {
 }
 
 /// Latent reasoning: one trajectory on a bundle whose metadata declares `language.latent_reasoning`
-/// (an `ids_or_latent` decoder with a `latent_next` output). Turned on by the bundle; turned off
-/// with `--no-latent-reasoning`.
+/// (an `ids_or_latent` decoder with a `latent_next` output). Turned on by the bundle; the standard
+/// engines cannot drive such a decoder, so it has no plain-decoding mode.
 extension LLMRunner {
     /// The latent-reasoning options given on the command line.
     var latentReasoningFlags: [String] {
@@ -36,18 +37,8 @@ extension LLMRunner {
         ].compactMap { $0 }
     }
 
-    /// Whether the run decodes a latent-reasoning trajectory: the bundle declares the capability and
-    /// `--no-latent-reasoning` is not set.
-    func usesLatentReasoning(bundleConfig: LatentReasoningConfig?) -> Bool {
-        bundleConfig != nil && !noLatentReasoning
-    }
-
     /// Option problems that do not depend on the bundle, or nil.
     func latentReasoningFlagProblem() -> String? {
-        let flags = latentReasoningFlags
-        if noLatentReasoning && !flags.isEmpty {
-            return "\(flags.joined(separator: ", ")) cannot be used with --no-latent-reasoning"
-        }
         if let n = minLatentSteps, n < 0 { return "--min-latent-steps must be >= 0" }
         if let n = maxLatentSteps, n < 0 { return "--max-latent-steps must be >= 0 (0 for no cap)" }
         if let n = maxResponseTokens, n < 1 { return "--max-response-tokens must be >= 1" }
@@ -63,20 +54,45 @@ extension LLMRunner {
         latentEngine ?? (replayTrajectory != nil || dumpLatents != nil ? .sync : .pipelined)
     }
 
+    /// Options neither latent-reasoning path reads: the bundle's metadata sets sampling, stops and
+    /// the budget, and the latent engines take no variant, warmup or memory measurement. Options
+    /// with a default count as given when they differ from it.
+    var latentIgnoredOptions: [String] {
+        [
+            temperature != Self.defaultTemperature ? "--temperature" : nil,
+            topK != nil ? "--top-k" : nil,
+            topP != nil ? "--top-p" : nil,
+            minP != nil ? "--min-p" : nil,
+            repetitionPenalty != nil ? "--repetition-penalty" : nil,
+            samplingStrategy != "temperature" ? "--sampling-strategy" : nil,
+            synchronousSampling ? "--synchronous-sampling" : nil,
+            !stopTokens.isEmpty ? "--stop-tokens" : nil,
+            inferenceEngineVariant != "default" ? "--inference-engine-variant" : nil,
+            warmup != .defaultMode ? "--warmup" : nil,
+            memoryOptions.measuresMemory ? "memory measurement" : nil,
+            promptList != nil ? "--prompt-list" : nil,
+        ].compactMap { $0 }
+    }
+
     /// Why a latent-reasoning run cannot start with these options, or nil.
     func latentReasoningRunProblem(speculating: Bool) -> String? {
-        let unsupported = [
-            speculating ? "speculative decoding" : nil,
-            rawTokens != nil ? "--raw-tokens" : nil,
-            imagePath != nil ? "--image" : nil,
-            videoPath != nil ? "--video" : nil,
-            jsonSchema != nil ? "--json-schema" : nil,
-            batchPrototypeRows != nil ? "--batch-prototype" : nil,
-            continuation != nil ? "--continuation" : nil,
-        ].compactMap { $0 }
+        let unsupported =
+            [
+                speculating ? "speculative decoding" : nil,
+                rawTokens != nil ? "--raw-tokens" : nil,
+                rawContinuation != nil ? "--raw-continuation" : nil,
+                imagePath != nil ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+                jsonSchema != nil ? "--json-schema" : nil,
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                continuation != nil ? "--continuation" : nil,
+                maxTokens != Self.defaultMaxTokens ? "--max-tokens (the budget is --max-response-tokens)" : nil,
+                applyChatTemplate ? nil : "--apply-chat-template=false (the prompt always takes the bundle's format)",
+            ].compactMap { $0 } + latentIgnoredOptions
         if !unsupported.isEmpty {
-            return "latent reasoning cannot be combined with \(unsupported.joined(separator: ", ")); "
-                + "pass --no-latent-reasoning for plain decoding"
+            return "latent reasoning cannot be combined with \(unsupported.joined(separator: ", ")); it decodes with "
+                + "the bundle's language.latent_reasoning settings (overrides: --min-latent-steps, --max-latent-steps, "
+                + "--max-response-tokens; backend: --latent-engine)"
         }
         if prompt != nil && promptFile != nil {
             return "--prompt and --prompt-file are mutually exclusive"
@@ -116,7 +132,7 @@ extension LLMRunner {
                 jsonSchema != nil ? "--json-schema" : nil,
                 batchPrototypeRows != nil ? "--batch-prototype" : nil,
                 seed != nil ? "--seed" : nil,
-            ].compactMap { $0 } + latentReasoningFlags
+            ].compactMap { $0 } + latentReasoningFlags + latentIgnoredOptions
         if !unsupported.isEmpty {
             return "\(unsupported.joined(separator: ", ")) cannot be combined with --save-logits or --print-logits "
                 + "on a latent-reasoning bundle, which teacher-force the text through main in token mode"
@@ -138,21 +154,36 @@ extension LLMRunner {
         return nil
     }
 
+    /// The prompt of a latent-reasoning run, `--prompt` or `--prompt-file` read as the plain path
+    /// reads it (`--raw-tokens` is refused before).
+    func latentPromptText() throws -> String {
+        guard case .text(let text) = try resolvePromptInput() else {
+            throw ValidationError("latent reasoning takes a text prompt")
+        }
+        return text
+    }
+
+    /// The latent engines' options; clears the bundle's Core AI cache first with `--clear-coreai-cache`.
+    func latentEngineOptions(bundle: LanguageModelBundle) throws -> EngineOptions {
+        if clearCoreAICache {
+            _ = try PreparedModel.clearCache(at: bundle.bundlePath)
+        }
+        return EngineOptions(
+            variant: inferenceEngineVariant,
+            kvCacheStrategy: kvCacheStrategy,
+            kvCacheSize: kvCacheInitialCapacity,
+            prefillChunkSize: chunkSize,
+            prefillChunkThreshold: chunkThreshold,
+            tensorData: bundle.tensorData)
+    }
+
     /// Logits of raw text on a latent-reasoning bundle, written as the plain path's continuation
     /// evaluation (`LogitsWriter.handleEvaluationOutput`). With `--continuation`, the prompt is the
     /// context and the continuation is scored, split as the plain path splits it; without, every
     /// prompt token after the first is scored. Each scored token's logits come from `main` in token
     /// mode on the synchronous engine, teacher-forced one token at a time.
     func runLatentScoring(bundle: LanguageModelBundle) async throws {
-        let text: String
-        if let promptFile {
-            text = try String(contentsOfFile: promptFile, encoding: .utf8)
-        } else {
-            text = prompt ?? ""
-        }
-        if clearCoreAICache {
-            _ = try PreparedModel.clearCache(at: bundle.bundlePath)
-        }
+        let text = try latentPromptText()
         let tokenizer = try await bundle.loadTokenizer()
         let context: [Int32]
         let scored: [Int32]
@@ -183,14 +214,8 @@ extension LLMRunner {
 
         let loadStart = ContinuousClock.now
         FileHandle.standardError.write(Data("⏳ Loading \(bundle.name)...\n".utf8))
-        let options = EngineOptions(
-            variant: inferenceEngineVariant,
-            kvCacheStrategy: kvCacheStrategy,
-            kvCacheSize: kvCacheInitialCapacity,
-            prefillChunkSize: chunkSize,
-            prefillChunkThreshold: chunkThreshold,
-            tensorData: bundle.tensorData)
-        let engine = try await EngineFactory.makeLatentReasoningEngine(bundle: bundle, options: options)
+        let engine = try await EngineFactory.makeLatentReasoningEngine(
+            bundle: bundle, options: try latentEngineOptions(bundle: bundle))
         let scoreStart = ContinuousClock.now
         FileHandle.standardError.write(
             Data("   loaded in \(String(format: "%.1f", (scoreStart - loadStart).inSeconds))s (sync engine)\n".utf8))
@@ -222,25 +247,10 @@ extension LLMRunner {
     }
 
     func runLatentReasoning(bundle: LanguageModelBundle, config: LatentReasoningConfig) async throws {
-        let question: String
-        if let promptFile {
-            question = try String(contentsOfFile: promptFile, encoding: .utf8)
-        } else {
-            question = prompt ?? ""
-        }
-
-        if clearCoreAICache {
-            _ = try PreparedModel.clearCache(at: bundle.bundlePath)
-        }
+        let question = try latentPromptText()
         let loadStart = ContinuousClock.now
         FileHandle.standardError.write(Data("⏳ Loading \(bundle.name)...\n".utf8))
-        let options = EngineOptions(
-            variant: inferenceEngineVariant,
-            kvCacheStrategy: kvCacheStrategy,
-            kvCacheSize: kvCacheInitialCapacity,
-            prefillChunkSize: chunkSize,
-            prefillChunkThreshold: chunkThreshold,
-            tensorData: bundle.tensorData)
+        let options = try latentEngineOptions(bundle: bundle)
         let tokenizer = try await bundle.loadTokenizer()
         let codec = LatentReasoningTokenizerCodec(tokenizer: tokenizer)
         let seed = self.seed ?? 0

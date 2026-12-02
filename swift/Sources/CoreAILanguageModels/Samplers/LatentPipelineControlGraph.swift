@@ -146,20 +146,44 @@ final class LatentPipelineControlGraph: @unchecked Sendable {
     private let stateOutSlot: Int
     private let presenceOutSlot: Int
 
+    /// Throws `InferenceRuntimeError.invalidArgument` for configuration values that come from bundle
+    /// metadata (see `LatentControlGraph.init`), and for latent bounds or a draw table outside
+    /// `0...Int32.max`.
     init(device: MTLDevice, configuration: Configuration) throws {
         let sampling = configuration.sampling
         let v = sampling.vocabSize
         precondition(v > 0, "vocabSize must be positive")
-        precondition(sampling.temperature >= 0, "temperature must be non-negative")
-        if let k = sampling.topK { precondition(k > 0, "topK must be positive") }
+        guard sampling.temperature >= 0 else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning.temperature must be >= 0, got \(sampling.temperature)")
+        }
+        if let k = sampling.topK, k < 1 {
+            throw InferenceRuntimeError.invalidArgument("top_k must be positive when set, got \(k)")
+        }
         let ids = sampling.blockedOutOfThink.union(sampling.blockedInThink).union([
             sampling.latentCloseTokenId, configuration.latentOpenTokenId, configuration.thinkOpenTokenId,
             configuration.thinkCloseTokenId,
         ])
-        precondition(ids.allSatisfy { $0 >= 0 && Int($0) < v }, "special and blocked ids must be in the vocabulary")
-        precondition(
-            configuration.minLatentSteps >= 0 && configuration.maxLatentSteps >= 0, "latent bounds must be >= 0")
-        precondition(configuration.randomCount > 0, "randomCount must be positive")
+        if let bad = ids.sorted().first(where: { $0 < 0 || Int($0) >= v }) {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning: special token id \(bad) is outside the vocabulary of \(v)")
+        }
+        let int32Range = 0...Int(Int32.max)
+        guard int32Range.contains(configuration.minLatentSteps) else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning.min_latent_steps must be in \(int32Range), "
+                    + "got \(configuration.minLatentSteps)")
+        }
+        guard int32Range.contains(configuration.maxLatentSteps) else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning.max_latent_steps must be in \(int32Range), "
+                    + "got \(configuration.maxLatentSteps)")
+        }
+        guard (1...Int(Int32.max)).contains(configuration.randomCount) else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning.max_response_tokens must be in 1...\(Int32.max), "
+                    + "got a draw table of \(configuration.randomCount)")
+        }
         self.configuration = configuration
 
         let graph = MPSGraph()

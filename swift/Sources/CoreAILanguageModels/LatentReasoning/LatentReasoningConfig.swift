@@ -93,7 +93,7 @@ public struct LatentReasoningConfig: Codable, Sendable, Equatable {
         self.systemPrompt = systemPrompt
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case decoderInputs = "decoder_inputs"
         case latentOpenTokenId = "latent_open_token_id"
         case latentCloseTokenId = "latent_close_token_id"
@@ -153,6 +153,41 @@ public struct LatentReasoningConfig: Codable, Sendable, Equatable {
                 "language.latent_reasoning.decoder_inputs is \(decoderInputs.map { "'\($0)'" } ?? "missing"); "
                     + "only '\(Self.idsOrLatentDecoderInputs)' (main(input_ids, position_ids, latent_in, use_latent)) "
                     + "is supported. Re-export the bundle with `uv run coreai.llm.export hybridagent-8b-agentic`.")
+        }
+    }
+
+    /// Throws `InferenceRuntimeError.invalidArgument`, naming the metadata key, for a value no
+    /// trajectory can decode with: a special or EOS token id outside `0..<vocabSize`, negative latent
+    /// bounds, a budget below 1, or sampling settings out of range (temperature < 0, top_k < 0,
+    /// top_p ≤ 0, repetition_penalty ≤ 0).
+    public func validate(vocabSize: Int) throws {
+        func fail(_ key: String, _ message: String) -> InferenceRuntimeError {
+            InferenceRuntimeError.invalidArgument("language.latent_reasoning.\(key) \(message)")
+        }
+        let ids: [(String, Int32)] = [
+            ("latent_open_token_id", latentOpenTokenId), ("latent_close_token_id", latentCloseTokenId),
+            ("think_open_token_id", thinkOpenTokenId), ("think_close_token_id", thinkCloseTokenId),
+        ]
+        for (key, id) in ids + eosTokenIds.map({ ("eos_token_ids", $0) }) where id < 0 || Int(id) >= vocabSize {
+            throw fail(key, "has id \(id), outside the vocabulary of \(vocabSize)")
+        }
+        let int32Max = Int(Int32.max)
+        guard (0...int32Max).contains(minLatentSteps) else {
+            throw fail("min_latent_steps", "must be in 0...\(int32Max), got \(minLatentSteps)")
+        }
+        guard (0...int32Max).contains(maxLatentSteps) else {
+            throw fail("max_latent_steps", "must be in 0...\(int32Max) (0 for no cap), got \(maxLatentSteps)")
+        }
+        guard (1...int32Max).contains(maxResponseTokens) else {
+            throw fail("max_response_tokens", "must be in 1...\(int32Max), got \(maxResponseTokens)")
+        }
+        guard temperature.isFinite, temperature >= 0 else {
+            throw fail("temperature", "must be >= 0, got \(temperature)")
+        }
+        guard topK >= 0 else { throw fail("top_k", "must be >= 0 (0 for no top-k), got \(topK)") }
+        guard topP > 0 else { throw fail("top_p", "must be > 0, got \(topP)") }
+        guard repetitionPenalty > 0 else {
+            throw fail("repetition_penalty", "must be > 0, got \(repetitionPenalty)")
         }
     }
 }

@@ -5,7 +5,6 @@
 
 import Foundation
 import Metal
-import MetalPerformanceShaders
 import MetalPerformanceShadersGraph
 import TestUtilities
 import Testing
@@ -465,10 +464,10 @@ struct LatentControlGraphTests {
         }
     }
 
-    // MARK: - Execution paths
+    // MARK: - Execution
 
-    @Test("runAsync, command-buffer encode and a logits offset give the same result as run")
-    func executionPaths() async throws {
+    @Test("A logits offset binds the row in place and gives the same result")
+    func logitsOffset() throws {
         let graph = try LatentControlGraph(device: device, configuration: Self.sampled)
         var rng = SeededRandomNumberGenerator(seed: 7)
         let logits = Self.randomLogits(rng: &rng)
@@ -476,20 +475,6 @@ struct LatentControlGraphTests {
         presence.reset(to: Self.randomSeen(rng: &rng, count: 300))
         let expected = graph.run(
             on: queue, logits: logitsBuffer, presence: presence.buffer, mode: .textInsideThink, random: 0.37)
-
-        let asyncResult: LatentControlGraph.Result? = await withCheckedContinuation { cont in
-            graph.runAsync(
-                on: queue, logits: logitsBuffer, presence: presence.buffer, mode: .textInsideThink, random: 0.37
-            ) { result, _ in cont.resume(returning: result) }
-        }
-        #expect(asyncResult == expected)
-
-        let commandBuffer = MPSCommandBuffer(from: queue)
-        graph.encode(
-            to: commandBuffer, logits: logitsBuffer, presence: presence.buffer, mode: .textInsideThink, random: 0.37)
-        commandBuffer.commit()
-        await commandBuffer.completed()
-        #expect(LatentControlGraph.Result(buffer: graph.outputBuffer) == expected)
 
         // The same logits as row 2 of a [3, V] buffer, bound in place.
         let rowBytes = Self.vocab * MemoryLayout<Float16>.size
@@ -503,42 +488,19 @@ struct LatentControlGraphTests {
         #expect(offset == expected)
     }
 
-    // MARK: - Micro-benchmark
-
-    @Test("Benchmark: mean synchronous latency per call at V = 151671")
-    func benchmark() throws {
-        let graph = try LatentControlGraph(device: device, configuration: Self.sampled)
-        var rng = SeededRandomNumberGenerator(seed: 8)
-        let logits = Self.randomLogits(rng: &rng)
-        let seen = Self.randomSeen(rng: &rng, count: 2000)
-        upload(logits)
-        presence.reset(to: seen)
-        for _ in 0..<20 {
-            graph.run(on: queue, logits: logitsBuffer, presence: presence.buffer, mode: .textInsideThink, random: 0.5)
-        }
-        let iterations = 500
-        let clock = ContinuousClock()
-        let modes: [Mode] = [.textOutsideThink, .textInsideThink, .latent]
-        let gpu = clock.measure {
-            for i in 0..<iterations {
-                graph.run(
-                    on: queue, logits: logitsBuffer, presence: presence.buffer, mode: modes[i % 3],
-                    random: Float.random(in: 0..<1, using: &rng))
+    @Test("Metadata values out of range throw instead of trapping")
+    func rejectsBadMetadata() {
+        var negative = Self.sampled
+        negative.temperature = -0.1
+        var outside = Self.sampled
+        outside.latentCloseTokenId = Int32(Self.vocab)
+        var blocked = Self.sampled
+        blocked.blockedInThink.insert(-1)
+        for configuration in [negative, outside, blocked] {
+            #expect(throws: InferenceRuntimeError.self) {
+                _ = try LatentControlGraph(device: device, configuration: configuration)
             }
         }
-        var cpuRng = SeededRandomNumberGenerator(seed: 9)
-        let cpu = clock.measure {
-            for _ in 0..<100 {
-                _ = Self.cpuToken(logits, seen: seen, mode: .textInsideThink, config: Self.sampled, rng: &cpuRng)
-            }
-        }
-        func ms(_ d: Duration, _ n: Int) -> Double {
-            (Double(d.components.seconds) * 1e3 + Double(d.components.attoseconds) / 1e15) / Double(n)
-        }
-        let gpuMs = ms(gpu, iterations)
-        let cpuMs = ms(cpu, 100)
-        print("LatentControlGraph benchmark: GPU sync \(gpuMs) ms/call, CPU path \(cpuMs) ms/call (V=\(Self.vocab))")
-        #expect(gpuMs > 0)
     }
 }
 
@@ -724,6 +686,24 @@ struct LatentControlGraphPipelinedTests {
         #expect(record.event == LatentStepReport.Event.latent.rawValue && record.latentSteps == 10_001)
         let anchor = try step(graph, logits: Self.peaked(Self.latentClose), state: Self.latent(steps: 10_000)).0
         #expect(anchor.event == LatentStepReport.Event.anchorExit.rawValue)
+    }
+
+    @Test("Metadata values out of range throw instead of trapping")
+    func rejectsBadMetadata() {
+        let base = Self.reasoning()
+        var badIds = base
+        badIds.thinkOpenTokenId = Int32(Self.vocab)
+        var badMin = base
+        badMin.minLatentSteps = -1
+        var badMax = base
+        badMax.maxLatentSteps = Int(Int32.max) + 1
+        var badTemperature = base
+        badTemperature.temperature = -1
+        for config in [badIds, badMin, badMax, badTemperature] {
+            #expect(throws: InferenceRuntimeError.self) {
+                _ = try LatentPipelineControlGraph(device: device, configuration: .init(config, vocabSize: Self.vocab))
+            }
+        }
     }
 
     @Test(

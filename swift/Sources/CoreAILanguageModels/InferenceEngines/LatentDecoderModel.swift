@@ -17,7 +17,6 @@ final class LatentDecoderModel {
     /// Decoder output carrying the next latent input embedding of every position, `[1, q, hidden]`;
     /// the runtime feeds back the last row.
     static let latentOutputName = "latent_next"
-    private let latentDesc: NDArrayDescriptor
     /// `main` inputs beside the token ids and position ids.
     static let latentInputName = "latent_in"
     static let useLatentInputName = "use_latent"
@@ -30,7 +29,8 @@ final class LatentDecoderModel {
     /// Tokens per prefill chunk.
     let chunkSize: Int
     let maxContextLength: Int
-    let useLatentType: NDArray.ScalarType
+    /// Bytes of one `[1, 1, vocabSize]` logits output.
+    let logitsBytes: Int
     /// Positions in the KV cache: the next forward starts here.
     private(set) var position = 0
 
@@ -44,7 +44,9 @@ final class LatentDecoderModel {
     private let keyCacheScalarType: NDArray.ScalarType
     private let valueCacheScalarType: NDArray.ScalarType
     private let positionIdsDesc: NDArrayDescriptor
-    private let logitsDesc: NDArrayDescriptor
+    /// Strides of the one-position `logits` and `latent_next` outputs.
+    private let logitsStrides: [Int]
+    private let latentStrides: [Int]
     private let tokenIdsDesc: NDArrayDescriptor
     private var kvCache: any CoreAIKVCache
     /// `[0, 1, …, maxContextLength - 1]`; every forward binds its `0..<position+q` prefix.
@@ -97,7 +99,6 @@ final class LatentDecoderModel {
                     + "Bundles with a [1, 1, hidden] latent_next predate this contract: re-export with "
                     + "`uv run coreai.llm.export hybridagent-8b-agentic`.")
         }
-        self.latentDesc = latentDesc
 
         // Inputs: input_ids, position_ids, latent_in, use_latent.
         let inputNames = descriptor.inputNames
@@ -116,11 +117,12 @@ final class LatentDecoderModel {
             tokenIdsDesc.scalarType == .int32,
             case .ndArray(let latentInDesc) = descriptor.inputDescriptor(of: Self.latentInputName),
             latentInDesc.scalarType == .float16, latentInDesc.shape.last == hidden,
-            case .ndArray(let useDesc) = descriptor.inputDescriptor(of: Self.useLatentInputName)
+            case .ndArray(let useDesc) = descriptor.inputDescriptor(of: Self.useLatentInputName),
+            useDesc.scalarType == .int32
         else {
             throw InferenceRuntimeError.invalidInputType(
-                "\(config.name): int32 '\(inputIdsName)' and float16 [1, 1, \(hidden)] '\(Self.latentInputName)' required"
-            )
+                "\(config.name): int32 '\(inputIdsName)', float16 [1, 1, \(hidden)] '\(Self.latentInputName)' and "
+                    + "int32 [1] '\(Self.useLatentInputName)' required")
         }
         guard case .ndArray(let posDesc) = descriptor.inputDescriptor(of: positionIdsName), posDesc.scalarType == .int32
         else {
@@ -142,7 +144,10 @@ final class LatentDecoderModel {
         self.hiddenSize = hidden
         self.chunkSize = prefillQueryLength(prefillChunkSize: config.prefillChunkSize, maxContextLength: maxContext)
         self.maxContextLength = maxContext
-        self.useLatentType = useDesc.scalarType
+        let logitsStrides = try resolvedStrides(descriptor: logitsDesc, shape: [1, 1, config.vocabSize])
+        self.logitsStrides = logitsStrides
+        self.logitsBytes = logitsStrides[1] * 2
+        self.latentStrides = try resolvedStrides(descriptor: latentDesc, shape: [1, 1, hidden])
         self.function = fn
         self.prefillFunction = prefillFunction
         self.inputIdsName = inputIdsName
@@ -153,7 +158,6 @@ final class LatentDecoderModel {
         self.keyCacheScalarType = keyDesc.scalarType
         self.valueCacheScalarType = valueDesc.scalarType
         self.positionIdsDesc = posDesc
-        self.logitsDesc = logitsDesc
         self.tokenIdsDesc = tokenIdsDesc
         self.kvCache = try KVCacheFactory.make(
             options: options, device: device, keyReqs: keyDesc, valueReqs: valueDesc, maxContextLength: maxContext)
@@ -198,11 +202,6 @@ final class LatentDecoderModel {
         return b
     }
 
-    /// Strides of a `[1, rows, vocabSize]` logits output.
-    func logitsStrides(rows: Int) throws -> [Int] {
-        try resolvedStrides(descriptor: logitsDesc, shape: [1, rows, vocabSize])
-    }
-
     /// Moves the position back to `newPosition` (≤ the current one); later KV rows are overwritten
     /// by the next forwards. Only while no forward is in flight.
     func rewind(to newPosition: Int) {
@@ -225,10 +224,10 @@ final class LatentDecoderModel {
             strides: try resolvedStrides(descriptor: tokenIdsDesc, shape: shape))
     }
 
-    /// `use_latent` (`[1]` of `useLatentType`) at `byteOffset` in `buffer`.
+    /// `use_latent` (int32 `[1]`) at `byteOffset` in `buffer`.
     func useLatentValue(buffer: MTLBuffer, byteOffset: Int = 0) -> InferenceFunction.AsyncValue {
         unsafe InferenceFunction.AsyncValue(
-            unsafeBuffer: buffer, byteOffset: byteOffset, scalarType: useLatentType, shape: [1], strides: [1])
+            unsafeBuffer: buffer, byteOffset: byteOffset, scalarType: .int32, shape: [1], strides: [1])
     }
 
     // MARK: - Encoding
@@ -260,28 +259,26 @@ final class LatentDecoderModel {
         position += q
     }
 
-    /// Encodes `main` on `q` positions from the current one and advances past them: `logits`
-    /// (`[1, q, vocabSize]` at `logitsStrides(rows:)`) and `latentOut` (`latent_next`, `[1, q, hidden]` at
-    /// `latentStrides(rows:)`) are written. `latent_in` is the `[1, 1, hidden]` row at `latentInOffset` bytes
-    /// in `latentIn` (the last row of the previous forward's `latent_next`).
+    /// Encodes `main` on one position (the current one) and advances past it: `logits`
+    /// (`[1, 1, vocabSize]`, `logitsBytes`) and `latentOut` (`latent_next`, `[1, 1, hidden]` float16) are
+    /// written. `latent_in` is the `[1, 1, hidden]` row at the start of `latentIn` (the previous
+    /// forward's `latent_next`).
     func encodeMain(
-        q: Int, inputIds: InferenceFunction.AsyncValue, latentIn: MTLBuffer, latentInOffset: Int,
-        useLatent: InferenceFunction.AsyncValue, logits: MTLBuffer, latentOut: MTLBuffer
+        inputIds: InferenceFunction.AsyncValue, latentIn: MTLBuffer, useLatent: InferenceFunction.AsyncValue,
+        logits: MTLBuffer, latentOut: MTLBuffer
     ) throws {
-        guard position + q <= maxContextLength else {
-            throw InferenceRuntimeError.invalidState("Context full: \(position) + \(q) > \(maxContextLength)")
+        guard position + 1 <= maxContextLength else {
+            throw InferenceRuntimeError.invalidState("Context full: \(position) + 1 > \(maxContextLength)")
         }
-        try ensureCapacity(q)
+        try ensureCapacity(1)
         let inputs: [String: InferenceFunction.AsyncValue] = [
-            positionIdsName: try positionValue(count: q),
+            positionIdsName: try positionValue(count: 1),
             inputIdsName: inputIds,
             Self.latentInputName: unsafe InferenceFunction.AsyncValue(
-                unsafeBuffer: latentIn, byteOffset: latentInOffset, scalarType: .float16, shape: [1, 1, hiddenSize],
+                unsafeBuffer: latentIn, byteOffset: 0, scalarType: .float16, shape: [1, 1, hiddenSize],
                 strides: [hiddenSize, hiddenSize, 1]),
             Self.useLatentInputName: useLatent,
         ]
-        let logitsShape = [1, q, vocabSize]
-        let logitsStrides = try logitsStrides(rows: q)
 
         var keyState = keyStateValue()
         var valState = valueStateValue()
@@ -290,21 +287,17 @@ final class LatentDecoderModel {
         states.insert(&valState, for: valueCacheName)
 
         var logitsValue = unsafe InferenceFunction.AsyncMutableValue(
-            unsafeBuffer: logits, byteOffset: 0, scalarType: .float16, shape: logitsShape, strides: logitsStrides)
+            unsafeBuffer: logits, byteOffset: 0, scalarType: .float16, shape: [1, 1, vocabSize],
+            strides: logitsStrides)
         var latentValue = unsafe InferenceFunction.AsyncMutableValue(
-            unsafeBuffer: latentOut, byteOffset: 0, scalarType: .float16, shape: [1, q, hiddenSize],
-            strides: try latentStrides(rows: q))
+            unsafeBuffer: latentOut, byteOffset: 0, scalarType: .float16, shape: [1, 1, hiddenSize],
+            strides: latentStrides)
         var outputs = InferenceFunction.AsyncMutableViews()
         outputs.insert(&logitsValue, for: logitsName)
         outputs.insert(&latentValue, for: Self.latentOutputName)
 
         _ = try function.encode(inputs: inputs, states: consume states, outputViews: consume outputs, to: stream)
-        position += q
-    }
-
-    /// Strides of a `[1, rows, hidden]` `latent_next` output; row `r` starts at `r * strides[1]` elements.
-    func latentStrides(rows: Int) throws -> [Int] {
-        try resolvedStrides(descriptor: latentDesc, shape: [1, rows, hiddenSize])
+        position += 1
     }
 
     private func positionValue(count: Int) throws -> InferenceFunction.AsyncValue {

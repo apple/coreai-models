@@ -39,6 +39,37 @@ struct PythonInterpreterToolTests {
         #expect(out.count == 2000)
     }
 
+    @Test("counts characters, not bytes, across chunks: 2-byte characters fill the 2000-character cap")
+    func multiByteLimit() async throws {
+        // Escaped: a literal é in the argument may reach Python decomposed (e + U+0301).
+        let out = try await run("print('\\u00e9' * 5000)")
+        #expect(out.hasPrefix("OutputLimitExceeded:\n"))
+        #expect(out.unicodeScalars.count == 2000)
+        #expect(out.unicodeScalars.dropFirst("OutputLimitExceeded:\n".unicodeScalars.count).allSatisfy { $0 == "é" })
+    }
+
+    @Test("stops a process at the raw byte cap even when the characters fit")
+    func rawByteLimit() async throws {
+        // 2001 four-byte scalars are 8004 bytes: the first 8000 bytes decode to exactly 2000
+        // characters, so only the raw cap (max(4096, 4 * 2000) bytes) ends the call, well before
+        // the sleep or the 20 s timeout.
+        let start = ContinuousClock.now
+        let out = try await run(
+            "import sys, time\nsys.stdout.write('\\U0001F600' * 2001)\nsys.stdout.flush()\ntime.sleep(30)")
+        #expect(ContinuousClock.now - start < .seconds(10))
+        #expect(out.hasPrefix("OutputLimitExceeded:\n\u{1F600}"))
+        #expect(out.unicodeScalars.count == 2000)
+        #expect(!out.contains("Timeout"))
+    }
+
+    @Test("returns soon after Python exits while a child still holds the pipes")
+    func orphanedChild() async throws {
+        let start = ContinuousClock.now
+        let out = try await run("import subprocess\nsubprocess.Popen(['sleep', '5'])\nprint('done')")
+        #expect(out == "done")
+        #expect(ContinuousClock.now - start < .seconds(4))
+    }
+
     @Test("times out")
     func timeout() async throws {
         let quick = PythonInterpreterTool(pythonPath: toolPython, timeout: 1)

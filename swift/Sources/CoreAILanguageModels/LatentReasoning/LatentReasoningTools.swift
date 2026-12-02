@@ -168,6 +168,21 @@ package struct PythonInterpreterTool: Tool {
         var limitReason: String?
     }
 
+    /// The scalars of `bytes` without a trailing, incomplete UTF-8 sequence: a character split
+    /// across chunks is decoded once its last byte arrives, not as U+FFFD before.
+    static func completeScalars(_ bytes: Data) -> String.UnicodeScalarView {
+        let count = bytes.count
+        var lead = count - 1
+        while lead >= 0, count - lead < 4, bytes[bytes.startIndex + lead] & 0xC0 == 0x80 { lead -= 1 }
+        var complete = count
+        if lead >= 0 {
+            let b = bytes[bytes.startIndex + lead]
+            let length = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1
+            if lead + length > count { complete = lead }
+        }
+        return String(decoding: bytes.prefix(complete), as: UTF8.self).unicodeScalars
+    }
+
     func run(_ code: String) -> String {
         let maxOutputBytes = max(4_096, maxOutputChars * 4)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -204,9 +219,9 @@ package struct PythonInterpreterTool: Tool {
                 capture.rawCount += kept.count
                 if !kept.isEmpty {
                     // Re-decode the stream so a character split across chunks is counted once.
-                    let before = String(decoding: capture.raw[stream], as: UTF8.self).unicodeScalars.count
+                    let before = Self.completeScalars(capture.raw[stream]).count
                     capture.raw[stream].append(kept)
-                    let decoded = String(decoding: capture.raw[stream], as: UTF8.self).unicodeScalars
+                    let decoded = Self.completeScalars(capture.raw[stream])
                     let newScalars = decoded.count - before
                     let remaining = maxChars - capture.charCount
                     if remaining > 0 {

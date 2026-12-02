@@ -37,8 +37,15 @@ extension LatentReasoningConfig {
         let ids = try tokenizer.applyChatTemplate(
             messages: messages, chatTemplate: nil, addGenerationPrompt: true, truncation: false,
             maxLength: nil, tools: nil)
-        var text = tokenizer.decode(tokens: ids, skipSpecialTokens: false)
-        while text.hasSuffix("\n") { text.removeLast() }
-        return (ids.map(Int32.init), text.hasSuffix("<think>"))
+        let text = tokenizer.decode(tokens: ids, skipSpecialTokens: false)
+        return (ids.map(Int32.init), Self.endsInThink(text))
+    }
+
+    /// Whether a decoded prompt ends inside a `<think>` block: `<think>` last, trailing newlines aside
+    /// (a prompt that closes an empty block, `<think>\n\n</think>\n\n`, does not).
+    package static func endsInThink(_ decoded: String) -> Bool {
+        var text = decoded[...]
+        while text.hasSuffix("\n") { text = text.dropLast() }
+        return text.hasSuffix("<think>")
     }
 }

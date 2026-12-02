@@ -129,13 +129,25 @@ final class LatentControlGraph: @unchecked Sendable {
     private var cachedLogits: (buffer: MTLBuffer, offset: Int, data: MPSGraphTensorData)?
     private var cachedPresence: (buffer: MTLBuffer, data: MPSGraphTensorData)?
 
+    /// Throws `InferenceRuntimeError.invalidArgument` for configuration values that come from bundle
+    /// metadata: a negative temperature, a top-k below 1 (a config's top_k of 0 is nil here), or a
+    /// special token id outside the vocabulary.
     init(device: MTLDevice, configuration: Configuration) throws {
         let v = configuration.vocabSize
         precondition(v > 0, "vocabSize must be positive")
-        precondition(configuration.temperature >= 0, "temperature must be non-negative")
-        if let k = configuration.topK { precondition(k > 0, "topK must be positive") }
-        let allBlocked = configuration.blockedOutOfThink.union(configuration.blockedInThink)
-        precondition(allBlocked.allSatisfy { $0 >= 0 && Int($0) < v }, "blocked ids must be in the vocabulary")
+        guard configuration.temperature >= 0 else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning.temperature must be >= 0, got \(configuration.temperature)")
+        }
+        if let k = configuration.topK, k < 1 {
+            throw InferenceRuntimeError.invalidArgument("top_k must be positive when set, got \(k)")
+        }
+        let ids = configuration.blockedOutOfThink.union(configuration.blockedInThink)
+            .union([configuration.latentCloseTokenId])
+        if let bad = ids.sorted().first(where: { $0 < 0 || Int($0) >= v }) {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.latent_reasoning: special token id \(bad) is outside the vocabulary of \(v)")
+        }
         self.configuration = configuration
 
         guard
@@ -222,34 +234,6 @@ final class LatentControlGraph: @unchecked Sendable {
         let inputs = prepare(logits: logits, logitsOffset: logitsOffset, presence: presence, mode: mode, random: random)
         executable.run(with: queue, inputs: inputs, results: [outputData], executionDescriptor: nil)
         return Result(buffer: outputBuffer)
-    }
-
-    /// Enqueues one step on `queue` and returns; `completion` receives the result (or error) when
-    /// the GPU finishes. `outputBuffer` holds the same `Int32[3]` once it fires.
-    func runAsync(
-        on queue: MTLCommandQueue, logits: MTLBuffer, logitsOffset: Int = 0, presence: MTLBuffer,
-        mode: Mode, random: Float, completion: @escaping @Sendable (Result?, Error?) -> Void
-    ) {
-        let inputs = prepare(logits: logits, logitsOffset: logitsOffset, presence: presence, mode: mode, random: random)
-        let descriptor = MPSGraphExecutableExecutionDescriptor()
-        descriptor.completionHandler = { [outputBuffer] _, error in
-            if let error {
-                completion(nil, error)
-            } else {
-                completion(Result(buffer: outputBuffer), nil)
-            }
-        }
-        executable.runAsync(with: queue, inputs: inputs, results: [outputData], executionDescriptor: descriptor)
-    }
-
-    /// Encodes one step into `commandBuffer` (e.g. after the model's own work) without
-    /// committing it. Read `outputBuffer` (or `Result(buffer:)`) after the command buffer completes.
-    func encode(
-        to commandBuffer: MPSCommandBuffer, logits: MTLBuffer, logitsOffset: Int = 0, presence: MTLBuffer,
-        mode: Mode, random: Float
-    ) {
-        let inputs = prepare(logits: logits, logitsOffset: logitsOffset, presence: presence, mode: mode, random: random)
-        _ = executable.encode(to: commandBuffer, inputs: inputs, results: [outputData], executionDescriptor: nil)
     }
 
     private func prepare(

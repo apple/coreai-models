@@ -36,7 +36,6 @@ struct LLMRunnerArgumentTests {
         #expect(runner.traceJSONOutput == "out.json")
         #expect(runner.dumpLatents == "l.bin")
         #expect(runner.enabledTools == [.python])
-        #expect(!runner.noLatentReasoning)
         #expect(
             runner.latentReasoningFlags == [
                 "--trace-json-output", "--dump-latents", "--tools", "--min-latent-steps",
@@ -49,44 +48,82 @@ struct LLMRunnerArgumentTests {
         #expect(config.maxResponseTokens == 512)
     }
 
-    @Test("latent reasoning turns on when the bundle declares it, unless --no-latent-reasoning")
+    @Test("a latent-reasoning run needs only a prompt; the bundle's settings apply unchanged")
     func detectsLatentReasoning() throws {
         let runner = try LLMRunner.parse(["--model", "bundle", "--prompt-file", "q.txt"])
         #expect(runner.enabledTools.isEmpty)  // python is opt-in
         #expect(RunnerTool.tools(enabled: runner.enabledTools).map(\.name) == ["search"])
-        #expect(runner.usesLatentReasoning(bundleConfig: Self.base))
-        #expect(!runner.usesLatentReasoning(bundleConfig: nil))
         #expect(runner.latentReasoningRunProblem(speculating: false) == nil)
+        #expect(runner.latentIgnoredOptions.isEmpty)
         #expect(runner.latentReasoningConfig(from: Self.base) == Self.base)
-
-        let forcedOff = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--no-latent-reasoning"])
-        #expect(!forcedOff.usesLatentReasoning(bundleConfig: Self.base))
-        #expect(forcedOff.plainDecodingProblem(speculating: false) == nil)
+        // --no-latent-reasoning is gone: the standard engines cannot run these bundles.
+        #expect(throws: (any Error).self) {
+            try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--no-latent-reasoning"])
+        }
     }
 
-    @Test("misused latent-reasoning options are rejected")
-    func rejectsLatentReasoningMisuse() throws {
-        // The old trace flag is gone.
-        #expect(throws: (any Error).self) {
-            try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--hybrid-json-output", "o.json"])
+    @Test("misused latent-reasoning options are rejected at parse time")
+    func rejectsLatentReasoningFlags() throws {
+        for misuse in [
+            ["--hybrid-json-output", "o.json"],  // the old trace flag is gone
+            ["--tools", "python,shell"],
+            ["--max-response-tokens", "0"],
+            ["--min-latent-steps=-1"],
+            ["--max-latent-steps=-1"],
+            ["--replay-report", "r.txt"],
+        ] {
+            #expect(throws: (any Error).self, "\(misuse)") {
+                try LLMRunner.parse(["--model", "bundle", "--prompt", "q"] + misuse)
+            }
         }
-        #expect(throws: (any Error).self) {
-            try LLMRunner.parse(["--model", "bundle", "--no-latent-reasoning", "--tools", "python", "--prompt", "q"])
-        }
-        #expect(throws: (any Error).self) {
-            try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--tools", "python,shell"])
-        }
-        #expect(throws: (any Error).self) {
-            try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--max-response-tokens", "0"])
-        }
+        // Each guard names its own problem.
+        var runner = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])
+        runner.minLatentSteps = -1
+        #expect(runner.latentReasoningFlagProblem()?.contains("--min-latent-steps") == true)
+        runner.minLatentSteps = nil
+        runner.maxLatentSteps = -1
+        #expect(runner.latentReasoningFlagProblem()?.contains("--max-latent-steps") == true)
+        runner.maxLatentSteps = nil
+        runner.replayReport = "r.txt"
+        #expect(runner.latentReasoningFlagProblem()?.contains("--replay-report requires --replay-trajectory") == true)
+    }
 
-        // A latent-reasoning bundle needs a prompt; a plain bundle refuses latent-only options and --seed.
-        let noPrompt = try LLMRunner.parse(["--model", "bundle"])
-        #expect(noPrompt.latentReasoningRunProblem(speculating: false) != nil)
+    @Test("a latent-reasoning run refuses each option it would ignore, naming it")
+    func rejectsLatentReasoningMisuse() throws {
+        let cases: [([String], String)] = [
+            (["--prompt", "q", "--raw-continuation", "c.json"], "--raw-continuation"),
+            (["--prompt", "q", "--image", "i.png"], "--image"),
+            (["--prompt", "q", "--json-schema", "{}"], "--json-schema"),
+            (["--prompt", "q", "--continuation", "c"], "--continuation"),
+            (["--prompt", "q", "--max-tokens", "64"], "--max-tokens (the budget is --max-response-tokens)"),
+            (["--prompt", "q", "--apply-chat-template=false"], "--apply-chat-template=false"),
+            (["--prompt", "q", "--temperature", "0"], "--temperature"),
+            (["--prompt", "q", "--top-k", "5"], "--top-k"),
+            (["--prompt", "q", "--top-p", "0.9"], "--top-p"),
+            (["--prompt", "q", "--min-p", "0.05"], "--min-p"),
+            (["--prompt", "q", "--repetition-penalty", "1.2"], "--repetition-penalty"),
+            (["--prompt", "q", "--sampling-strategy", "greedy"], "--sampling-strategy"),
+            (["--prompt", "q", "--synchronous-sampling"], "--synchronous-sampling"),
+            (["--prompt", "q", "--stop-tokens", "x"], "--stop-tokens"),
+            (["--prompt", "q", "--inference-engine-variant", "static-shape"], "--inference-engine-variant"),
+            (["--prompt", "q", "--warmup", "off"], "--warmup"),
+            (["--prompt", "q", "--measure-peak-memory"], "memory measurement"),
+            ([], "requires --prompt or --prompt-file"),
+            (["--prompt", "q", "--prompt-file", "q.txt"], "mutually exclusive"),
+        ]
+        for (flags, expected) in cases {
+            let runner = try LLMRunner.parse(["--model", "bundle"] + flags)
+            let problem = runner.latentReasoningRunProblem(speculating: false)
+            #expect(problem?.contains(expected) == true, "\(flags): \(problem ?? "nil")")
+        }
+        let speculative = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])
+        #expect(speculative.latentReasoningRunProblem(speculating: true)?.contains("speculative decoding") == true)
+
+        // A plain bundle refuses latent-only options and an unspeculated --seed.
         let plain = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--tools", "python"])
-        #expect(plain.plainDecodingProblem(speculating: false) != nil)
+        #expect(plain.plainDecodingProblem(speculating: false)?.contains("--tools") == true)
         let seeded = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--seed", "1"])
-        #expect(seeded.plainDecodingProblem(speculating: false) != nil)
+        #expect(seeded.plainDecodingProblem(speculating: false)?.contains("--seed") == true)
         #expect(seeded.plainDecodingProblem(speculating: true) == nil)
         #expect(seeded.latentReasoningRunProblem(speculating: false) == nil)
     }
@@ -107,13 +144,12 @@ struct LLMRunnerArgumentTests {
             ["--dump-latents", "l.bin", "--latent-engine", "pipelined"],
             ["--replay-trajectory", "r.json", "--latent-engine", "pipelined"],
             ["--latent-engine", "fast"],
-            ["--no-latent-reasoning", "--latent-engine", "sync"],
         ] {
             #expect(throws: (any Error).self) { try LLMRunner.parse(["--model", "bundle", "--prompt", "q"] + misuse) }
         }
     }
 
-    @Test("logits on a latent-reasoning bundle score raw text and refuse trajectory-only options")
+    @Test("logits on a latent-reasoning bundle score raw text and refuse trajectory-only options, naming them")
     func latentScoringOptions() throws {
         let scoring = ["--model", "bundle", "--apply-chat-template=false", "--save-logits", "o.json"]
         let prompt = try LLMRunner.parse(scoring + ["--prompt", "text", "--max-tokens", "0"])
@@ -123,18 +159,25 @@ struct LLMRunnerArgumentTests {
         let continuation = try LLMRunner.parse(scoring + ["--prompt", "a", "--continuation", " b"])
         #expect(continuation.latentScoringProblem(speculating: false) == nil)
         #expect(!(try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])).scoresLatentLogits)
+        let printed = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--print-logits"])
+        #expect(printed.scoresLatentLogits)
 
-        for misuse in [
-            ["--prompt", "text"],  // generates by default
-            ["--prompt", "text", "--max-tokens", "0", "--apply-chat-template=true"],
-            ["--max-tokens", "0"],
-            ["--prompt", "text", "--max-tokens", "0", "--tools", "python"],
-            ["--prompt", "text", "--max-tokens", "0", "--latent-engine", "sync"],
-            ["--prompt", "text", "--max-tokens", "0", "--seed", "1"],
-        ] {
+        let misuses: [([String], String)] = [
+            (["--prompt", "text"], "--max-tokens 0"),  // generates by default
+            (["--prompt", "text", "--max-tokens", "0", "--apply-chat-template=true"], "--apply-chat-template=false"),
+            (["--max-tokens", "0"], "need --prompt or --prompt-file"),
+            (["--prompt", "text", "--max-tokens", "0", "--tools", "python"], "--tools"),
+            (["--prompt", "text", "--max-tokens", "0", "--latent-engine", "sync"], "--latent-engine"),
+            (["--prompt", "text", "--max-tokens", "0", "--seed", "1"], "--seed"),
+            (["--prompt", "text", "--max-tokens", "0", "--raw-continuation", "c.json"], "--raw-continuation"),
+            (["--prompt", "text", "--max-tokens", "0", "--top-k", "5"], "--top-k"),
+            (["--prompt", "text", "--max-tokens", "0", "--inference-engine-variant", "ane"], "--inference-engine"),
+        ]
+        for (misuse, expected) in misuses {
             let runner = try LLMRunner.parse(scoring + misuse)
-            #expect(runner.latentScoringProblem(speculating: false) != nil, "\(misuse)")
+            let problem = runner.latentScoringProblem(speculating: false)
+            #expect(problem?.contains(expected) == true, "\(misuse): \(problem ?? "nil")")
         }
-        #expect(prompt.latentScoringProblem(speculating: true) != nil)
+        #expect(prompt.latentScoringProblem(speculating: true)?.contains("speculative decoding") == true)
     }
 }

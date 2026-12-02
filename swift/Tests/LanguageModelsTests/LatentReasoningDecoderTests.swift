@@ -44,6 +44,20 @@ private struct MockCodec: LatentReasoningTextCodec {
     func encode(_ text: String) -> [Int32] { [T.obs1, T.obs2] }
 }
 
+/// `MockCodec` whose observations encode to no tokens.
+private struct EmptyObservationCodec: LatentReasoningTextCodec {
+    func decode(_ tokens: [Int32]) -> String { MockCodec().decode(tokens) }
+    func encode(_ text: String) -> [Int32] { [] }
+}
+
+/// A replay that agrees with every decision.
+private final class AgreeingReplay: LatentReasoningReplay {
+    func textToken(ours: Int32, logits: [LogitsScalarType], rawLogits: [LogitsScalarType]) -> Int32? { ours }
+    func latentExit(ours: Bool?, stepsInSpan: Int, readout: Int32, logits: [LogitsScalarType]) -> Bool? { ours }
+    func toolStopTag(ours: String?) -> String? { ours }
+    func observationTokens(resultText: String, ours: [Int32]) -> [Int32] { ours }
+}
+
 /// Records the calls of tools registered under `names`, each returning `output` (or throwing
 /// `MockToolError` when `output` is nil). A call is recorded with the content under the decoder's
 /// argument name for the tool (`code`, `query`), so a call with any other arguments fails.
@@ -549,6 +563,81 @@ struct LatentReasoningDecoderTests {
             _ = try EngineFactory.latentReasoningModelConfig(bundle: v2, options: EngineOptions())
         }
         #expect(throws: Never.self) { try v2.language.latentReasoning?.requireSupportedDecoderInputs() }
+        // The latent engines are not variants: an explicit one is refused, auto/default pass.
+        for variant in ["coreai-pipelined", "static-shape", "coreai-sequential"] {
+            let error = #expect(throws: InferenceRuntimeError.self) {
+                _ = try EngineFactory.latentReasoningModelConfig(bundle: v2, options: EngineOptions(variant: variant))
+            }
+            #expect(error?.localizedDescription.contains("latent-reasoning") == true)
+        }
+        for variant in ["auto", "default"] {
+            let error = #expect(throws: (any Error).self) {
+                _ = try EngineFactory.latentReasoningModelConfig(bundle: v2, options: EngineOptions(variant: variant))
+            }
+            #expect(error?.localizedDescription.contains("Variant") == false)
+        }
+    }
+
+    @Test("a prompt ends in think only with <think> last, trailing newlines aside")
+    func promptEndsInThink() {
+        #expect(LatentReasoningConfig.endsInThink("<|im_start|>assistant\n<think>"))
+        #expect(LatentReasoningConfig.endsInThink("<|im_start|>assistant\n<think>\n"))
+        #expect(LatentReasoningConfig.endsInThink("<|im_start|>assistant\n<think>\n\n"))
+        // Qwen3 with thinking turned off closes an empty block.
+        #expect(!LatentReasoningConfig.endsInThink("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        #expect(!LatentReasoningConfig.endsInThink("<|im_start|>assistant\n"))
+        #expect(!LatentReasoningConfig.endsInThink(""))
+    }
+
+    @Test("Python's latent_reasoning block decodes with every key read and every value kept")
+    func decodesExportFixture() throws {
+        // Written by python/tests/.../test_hybridagent_latent_reasoning_fixture.py's builder.
+        let url = try #require(Bundle.module.url(forResource: "hybridagent_latent_reasoning", withExtension: "json"))
+        let data = try Data(contentsOf: url)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(Set(json.keys) == Set(LatentReasoningConfig.CodingKeys.allCases.map(\.rawValue)))
+        let config = try JSONDecoder().decode(LatentReasoningConfig.self, from: data)
+        let systemPrompt = try #require(json["system_prompt"] as? String)
+        #expect(systemPrompt.hasPrefix("You are a helpful assistant"))
+        let expected = LatentReasoningConfig(
+            decoderInputs: "ids_or_latent", latentOpenTokenId: 151_669, latentCloseTokenId: 151_670,
+            thinkOpenTokenId: 151_667, thinkCloseTokenId: 151_668, eosTokenIds: [151_643, 151_645],
+            minLatentSteps: 4, maxLatentSteps: 200, maxResponseTokens: 4096, maxToolCalls: 5, maxPythonCalls: 5,
+            maxSearchCalls: 5, terminateOnToolCap: true, maxTurns: 30, toolStopTags: ["</python>", "</search>"],
+            temperature: 0.6, topP: 0.95, topK: 20, repetitionPenalty: 1.1, thinkGuards: true,
+            rejectFabricatedResult: true, systemPrompt: systemPrompt)
+        #expect(config == expected)
+        try config.validate(vocabSize: 151_671)
+    }
+
+    @Test("metadata values no trajectory can decode with throw, naming the key")
+    func validatesConfig() throws {
+        try makeConfig().validate(vocabSize: T.vocab)
+        var cases: [(LatentReasoningConfig, String)] = []
+        func bad(_ key: String, _ change: (inout LatentReasoningConfig) -> Void) {
+            var config = makeConfig()
+            change(&config)
+            cases.append((config, key))
+        }
+        bad("latent_open_token_id") { $0.latentOpenTokenId = Int32(T.vocab) }
+        bad("think_close_token_id") { $0.thinkCloseTokenId = -1 }
+        bad("eos_token_ids") { $0.eosTokenIds = [T.eos, 999] }
+        bad("min_latent_steps") { $0.minLatentSteps = -1 }
+        bad("max_latent_steps") { $0.maxLatentSteps = -1 }
+        bad("max_response_tokens") { $0.maxResponseTokens = 0 }
+        bad("temperature") { $0.temperature = -0.5 }
+        bad("top_k") { $0.topK = -1 }
+        bad("top_p") { $0.topP = 0 }
+        bad("repetition_penalty") { $0.repetitionPenalty = 0 }
+        for (config, key) in cases {
+            let error = #expect(throws: InferenceRuntimeError.self) { try config.validate(vocabSize: T.vocab) }
+            #expect(error?.localizedDescription.contains("language.latent_reasoning.\(key)") == true, "\(key)")
+            // The decoder refuses it on either backend instead of trapping in the control graph.
+            #expect(throws: InferenceRuntimeError.self) {
+                _ = try LatentReasoningDecoder(
+                    config: config, stepper: ScriptedStepper([]), codec: MockCodec(), tools: [], seed: 0)
+            }
+        }
     }
 
     /// Scripts and configs of the state-machine tests above.
@@ -654,12 +743,64 @@ struct LatentReasoningDecoderTests {
 
     @Test("teacher forcing and latent dumps are refused on the pipelined backend")
     func pipelinedRefusesDebugHooks() async throws {
-        let pipeline = try ScriptedPipeline(ScriptedStepper([T.eos]), config: makeConfig())
-        let decoder = try LatentReasoningDecoder(
-            config: makeConfig(), pipeline: pipeline, codec: MockCodec(), tools: [], seed: 0)
-        decoder.onLatentInjected = { _ in }
-        await #expect(throws: InferenceRuntimeError.self) {
-            _ = try await decoder.run(promptTokens: [T.a], promptEndsInThink: false)
+        for hook in ["dump", "replay"] {
+            let pipeline = try ScriptedPipeline(ScriptedStepper([T.eos]), config: makeConfig())
+            let decoder = try LatentReasoningDecoder(
+                config: makeConfig(), pipeline: pipeline, codec: MockCodec(), tools: [], seed: 0)
+            if hook == "dump" { decoder.onLatentInjected = { _ in } } else { decoder.replay = AgreeingReplay() }
+            let error = await #expect(throws: InferenceRuntimeError.self) {
+                _ = try await decoder.run(promptTokens: [T.a], promptEndsInThink: false)
+            }
+            #expect(error?.localizedDescription.contains("synchronous") == true, "\(hook)")
         }
+    }
+
+    @Test("an observation that encodes to no tokens fails the same way on both backends")
+    func emptyObservationFails() async throws {
+        let script = [T.pythonOpen, T.code, T.pythonClose, T.a, T.boxed, T.eos]
+        let sync = try LatentReasoningDecoder(
+            config: makeConfig(), stepper: ScriptedStepper(script), codec: EmptyObservationCodec(),
+            tools: MockTools().tools, seed: 0)
+        let syncError = await #expect(throws: InferenceRuntimeError.self) {
+            _ = try await sync.run(promptTokens: [T.a], promptEndsInThink: false)
+        }
+        let pipeline = try ScriptedPipeline(ScriptedStepper(script), config: makeConfig())
+        let piped = try LatentReasoningDecoder(
+            config: makeConfig(), pipeline: pipeline, codec: EmptyObservationCodec(), tools: MockTools().tools,
+            seed: 0)
+        let pipedError = await #expect(throws: InferenceRuntimeError.self) {
+            _ = try await piped.run(promptTokens: [T.a], promptEndsInThink: false)
+        }
+        #expect(syncError?.localizedDescription.contains("no tokens") == true)
+        #expect(pipedError?.localizedDescription == syncError?.localizedDescription)
+    }
+
+    @Test("the pipelined window never encodes ahead past the context; only a step that goes on past it fails")
+    func pipelineWindowStopsAtContext() throws {
+        // Room for 3 forwards (units 10, 11, 12) of a 10-step run, 3 in flight.
+        var window = LatentPipelineWindow(first: 10, firstPosition: 61, maxSteps: 10, maxContextLength: 64)
+        #expect(window.lastUnit == 20 && window.encodeLimit == 12)
+        var started: [Int] = [window.advance()]
+        while window.encodesAhead(depth: 3) { started.append(window.advance()) }
+        #expect(started == [10, 11, 12])
+        // Steps 11 and 12 go on: their inputs' forwards (units 11, 12) are encoded; nothing more is.
+        for step in [11, 12] {
+            #expect(!window.canEncode)
+            try window.requireForward(ofStep: step)
+        }
+        // Step 13 can stop (EOS) cleanly, keeping every position; going on would need position 64.
+        #expect(window.keptPosition(stop: 13) == 64)
+        #expect(throws: InferenceRuntimeError.self) { try window.requireForward(ofStep: 13) }
+
+        // With room to spare, the window runs `depth` ahead and keeps through the stop step's forward.
+        var roomy = LatentPipelineWindow(first: 0, firstPosition: 5, maxSteps: 4, maxContextLength: 64)
+        _ = roomy.advance()
+        while roomy.encodesAhead(depth: 3) { _ = roomy.advance() }
+        #expect(roomy.encoded == 2 && roomy.canEncode && roomy.encodeLimit == 4)
+        #expect(roomy.keptPosition(stop: 2) == 8)
+
+        // A run that starts past the context still encodes its first unit, whose forward throws.
+        let full = LatentPipelineWindow(first: 3, firstPosition: 64, maxSteps: 4, maxContextLength: 64)
+        #expect(full.encodeLimit < full.first && !full.encodesAhead(depth: 3))
     }
 }

@@ -232,7 +232,9 @@ public struct EngineFactory: Sendable {
     }
 
     /// The engine config and `main` asset of a latent-reasoning bundle; throws unless the bundle
-    /// declares `language.latent_reasoning` with `ids_or_latent` decoder inputs.
+    /// declares `language.latent_reasoning` with `ids_or_latent` decoder inputs. The latent engines
+    /// are not `Variant`s: an explicit variant other than auto/default throws
+    /// `unsupportedEngineVariant`.
     static func latentReasoningModelConfig(
         bundle: LanguageModelBundle,
         options: EngineOptions
@@ -241,6 +243,10 @@ public struct EngineFactory: Sendable {
             throw InferenceRuntimeError.invalidArgument("\(bundle.name) does not declare language.latent_reasoning")
         }
         try reasoning.requireSupportedDecoderInputs()
+        if let variant = options.variant, variant != "auto", variant != "default" {
+            throw InferenceRuntimeError.unsupportedEngineVariant(
+                "Variant '\(variant)' does not run latent-reasoning bundles, which run on the latent-reasoning engines")
+        }
         try bundle.modelBundle.validateModelAssets()
         let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
         var config = ModelConfig(bundle: bundle)

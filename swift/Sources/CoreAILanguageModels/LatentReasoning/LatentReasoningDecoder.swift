@@ -224,6 +224,7 @@ package final class LatentReasoningDecoder {
         tools: [LatentReasoningTool],
         seed: UInt64
     ) throws {
+        try config.validate(vocabSize: stepper.vocabSize)
         let control = try LatentControlGraph(
             device: stepper.commandQueue.device,
             configuration: LatentControlGraph.Configuration(config, vocabSize: stepper.vocabSize))
@@ -241,6 +242,7 @@ package final class LatentReasoningDecoder {
         tools: [LatentReasoningTool],
         seed: UInt64
     ) throws {
+        try config.validate(vocabSize: pipeline.vocabSize)
         try self.init(
             config: config, backend: .pipelined(pipeline), queue: pipeline.commandQueue, vocabSize: pipeline.vocabSize,
             codec: codec, tools: tools, seed: seed)
@@ -263,6 +265,11 @@ package final class LatentReasoningDecoder {
         self.markers = markers.map { Array($0.utf8) }
         self.markerCarry = max(0, (self.markers.map(\.count).max() ?? 1) - 1)
     }
+
+    /// Both backends fail on an observation that encodes to no tokens: nothing would be fed, and
+    /// the next text step would sample from the tool-closing token's logits again.
+    static let emptyObservation = InferenceRuntimeError.invalidState(
+        "the observation encoded to no tokens; nothing to feed")
 
     /// Token IDs that text mode never samples, inside or outside a think block.
     package func blockedTokens(inThink: Bool) -> Set<Int32> {
@@ -321,10 +328,9 @@ package final class LatentReasoningDecoder {
             switch mode {
             case .idle:
                 guard let tokens = await observePendingTool() else { break }
-                if !tokens.isEmpty {
-                    mode = .feed
-                    current = try await stepper.step(.tokens(tokens))
-                }
+                guard !tokens.isEmpty else { throw Self.emptyObservation }
+                mode = .feed
+                current = try await stepper.step(.tokens(tokens))
                 resumeAfterObservation()
             case .feed:
                 preconditionFailure("FEED is entered and left with the observation")
@@ -436,9 +442,7 @@ package final class LatentReasoningDecoder {
             switch mode {
             case .idle:
                 guard let tokens = await observePendingTool() else { break }
-                guard !tokens.isEmpty else {
-                    throw InferenceRuntimeError.invalidState("the observation encoded to no tokens; nothing to feed")
-                }
+                guard !tokens.isEmpty else { throw Self.emptyObservation }
                 feed = tokens
                 resumeAfterObservation()
             case .decode:

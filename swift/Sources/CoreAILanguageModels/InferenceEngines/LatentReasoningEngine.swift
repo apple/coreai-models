@@ -36,18 +36,11 @@ package final class LatentReasoningEngine: LatentReasoningStepper {
         self.model = model
         self.useLatentBuffers = try (0..<2).map { flag in
             let b = try model.makeBuffer(8, label: "use_latent")
-            switch model.useLatentType {
-            case .int32: b.contents().assumingMemoryBound(to: Int32.self).pointee = Int32(flag)
-            case .float16: b.contents().assumingMemoryBound(to: Float16.self).pointee = Float16(Float(flag))
-            case .float32: b.contents().assumingMemoryBound(to: Float.self).pointee = Float(flag)
-            default:
-                throw InferenceRuntimeError.invalidInputType(
-                    "use_latent: unsupported scalar type \(model.useLatentType)")
-            }
+            b.contents().assumingMemoryBound(to: Int32.self).pointee = Int32(flag)
             return b
         }
         self.latentBuffers = try (0..<2).map { _ in try model.makeBuffer(model.hiddenSize * 2, label: "latent_next") }
-        self.logitsBuffer = try model.makeBuffer(model.logitsStrides(rows: 1)[1] * 2, label: "logits")
+        self.logitsBuffer = try model.makeBuffer(model.logitsBytes, label: "logits")
         CLILogger.log(
             "Latent reasoning engine: hidden \(model.hiddenSize), prefill chunk \(model.chunkSize)",
             component: "LatentReasoning")
@@ -116,8 +109,8 @@ package final class LatentReasoningEngine: LatentReasoningStepper {
     private func encodeMain(token: Int32?) throws -> LatentReasoningLogits {
         try model.writeTokens([token ?? 0])
         try model.encodeMain(
-            q: 1, inputIds: try model.tokenIdsValue(count: 1), latentIn: latentBuffers[latestLatent],
-            latentInOffset: 0, useLatent: model.useLatentValue(buffer: useLatentBuffers[token == nil ? 1 : 0]),
+            inputIds: try model.tokenIdsValue(count: 1), latentIn: latentBuffers[latestLatent],
+            useLatent: model.useLatentValue(buffer: useLatentBuffers[token == nil ? 1 : 0]),
             logits: logitsBuffer, latentOut: latentBuffers[1 - latestLatent])
         latestLatent = 1 - latestLatent
         return LatentReasoningLogits(buffer: logitsBuffer, offset: 0)
