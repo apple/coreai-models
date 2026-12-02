@@ -113,22 +113,35 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     )
     var rawContinuation: String?
 
-    /// Defaults of `--max-tokens` and `--temperature`, which a latent-reasoning run refuses when changed.
+    /// Defaults of `--max-tokens` and `--temperature`. The options are optional so a
+    /// latent-reasoning run can tell a given value from the default.
     static let defaultMaxTokens = 50
     static let defaultTemperature = 0.7
 
-    @Option(help: "Maximum number of tokens to generate (default: 50)")
-    var maxTokens: Int = LLMRunner.defaultMaxTokens
+    @Option(name: .customLong("max-tokens"), help: "Maximum number of tokens to generate (default: 50)")
+    var maxTokensOption: Int?
+    var maxTokens: Int { maxTokensOption ?? Self.defaultMaxTokens }
 
-    @Option(help: "Temperature for sampling (0.0 = greedy, higher = more random)")
-    var temperature: Double = LLMRunner.defaultTemperature
+    @Option(
+        name: .customLong("temperature"),
+        help:
+            "Temperature for sampling (0.0 = greedy, higher = more random; default: 0.7). On a latent-reasoning bundle: overrides the bundle's temperature."
+    )
+    var temperatureOption: Double?
+    var temperature: Double { temperatureOption ?? Self.defaultTemperature }
 
-    @Option(name: .customLong("top-k"), help: "Top-K sampling: only consider K most likely tokens (e.g., 50)")
+    @Option(
+        name: .customLong("top-k"),
+        help:
+            "Top-K sampling: only consider K most likely tokens (e.g., 50). On a latent-reasoning bundle: overrides the bundle's top_k."
+    )
     var topK: Int?
 
     @Option(
         name: .customLong("top-p"),
-        help: "Top-P (nucleus) sampling: consider tokens in top P probability mass (e.g., 0.9)")
+        help:
+            "Top-P (nucleus) sampling: consider tokens in top P probability mass (e.g., 0.9). On a latent-reasoning bundle: overrides the bundle's top_p."
+    )
     var topP: Double?
 
     @Option(
@@ -138,7 +151,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @Option(
         name: .customLong("repetition-penalty"),
-        help: "Repetition penalty factor (>= 1.0). Penalizes tokens that appeared in recent generation (e.g., 1.2)")
+        help:
+            "Repetition penalty factor (>= 1.0). Penalizes tokens that appeared in recent generation (e.g., 1.2). On a latent-reasoning bundle: overrides the bundle's repetition_penalty (applied over the whole context)."
+    )
     var repetitionPenalty: Double?
 
     @Option(
@@ -146,8 +161,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         help: "Number of recent tokens to consider for repetition penalty (default: all; GPU engine caps at 256)")
     var repetitionPenaltyWindow: Int?
 
-    @Option(help: "Sampling strategy. Options: 'temperature' (default), 'greedy'")
-    var samplingStrategy: String = "temperature"
+    @Option(
+        name: .customLong("sampling-strategy"),
+        help:
+            "Sampling strategy. Options: 'temperature' (default), 'greedy'. On a latent-reasoning bundle, 'greedy' means temperature 0."
+    )
+    var samplingStrategyOption: String?
+    var samplingStrategy: String { samplingStrategyOption ?? "temperature" }
 
     @Option(
         name: .customLong("sampler"),
@@ -204,8 +224,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     )
     var grammarProposalMax: Int?
 
-    @Option(help: "Model inference engine variant. Defaults to 'default'")
-    var inferenceEngineVariant: String = "default"
+    @Option(
+        name: .customLong("inference-engine-variant"), help: "Model inference engine variant. Defaults to 'default'")
+    var inferenceEngineVariantOption: String?
+    var inferenceEngineVariant: String { inferenceEngineVariantOption ?? "default" }
 
     @Option(
         name: .customLong("kv-cache-strategy"),
@@ -440,7 +462,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Option(
         name: .customLong("replay-trajectory"),
         help:
-            "Latent reasoning, debug: teacher-force the trajectory along this reference trajectory (JSON with snake_case keys: prompt_ids, prompt_len, generated_ids, latent_span_steps, latent_span_exits, observations [{after, tag, content, text, token_ids}], output, end_reason, and end_tool_tag when end_reason is tool_cap) and record where our loop's decisions differ; needs a temperature-0 bundle."
+            "Latent reasoning, debug: teacher-force the trajectory along this reference trajectory (JSON with snake_case keys: prompt_ids, prompt_len, generated_ids, latent_span_steps, latent_span_exits, observations [{after, tag, content, text, token_ids}], output, end_reason, and end_tool_tag when end_reason is tool_cap) and record where our loop's decisions differ; needs temperature 0 (--temperature 0 or a temperature-0 bundle)."
     )
     var replayTrajectory: String?
 

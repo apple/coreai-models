@@ -57,7 +57,7 @@ Each run is one agent trajectory with the reference batch runner's settings (`hy
 | `--dump-latents latents.bin` | every latent vector fed back (raw float16) |
 | `--latent-engine sync\|pipelined` | engine choice (default `pipelined`) |
 | `--tools python` | enable the sandboxed Python tool (off by default: a call gets the unregistered-tool error) |
-| `--seed`, `--min-latent-steps`, `--max-latent-steps`, `--max-response-tokens` | overrides |
+| `--seed`, `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, `--min-latent-steps`, `--max-latent-steps`, `--max-response-tokens` | overrides of the bundle's settings (`--temperature 0` for greedy) |
 
 See [Latent reasoning](../README.md#latent-reasoning) for the full option list and the trace format.
 

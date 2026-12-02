@@ -96,16 +96,21 @@ struct LLMRunnerArgumentTests {
             (["--prompt", "q", "--json-schema", "{}"], "--json-schema"),
             (["--prompt", "q", "--continuation", "c"], "--continuation"),
             (["--prompt", "q", "--max-tokens", "64"], "--max-tokens (the budget is --max-response-tokens)"),
+            // Given at its default value is still given.
+            (["--prompt", "q", "--max-tokens", "50"], "--max-tokens (the budget is --max-response-tokens)"),
             (["--prompt", "q", "--apply-chat-template=false"], "--apply-chat-template=false"),
-            (["--prompt", "q", "--temperature", "0"], "--temperature"),
-            (["--prompt", "q", "--top-k", "5"], "--top-k"),
-            (["--prompt", "q", "--top-p", "0.9"], "--top-p"),
             (["--prompt", "q", "--min-p", "0.05"], "--min-p"),
-            (["--prompt", "q", "--repetition-penalty", "1.2"], "--repetition-penalty"),
-            (["--prompt", "q", "--sampling-strategy", "greedy"], "--sampling-strategy"),
+            (
+                ["--prompt", "q", "--repetition-penalty", "1.1", "--repetition-penalty-window", "64"],
+                "--repetition-penalty-window"
+            ),
             (["--prompt", "q", "--synchronous-sampling"], "--synchronous-sampling"),
             (["--prompt", "q", "--stop-tokens", "x"], "--stop-tokens"),
             (["--prompt", "q", "--inference-engine-variant", "static-shape"], "--inference-engine-variant"),
+            (["--prompt", "q", "--inference-engine-variant", "default"], "--inference-engine-variant"),
+            (["--prompt", "q", "--temperature=-1"], "--temperature must be >= 0"),
+            (["--prompt", "q", "--top-k=-1"], "--top-k must be >= 0"),
+            (["--prompt", "q", "--top-p", "1.5"], "--top-p must be in (0, 1]"),
             (["--prompt", "q", "--warmup", "off"], "--warmup"),
             (["--prompt", "q", "--measure-peak-memory"], "memory measurement"),
             ([], "requires --prompt or --prompt-file"),
@@ -126,6 +131,45 @@ struct LLMRunnerArgumentTests {
         #expect(seeded.plainDecodingProblem(speculating: false)?.contains("--seed") == true)
         #expect(seeded.plainDecodingProblem(speculating: true) == nil)
         #expect(seeded.latentReasoningRunProblem(speculating: false) == nil)
+    }
+
+    @Test("sampling options override the bundle's latent-reasoning settings; options not given leave them")
+    func latentSamplingOverrides() throws {
+        let base = LatentReasoningConfig(
+            latentOpenTokenId: 10, latentCloseTokenId: 11, thinkOpenTokenId: 12, thinkCloseTokenId: 13,
+            eosTokenIds: [0], temperature: 0.6, topP: 0.95, topK: 20, repetitionPenalty: 1.1)
+        func config(_ flags: [String]) throws -> LatentReasoningConfig {
+            let runner = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"] + flags)
+            #expect(runner.latentReasoningRunProblem(speculating: false) == nil, "\(flags)")
+            return runner.latentReasoningConfig(from: base)
+        }
+
+        // Nothing given: the bundle's values, not the CLI's own defaults (temperature 0.7).
+        let untouched = try config([])
+        #expect(untouched.temperature == 0.6 && untouched.topK == 20 && untouched.topP == 0.95)
+        #expect(untouched.repetitionPenalty == 1.1)
+
+        let given = try config([
+            "--temperature", "0.9", "--top-k", "5", "--top-p", "0.8", "--repetition-penalty", "1.3",
+        ])
+        #expect(given.temperature == 0.9 && given.topK == 5 && given.topP == 0.8 && given.repetitionPenalty == 1.3)
+        // The CLI default typed out is an override like any other value.
+        #expect(try config(["--temperature", "0.7"]).temperature == 0.7)
+        #expect(try config(["--sampling-strategy", "greedy"]).temperature == 0)
+        #expect(try config(["--sampling-strategy", "greedy", "--temperature", "0"]).temperature == 0)
+        #expect(try config(["--sampling-strategy", "temperature"]).temperature == 0.6)
+
+        let conflict = try LLMRunner.parse(
+            ["--model", "bundle", "--prompt", "q", "--sampling-strategy", "greedy", "--temperature", "0.5"])
+        #expect(
+            conflict.latentReasoningRunProblem(speculating: false)?.contains("conflicts with --temperature") == true)
+        let unknown = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--sampling-strategy", "beam"])
+        #expect(unknown.latentReasoningRunProblem(speculating: false)?.contains("'temperature' or 'greedy'") == true)
+
+        // The plain path reads the same defaults as before.
+        let plain = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])
+        #expect(plain.temperature == 0.7 && plain.maxTokens == 50)
+        #expect(plain.samplingStrategy == "temperature" && plain.inferenceEngineVariant == "default")
     }
 
     @Test("--latent-engine picks the backend; replay and latent dumps default to, and need, sync")
@@ -171,6 +215,7 @@ struct LLMRunnerArgumentTests {
             (["--prompt", "text", "--max-tokens", "0", "--seed", "1"], "--seed"),
             (["--prompt", "text", "--max-tokens", "0", "--raw-continuation", "c.json"], "--raw-continuation"),
             (["--prompt", "text", "--max-tokens", "0", "--top-k", "5"], "--top-k"),
+            (["--prompt", "text", "--max-tokens", "0", "--temperature", "0.7"], "--temperature"),
             (["--prompt", "text", "--max-tokens", "0", "--inference-engine-variant", "ane"], "--inference-engine"),
         ]
         for (misuse, expected) in misuses {

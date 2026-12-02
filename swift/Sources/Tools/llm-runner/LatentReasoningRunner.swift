@@ -54,20 +54,28 @@ extension LLMRunner {
         latentEngine ?? (replayTrajectory != nil || dumpLatents != nil ? .sync : .pipelined)
     }
 
-    /// Options neither latent-reasoning path reads: the bundle's metadata sets sampling, stops and
-    /// the budget, and the latent engines take no variant, warmup or memory measurement. Options
-    /// with a default count as given when they differ from it.
-    var latentIgnoredOptions: [String] {
+    /// The sampling options a latent-reasoning run applies over the bundle's settings
+    /// (`latentReasoningConfig(from:)`); logits scoring samples nothing and refuses them.
+    var latentSamplingOptions: [String] {
         [
-            temperature != Self.defaultTemperature ? "--temperature" : nil,
+            temperatureOption != nil ? "--temperature" : nil,
             topK != nil ? "--top-k" : nil,
             topP != nil ? "--top-p" : nil,
-            minP != nil ? "--min-p" : nil,
             repetitionPenalty != nil ? "--repetition-penalty" : nil,
-            samplingStrategy != "temperature" ? "--sampling-strategy" : nil,
+            samplingStrategyOption != nil ? "--sampling-strategy" : nil,
+        ].compactMap { $0 }
+    }
+
+    /// Options neither latent-reasoning path reads: the latent sampler has no min-p and penalizes
+    /// the whole context, the bundle's metadata sets stops, and the latent engines take no variant,
+    /// warmup or memory measurement.
+    var latentIgnoredOptions: [String] {
+        [
+            minP != nil ? "--min-p" : nil,
+            repetitionPenaltyWindow != nil ? "--repetition-penalty-window" : nil,
             synchronousSampling ? "--synchronous-sampling" : nil,
             !stopTokens.isEmpty ? "--stop-tokens" : nil,
-            inferenceEngineVariant != "default" ? "--inference-engine-variant" : nil,
+            inferenceEngineVariantOption != nil ? "--inference-engine-variant" : nil,
             warmup != .defaultMode ? "--warmup" : nil,
             memoryOptions.measuresMemory ? "memory measurement" : nil,
             promptList != nil ? "--prompt-list" : nil,
@@ -86,13 +94,25 @@ extension LLMRunner {
                 jsonSchema != nil ? "--json-schema" : nil,
                 batchPrototypeRows != nil ? "--batch-prototype" : nil,
                 continuation != nil ? "--continuation" : nil,
-                maxTokens != Self.defaultMaxTokens ? "--max-tokens (the budget is --max-response-tokens)" : nil,
+                maxTokensOption != nil ? "--max-tokens (the budget is --max-response-tokens)" : nil,
                 applyChatTemplate ? nil : "--apply-chat-template=false (the prompt always takes the bundle's format)",
             ].compactMap { $0 } + latentIgnoredOptions
         if !unsupported.isEmpty {
             return "latent reasoning cannot be combined with \(unsupported.joined(separator: ", ")); it decodes with "
-                + "the bundle's language.latent_reasoning settings (overrides: --min-latent-steps, --max-latent-steps, "
+                + "the bundle's language.latent_reasoning settings (overrides: --temperature, --top-k, --top-p, "
+                + "--repetition-penalty, --sampling-strategy greedy, --seed, --min-latent-steps, --max-latent-steps, "
                 + "--max-response-tokens; backend: --latent-engine)"
+        }
+        if let t = temperatureOption, !(t.isFinite && t >= 0) { return "--temperature must be >= 0" }
+        if let k = topK, k < 0 { return "--top-k must be >= 0 (0 for no top-k)" }
+        if let p = topP, !(p > 0 && p <= 1) { return "--top-p must be in (0, 1]" }
+        if let strategy = samplingStrategyOption?.lowercased() {
+            guard strategy == "temperature" || strategy == "greedy" else {
+                return "--sampling-strategy must be 'temperature' or 'greedy', got '\(strategy)'"
+            }
+            if strategy == "greedy", let t = temperatureOption, t != 0 {
+                return "--sampling-strategy greedy conflicts with --temperature \(t)"
+            }
         }
         if prompt != nil && promptFile != nil {
             return "--prompt and --prompt-file are mutually exclusive"
@@ -132,7 +152,7 @@ extension LLMRunner {
                 jsonSchema != nil ? "--json-schema" : nil,
                 batchPrototypeRows != nil ? "--batch-prototype" : nil,
                 seed != nil ? "--seed" : nil,
-            ].compactMap { $0 } + latentReasoningFlags + latentIgnoredOptions
+            ].compactMap { $0 } + latentReasoningFlags + latentSamplingOptions + latentIgnoredOptions
         if !unsupported.isEmpty {
             return "\(unsupported.joined(separator: ", ")) cannot be combined with --save-logits or --print-logits "
                 + "on a latent-reasoning bundle, which teacher-force the text through main in token mode"
@@ -240,6 +260,11 @@ extension LLMRunner {
     /// The bundle's latent-reasoning settings with the CLI overrides applied.
     func latentReasoningConfig(from base: LatentReasoningConfig) -> LatentReasoningConfig {
         var config = base
+        if let t = temperatureOption { config.temperature = t }
+        if samplingStrategyOption?.lowercased() == "greedy" { config.temperature = 0 }
+        if let k = topK { config.topK = k }
+        if let p = topP { config.topP = p }
+        if let penalty = repetitionPenalty { config.repetitionPenalty = penalty }
         if let n = minLatentSteps { config.minLatentSteps = n }
         if let n = maxLatentSteps { config.maxLatentSteps = n }
         if let n = maxResponseTokens { config.maxResponseTokens = n }
@@ -258,7 +283,7 @@ extension LLMRunner {
         let prompt = try config.promptTokens(question: question, tokenizer: tokenizer)
         if let replayTrajectory {
             guard config.temperature == 0 else {
-                throw ValidationError("--replay-trajectory needs a temperature-0 (greedy) bundle")
+                throw ValidationError("--replay-trajectory needs temperature 0: pass --temperature 0")
             }
             replay = try TrajectoryReplay(
                 path: replayTrajectory, config: config, codec: codec, ourPrompt: prompt.tokens)
