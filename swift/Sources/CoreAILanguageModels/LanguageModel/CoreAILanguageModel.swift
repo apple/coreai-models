@@ -370,7 +370,9 @@ public struct CoreAILanguageModel: LanguageModel {
                 format: model.thinkingFormat,
                 startsInReasoning: ThinkTagParser.promptOpensReasoning(
                     promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
-                exitMarkers: offersTools ? model.toolCallDetection.map { [$0.openMarker] } ?? [] : [])
+                exitMarkers: offersTools
+                    ? model.toolCallDetection.map { [.init(open: $0.openMarker, close: $0.closeMarker)] } ?? []
+                    : [])
             // Routes tool call markup to .toolCalls(...) channel events.
             // nil when the model's tokenizer has no tool call tokens.
             var toolCallParser: ToolCallParser? = model.toolCallDetection.map {

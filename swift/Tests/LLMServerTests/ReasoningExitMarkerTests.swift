@@ -4,6 +4,7 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import CoreAILMCommon
+import CoreAILanguageModels
 import Foundation
 import TestUtilities
 import Testing
@@ -39,7 +40,9 @@ struct ReasoningExitMarkerTests {
     func markersFollowTheRequestsTools() async throws {
         let state = try await Self.state()
         let bash = #"[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]"#
-        #expect(state.reasoningExitMarkers(for: try Self.request(tools: bash)) == ["<tool_call>"])
+        #expect(
+            state.reasoningExitMarkers(for: try Self.request(tools: bash))
+                == [ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>")])
         #expect(state.reasoningExitMarkers(for: try Self.request(tools: nil)).isEmpty)
         #expect(state.reasoningExitMarkers(for: try Self.request(tools: "[]")).isEmpty)
     }
