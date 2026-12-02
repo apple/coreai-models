@@ -34,15 +34,44 @@ The bundle is a standard text bundle with two graphs in one asset:
 | `main` | `input_ids`, `position_ids`, `latent_in` (float16 `[1, 1, hidden]`), `use_latent` (int32 `[1]`); KV cache states | `logits` `[1, q, vocab]`, `latent_next` (float16 `[1, q, hidden]`, HybridLink of every position) |
 | `prefill` | `input_ids`, `position_ids`; KV cache states | none |
 
-`use_latent = 1` feeds `latent_in` to the first layer instead of the token embedding. `metadata.json` carries a `language.latent_reasoning` block (special-token ids, system prompt, sampling and latent-span settings of the reference engine) that the latent-reasoning runtime decodes with.
+`use_latent = 1` feeds `latent_in` to the first layer instead of the token embedding. `metadata.json` carries a `language.latent_reasoning` block (special-token ids, system prompt, sampling and latent-span settings of the reference engine) that turns on latent decoding in the runner.
 
-The decode policy lives in the bundle so that it is self-describing: any runtime reproduces the reference engine's behavior (the defaults of its `hybrid_inference/run_batch.py`) without a second source of settings, and `llm-runner` can still override them at run time with `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, `--min-latent-steps`, `--max-latent-steps` and `--max-response-tokens` (landing in #1813).
+The decode policy lives in the bundle so that it is self-describing: any runtime reproduces the reference engine's behavior (the defaults of its `hybrid_inference/run_batch.py`) without a second source of settings, and `llm-runner` can still override them at run time with `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, `--min-latent-steps`, `--max-latent-steps` and `--max-response-tokens`.
 
 The system prompt in that block is copied verbatim from the reference implementation's `hybrid_agent/prompts.py` (Copyright (c) 2026 The HybridAgent Authors, MIT License); the full permission notice is in `hybridagent_latent_reasoning.py`.
 
 ## Run a Core AI Language Model
 
-Decoding a latent-reasoning bundle needs the latent-reasoning runtime (decoder, GPU engines and `llm-runner` support), which lands in a follow-up change. Until then the standard engines and the Foundation Models adapter refuse these bundles at load: their `main` graph takes the two latent inputs.
+### On your Mac using built-in Command Line Tool
+
+```bash
+swift run -c release llm-runner --model exports/hybridagent-8b-4bit \
+  --prompt "How many trailing zeros does 100! have?" --seed 0 --tools python
+```
+
+Each run is one agent trajectory with the reference batch runner's settings (`hybrid_inference/run_batch.py` defaults: temperature 0.6, top-k 20, top-p 0.95, repetition penalty 1.1, latent spans of 4-200 steps, at most 5 tool calls), all written into the bundle's `metadata.json`. The output streams as it decodes, each latent span as `<latent>[N latent steps]</latent>`. Tools are FoundationModels `Tool`s. Python is opt-in (`--tools python`) and sandboxed: each call runs the interpreter at `LLM_RUNNER_PYTHON` (default `/usr/bin/python3`) in a fresh temporary directory with an allow-listed environment, so the runner's secrets and working directory are out of its reach. `<search>` is a placeholder with no backend that returns the reference engine's failure text, `Search failed after 3 attempts for query: <query>`. Useful options:
+
+| Option | Effect |
+|---|---|
+| `--trace-json-output run.json` | the trajectory, end reason, counters and timing |
+| `--dump-latents latents.bin` | every latent vector fed back (raw float16) |
+| `--latent-engine sync\|pipelined` | engine choice (default `pipelined`) |
+| `--tools python` | enable the sandboxed Python tool (off by default: a call gets the unregistered-tool error) |
+| `--seed`, `--min-latent-steps`, `--max-latent-steps`, `--max-response-tokens` | overrides |
+
+See [Latent reasoning](../README.md#latent-reasoning) for the full option list and the trace format.
+
+### In your applications
+
+Latent decoding runs in the `llm-runner` tool today. The Foundation Models adapter (`CoreAILanguageModel`) does not drive latent-reasoning bundles yet: their `main` graph takes the two latent inputs, which the standard engines refuse at load.
+
+## Benchmark a Core AI Language Model
+
+```bash
+swift run -c release llm-benchmark --model exports/hybridagent-8b-4bit -p 512 -g 1024 -n 5 --measure-peak-memory
+```
+
+For latent-reasoning bundles the benchmark runs the pipelined latent engine for exactly `g` steps, ignoring EOS and tool calls; a latent step costs the same forward pass as a token.
 
 ## Evaluation
 

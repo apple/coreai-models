@@ -399,6 +399,66 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @OptionGroup var memoryOptions: MemoryOptions
 
+    @Flag(
+        name: .customLong("no-latent-reasoning"),
+        help:
+            "Decode a bundle that declares `language.latent_reasoning` in metadata.json as plain text generation instead of a latent-reasoning trajectory."
+    )
+    var noLatentReasoning: Bool = false
+
+    @Option(
+        name: .customLong("trace-json-output"),
+        help: "Latent reasoning: write the trajectory result (output, end_reason, counters, timing) as JSON here.")
+    var traceJSONOutput: String?
+
+    @Option(
+        name: .customLong("tools"),
+        help:
+            "Latent reasoning: comma-separated tools to run besides the search placeholder (available: python, sandboxed). A call to a tool not enabled gets an unregistered-tool error observation.",
+        transform: RunnerTool.parseList)
+    var enabledTools: [RunnerTool] = []
+
+    @Option(
+        name: .customLong("min-latent-steps"),
+        help: "Latent reasoning: latent steps before the exit anchor may close a span (default: metadata).")
+    var minLatentSteps: Int?
+
+    @Option(
+        name: .customLong("max-latent-steps"),
+        help: "Latent reasoning: latent steps that force a span closed, 0 for no cap (default: metadata).")
+    var maxLatentSteps: Int?
+
+    @Option(
+        name: .customLong("max-response-tokens"),
+        help: "Latent reasoning: budget of text tokens plus latent steps (default: metadata).")
+    var maxResponseTokens: Int?
+
+    @Option(
+        name: .customLong("dump-latents"),
+        help:
+            "Latent reasoning: write every latent vector fed back as input (raw little-endian float16, hidden-size values each, concatenated, no header)."
+    )
+    var dumpLatents: String?
+
+    @Option(
+        name: .customLong("replay-trajectory"),
+        help:
+            "Latent reasoning, debug: teacher-force the trajectory along this reference (JSON from parity/replay_prep.py) and record where our loop's decisions differ; needs a temperature-0 bundle."
+    )
+    var replayTrajectory: String?
+
+    @Option(
+        name: .customLong("replay-report"),
+        help: "Latent reasoning, debug: write the --replay-trajectory report as JSON here.")
+    var replayReport: String?
+
+    @Option(
+        name: .customLong("latent-engine"),
+        help:
+            "Latent reasoning: 'pipelined' runs each step's sampling and latent/think state on the GPU ahead of the CPU; 'sync' waits for every step. Default: pipelined, or sync with --replay-trajectory or --dump-latents (which need it)."
+    )
+    var latentEngine: LatentEngineChoice?
+
     func validate() throws {
         try prefixCache.validate(defaultMB: 0)
         if promptList != nil, !prefixCache.givenFlags.isEmpty {
@@ -519,9 +579,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             throw ValidationError("--draft-head-pack \(draftHeadPack) does not exist")
         }
         let speculating = draftModel != nil || promptLookup || speculative
-        if seed != nil && !speculating {
-            throw ValidationError(
-                "--seed applies to speculative decoding (--draft-model, --prompt-lookup or --speculative)")
+        if let problem = latentReasoningFlagProblem() {
+            throw ValidationError(problem)
         }
         // Speculative decoding samples with the reference sampler's math, and the
         // --batch-prototype rows are greedy or seeded, which always use the reference sampler.
@@ -566,6 +625,32 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Test signpost right at the start
         InstrumentsProfiler.logMemoryUsage(phase: "AppStart")
 
+        // A bundle that declares `language.latent_reasoning` runs a latent-reasoning trajectory, or
+        // scores text when logits are requested.
+        let bundle = try? LanguageModelBundle(from: resolvedPath)
+        let speculating = draftModel != nil || promptLookup || speculative
+        if usesLatentReasoning(bundleConfig: bundle?.language.latentReasoning), let bundle,
+            let config = bundle.language.latentReasoning
+        {
+            if scoresLatentLogits {
+                if let problem = latentScoringProblem(speculating: speculating) {
+                    print("Error: \(problem)")
+                    throw ExitCode.failure
+                }
+                try await runLatentScoring(bundle: bundle)
+                return
+            }
+            if let problem = latentReasoningRunProblem(speculating: speculating) {
+                print("Error: \(problem)")
+                throw ExitCode.failure
+            }
+            try await runLatentReasoning(bundle: bundle, config: latentReasoningConfig(from: config))
+            return
+        }
+        if let problem = plainDecodingProblem(speculating: speculating) {
+            print("Error: \(problem)")
+            throw ExitCode.failure
+        }
         try await runModel(path: resolvedPath, resolver: resolver)
     }
 

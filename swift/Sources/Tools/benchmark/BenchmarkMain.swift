@@ -11,6 +11,7 @@ import CoreAILanguageModels
 import CoreAIMemoryMeasurement
 import CoreAIShared
 import Foundation
+import Metal
 
 @main
 struct Main {
@@ -154,6 +155,14 @@ struct LLMBenchmark: AsyncParsableCommand {
             // Every trial prefills the same prompt; a cache would time the restore, not the prefill.
             prefixCacheBytes: 0
         )
+
+        if let reasoning = bundle.language.latentReasoning {
+            try await runLatentReasoning(
+                bundle: bundle, reasoning: reasoning, options: engineOptions, cacheHit: cacheHit,
+                measurement: measurement)
+            return
+        }
+
         measurement?.begin("prepare")
         let prepareStart = SuspendingClock.now
         let engine = try await EngineFactory.createEngine(
@@ -205,6 +214,73 @@ struct LLMBenchmark: AsyncParsableCommand {
             return try await runTrial(engine: engine, prompt: prompt, sampling: sampling)
         }
 
+        try await measure(
+            bundle: bundle, prepareSeconds: prepareSeconds, cacheHit: cacheHit, batchSize: effectiveBatch,
+            measurement: measurement, oneTrial: oneTrial
+        ) {
+            _ = try await runTrial(engine: engine, prompt: prompt, sampling: sampling, maxTokens: 16)
+        }
+    }
+
+    /// A bundle that declares `language.latent_reasoning` runs on the pipelined latent-reasoning
+    /// engine: the prompt is prefilled, then exactly `generationTokens` single-position steps run,
+    /// with EOS and tool calls ignored. The model's control graph decides each step, so some steps
+    /// are latent (the previous `latent_next` fed back) rather than sampled text; both are one
+    /// q = 1 forward of `main`.
+    private func runLatentReasoning(
+        bundle: LanguageModelBundle, reasoning base: LatentReasoningConfig, options: EngineOptions,
+        cacheHit: Bool, measurement: MemoryMeasurement?
+    ) async throws {
+        if inferenceEngineVariant != "default" {
+            throw ValidationError(
+                "--inference-engine-variant does not apply to a latent-reasoning bundle, which runs on the "
+                    + "pipelined latent-reasoning engine")
+        }
+        if let b = batchSize, b > 1 {
+            throw ValidationError("--batch-size above 1 is not supported for a latent-reasoning bundle")
+        }
+        if concurrency > 1 {
+            throw ValidationError("--concurrency above 1 is not supported for a latent-reasoning bundle")
+        }
+        var reasoning = base
+        // One uniform draw per step of the fixed-length decode.
+        reasoning.maxResponseTokens = generationTokens
+        measurement?.begin("prepare")
+        let prepareStart = SuspendingClock.now
+        let engine = try await EngineFactory.makeLatentReasoningPipelinedEngine(
+            bundle: bundle, reasoning: reasoning, options: options)
+        let prepareSeconds = (SuspendingClock.now - prepareStart).inSeconds
+        print(" done in \(fmt(prepareSeconds))s")
+        print(
+            "🧠 Latent reasoning: pipelined latent engine, \(generationTokens) decode steps per trial ignoring EOS "
+                + "and tool calls; the model takes latent steps where it chooses (counted per trial)")
+
+        let prompt = randomPrompt(vocabSize: bundle.vocabSize, count: promptTokens, seed: seed)
+        let presence = try LatentPresenceBuffer(
+            device: engine.commandQueue.device, vocabSize: engine.vocabSize,
+            penalty: Float(reasoning.repetitionPenalty))
+        presence.add(prompt)
+        var rng = SeededRandomNumberGenerator(seed: seed)
+        let randoms = (0..<generationTokens).map { _ in Float.random(in: 0..<1, using: &rng) }
+
+        func oneTrial(maxSteps: Int) async throws -> TrialResult {
+            try await runLatentTrial(
+                engine: engine, prompt: prompt, presence: presence, randoms: randoms, maxSteps: maxSteps)
+        }
+        try await measure(
+            bundle: bundle, prepareSeconds: prepareSeconds, cacheHit: cacheHit, batchSize: 1,
+            measurement: measurement,
+            oneTrial: { try await oneTrial(maxSteps: generationTokens) },
+            revisit: { _ = try await oneTrial(maxSteps: 16) })
+    }
+
+    /// Runs the warmup and the timed trials, then the memory check (`revisit`: a short untimed run
+    /// after the mapped model files are dropped), prints the summary and writes the JSON report.
+    private func measure(
+        bundle: LanguageModelBundle, prepareSeconds: Double, cacheHit: Bool, batchSize effectiveBatch: Int,
+        measurement: MemoryMeasurement?, oneTrial: () async throws -> TrialResult,
+        revisit: () async throws -> Void
+    ) async throws {
         // Warmup
         measurement?.begin("warmup")
         print("\n⚙️  Warming up engine...", terminator: "")
@@ -226,14 +302,15 @@ struct LLMBenchmark: AsyncParsableCommand {
             print("🧪 Trial \(i + 1)")
             print("⚡ Prompt:     \(fmt(r.promptTps)) tokens/sec")
             print("🏃 Generation: \(fmt(r.genTps)) tokens/sec")
+            if let latentSteps = r.latentSteps {
+                print("🧠 Latent:     \(latentSteps) of \(generationTokens) steps")
+            }
         }
 
         // A short untimed run after the memory check drops the mapped model files, to see which the model needs.
         // It prefills the trials' full prompt so it touches the same weights they did, such as every expert an
         // MoE model routed to, and the same prefill functions; a few generated tokens cover decode.
-        let memory = try await measurement?.finish {
-            _ = try await runTrial(engine: engine, prompt: prompt, sampling: sampling, maxTokens: 16)
-        }
+        let memory = try await measurement?.finish(generate: revisit)
 
         let n = Double(trials.count)
         let avgPrompt = trials.map(\.promptTps).reduce(0, +) / n
@@ -332,6 +409,30 @@ struct LLMBenchmark: AsyncParsableCommand {
         return TrialResult(promptTps: promptTps, genTps: genTps)
     }
 
+    /// One latent-reasoning trial: prefill tok/s is the prompt over the time to the first step's
+    /// report (the last prompt token's forward and its decision), and decode tok/s is the engine's
+    /// step rate between the first and the last step's completion, so both match `runTrial`.
+    private func runLatentTrial(
+        engine: LatentReasoningPipelinedEngine, prompt: [Int32], presence: LatentPresenceBuffer, randoms: [Float],
+        maxSteps: Int
+    ) async throws -> TrialResult {
+        try await engine.resetTrajectory(randoms: randoms)
+        let state = LatentStepState(latent: false, inThink: false, latentSteps: 0, textSteps: 0)
+        let start = SuspendingClock.now
+        var promptTime: Double = 0
+        var latentSteps = 0
+        let timing = try await engine.run(
+            feeding: prompt, from: state, presence: presence, maxSteps: maxSteps
+        ) { report in
+            if promptTime == 0 { promptTime = seconds(from: start, to: .now) }
+            if report.event == .latent { latentSteps += 1 }
+            return true
+        }
+        let promptTps = promptTime > 0 ? Double(prompt.count) / promptTime : 0
+        let genTps = timing.seconds > 0 ? Double(timing.steps) / timing.seconds : 0
+        return TrialResult(promptTps: promptTps, genTps: genTps, latentSteps: latentSteps)
+    }
+
     // MARK: - Helpers
 
     func randomPrompt(vocabSize: Int, count: Int, seed: UInt64) -> [Int32] {
@@ -375,13 +476,17 @@ struct LLMBenchmark: AsyncParsableCommand {
 
 // MARK: - Codable Report
 
-/// One trial. The optional fields are a `--concurrency` run's and are left out of the JSON otherwise.
+/// One trial. The optional fields are left out of the JSON when unset: `perRequestGenTps`,
+/// `endToEndTps` and `meanTtftSeconds` are a `--concurrency` run's, `latentSteps` a
+/// latent-reasoning bundle's.
 struct TrialResult: Codable {
     let promptTps: Double
     let genTps: Double
     var perRequestGenTps: Double?
     var endToEndTps: Double?
     var meanTtftSeconds: Double?
+    /// Latent-reasoning bundles: steps that fed `latent_next` back instead of a token.
+    var latentSteps: Int?
 }
 
 struct BenchmarkReport: Codable {
