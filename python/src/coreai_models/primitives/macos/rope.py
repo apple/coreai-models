@@ -335,7 +335,7 @@ def initialize_rope(
 ) -> torch.nn.Module:
     # ``decomposed`` (or FORCE_DECOMPOSED_ROPE=1) emits the rotation with raw
     # torch ops instead of the composite op, which the runtime mis-lowers for
-    # partial rotary embeddings on newer OS betas (rdar://178555985). The
+    # partial rotary embeddings on some OS versions. The
     # decomposed path preserves scaling: LongRoPE carries its per-dimension
     # frequencies and attention factor across via LongRoPE.to_decomposed().
     use_decomposed = decomposed or os.environ.get("FORCE_DECOMPOSED_ROPE") == "1"

@@ -30,7 +30,7 @@ class Attention(nn.Module):
         self.head_dim = head_dim = getattr(config, "head_dim", None) or dim // n_heads
 
         # Use separate projections for GQA (n_heads != n_kv_heads) to work around
-        # a CoreAI MLIR narrow lowering bug (rdar://184090277). MHA uses fused QKV.
+        # a narrow lowering bug in the Core AI compiler. MHA uses fused QKV.
         self.use_separate_qkv = n_heads != n_kv_heads
         if self.use_separate_qkv:
             self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
