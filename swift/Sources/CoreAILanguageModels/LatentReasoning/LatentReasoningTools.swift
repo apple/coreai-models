@@ -31,11 +31,14 @@ package struct LatentReasoningTool: Sendable {
 /// The `python` tool: runs code in a separate interpreter with a timeout and an output cap and
 /// returns the model-visible output; port of the reference implementation's `tools/python_tool.py`.
 ///
-/// Each call is sandboxed: the interpreter runs in a fresh temporary directory (its working
-/// directory, `HOME`, and `TMPDIR`), deleted when the call returns, with an allow-listed environment
-/// (``environment(home:parent:)``) instead of the caller's, so the code cannot read the caller's
-/// secrets or files in its working directory. It is not a full sandbox: the code runs as the user
-/// and can reach the file system and network.
+/// Each call is sandboxed twice over. The interpreter runs in a fresh temporary directory (its
+/// working directory, `HOME`, and `TMPDIR`), deleted when the call returns, with an allow-listed
+/// environment (``environment(home:parent:)``) instead of the caller's. And it runs under a
+/// Seatbelt profile (``sandboxProfile(directory:interpreter:)``, applied with `sandbox-exec`): it
+/// can read and write only that directory, read only the system's and the interpreter's own files,
+/// run only system binaries and the interpreter's, and has no network. File metadata stays
+/// visible (path resolution needs it), so code can tell whether a path exists but not read it or
+/// list its directory. When the sandbox cannot be set up, the call fails; it never runs unconfined.
 ///
 /// Failures (a timeout, an output limit, a nonzero exit, an interpreter that does not start) are
 /// returned as the observation text the model is trained on, never thrown.
@@ -84,6 +87,113 @@ package struct PythonInterpreterTool: Tool {
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONNOUSERSITE": "1",
         ]
+    }
+
+    /// Seatbelt's command-line front end, which applies a profile to the process it starts.
+    static let sandboxExec = "/usr/bin/sandbox-exec"
+
+    /// What the sandbox lets an interpreter use: the binary to start (`sys.executable`, so a venv
+    /// keeps its packages and an `xcrun` shim such as `/usr/bin/python3` is bypassed) and its
+    /// directories (prefixes and `sys.path`), resolved through symlinks.
+    package struct InterpreterLayout: Sendable, Equatable {
+        package var executable: String
+        package var paths: [String]
+
+        package init(executable: String, paths: [String]) {
+            self.executable = executable
+            self.paths = paths
+        }
+    }
+
+    private final class LayoutCache: @unchecked Sendable {
+        let lock = NSLock()
+        var layouts: [String: InterpreterLayout] = [:]
+    }
+    private static let layoutCache = LayoutCache()
+
+    /// Asks the configured interpreter, outside the sandbox and with no model code, for its layout;
+    /// cached per path (a failure is not).
+    static func layout(of pythonPath: String) throws -> InterpreterLayout {
+        layoutCache.lock.lock()
+        let cached = layoutCache.layouts[pythonPath]
+        layoutCache.lock.unlock()
+        if let cached { return cached }
+
+        let query = #"""
+            import json, os, sys
+            paths = {sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(os.path.realpath(sys.executable))}
+            paths.update(p for p in sys.path if p and os.path.isdir(p))
+            print(json.dumps({"executable": sys.executable, "paths": sorted({os.path.realpath(p) for p in paths})}))
+            """#
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: pythonPath)
+        process.arguments = ["-c", query]
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
+        process.environment = environment(home: NSTemporaryDirectory(), parent: ProcessInfo.processInfo.environment)
+        process.standardInput = FileHandle.nullDevice
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        if done.wait(timeout: .now() + 30) == .timedOut {
+            process.terminate()
+            throw InferenceRuntimeError.invalidArgument("\(pythonPath) did not report its layout within 30 s")
+        }
+        struct Report: Decodable {
+            let executable: String
+            let paths: [String]
+        }
+        guard process.terminationStatus == 0, let report = try? JSONDecoder().decode(Report.self, from: data),
+            !report.executable.isEmpty
+        else {
+            throw InferenceRuntimeError.invalidArgument("\(pythonPath) did not report its layout")
+        }
+        // Never open the whole file system or the home directory to the sandbox, whatever sys.path says.
+        let home = realPath(NSHomeDirectory())
+        let broad = Set(["/", "/Users", "/private", "/private/var", home])
+        let layout = InterpreterLayout(
+            executable: report.executable, paths: report.paths.filter { !broad.contains($0) })
+        layoutCache.lock.lock()
+        layoutCache.layouts[pythonPath] = layout
+        layoutCache.lock.unlock()
+        return layout
+    }
+
+    /// `path` with every symlink resolved, as Seatbelt matches it (`/var/...` is `/private/var/...`).
+    static func realPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// The Seatbelt profile of one call: deny by default; read and write `directory`; read the
+    /// system's files and the interpreter's directories; run system binaries and the interpreter's;
+    /// no network. `directory` and the layout's paths must be resolved (``realPath(_:)``).
+    package static func sandboxProfile(directory: String, interpreter: InterpreterLayout) -> String {
+        func string(_ s: String) -> String {
+            "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let own = interpreter.paths.map { "(subpath \(string($0)))" }.joined(separator: " ")
+        return """
+            (version 1)
+            (deny default)
+            (allow process-fork)
+            (allow process-exec (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/sbin") (subpath "/sbin") \
+            (literal \(string(interpreter.executable))) \(own))
+            (allow signal (target same-sandbox))
+            (allow sysctl-read)
+            (allow ipc-posix-sem)
+            (allow file-read-metadata)
+            (allow file-read-data (literal "/"))
+            (allow file-read* (subpath "/usr") (subpath "/System") (subpath "/private/etc") \
+            (subpath "/private/var/db/timezone") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") \
+            \(own))
+            (allow file-read* file-write* (subpath \(string(directory))))
+            (allow file-write-data (literal "/dev/null"))
+            """
     }
 
     /// The reference bootstrap with the `RLIMIT_AS` block (lines 7–25) replaced by the reference's
@@ -192,9 +302,22 @@ package struct PythonInterpreterTool: Tool {
             return String("Error: could not start Python process: \(error)".prefix(maxOutputChars))
         }
         defer { try? FileManager.default.removeItem(at: directory) }
+        guard FileManager.default.isExecutableFile(atPath: Self.sandboxExec) else {
+            return String(
+                "Error: could not start Python process: \(Self.sandboxExec) is not available".prefix(maxOutputChars))
+        }
+        let layout: InterpreterLayout
+        do {
+            layout = try Self.layout(of: pythonPath)
+        } catch {
+            return String("Error: could not start Python process: \(error)".prefix(maxOutputChars))
+        }
+        let profile = Self.sandboxProfile(directory: Self.realPath(directory.path), interpreter: layout)
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: pythonPath)
-        process.arguments = ["-c", Self.bootstrap, String(Self.memoryLimitBytes), code]
+        process.executableURL = URL(fileURLWithPath: Self.sandboxExec)
+        process.arguments = [
+            "-p", profile, layout.executable, "-c", Self.bootstrap, String(Self.memoryLimitBytes), code,
+        ]
         process.currentDirectoryURL = directory
         process.environment = Self.environment(home: directory.path, parent: ProcessInfo.processInfo.environment)
         process.standardInput = FileHandle.nullDevice

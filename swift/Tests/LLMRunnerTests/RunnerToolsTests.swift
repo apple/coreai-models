@@ -121,6 +121,53 @@ struct PythonInterpreterToolTests {
         let second = try await run(code).split(separator: "\n").map(String.init)
         #expect(second.first != first[0])
     }
+
+    @Test("Seatbelt confines reads and writes to the call's own directory")
+    func confinedFiles() async throws {
+        let temporary = FileManager.default.temporaryDirectory
+        let secret = temporary.appendingPathComponent("sandbox-secret-\(UUID().uuidString).txt")
+        try "hunter2".write(to: secret, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: secret) }
+        let escape = temporary.appendingPathComponent("sandbox-escape-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: escape) }
+        let code = """
+            import os
+            def attempt(action):
+                try:
+                    action()
+                    return "allowed"
+                except PermissionError:
+                    return "denied"
+            print(attempt(lambda: open('\(secret.path)').read()))
+            print(attempt(lambda: open('\(escape.path)', 'w').write('x')))
+            print(attempt(lambda: os.listdir('\(NSHomeDirectory())')))
+            print(attempt(lambda: open('own.txt', 'w').write('x')))
+            """
+        #expect(try await run(code) == "denied\ndenied\ndenied\nallowed")
+        #expect(!FileManager.default.fileExists(atPath: escape.path))
+    }
+
+    @Test("Seatbelt denies the network: a connection fails with EPERM, not ECONNREFUSED")
+    func noNetwork() async throws {
+        let code = """
+            import socket
+            try:
+                socket.create_connection(("127.0.0.1", 9), timeout=2)
+                print("connected")
+            except OSError as error:
+                print(error.errno)
+            """
+        #expect(try await run(code) == String(EPERM))
+    }
+
+    @Test("the profile quotes paths, so a quote or backslash in a path cannot end its string")
+    func profileQuoting() {
+        let layout = PythonInterpreterTool.InterpreterLayout(executable: "/py/bin/python", paths: [#"/py/a"b"#])
+        let profile = PythonInterpreterTool.sandboxProfile(directory: #"/tmp/x\"y"#, interpreter: layout)
+        #expect(profile.contains(#"(allow file-read* file-write* (subpath "/tmp/x\\\"y"))"#))
+        #expect(profile.contains(#"(subpath "/py/a\"b")"#))
+        #expect(profile.hasPrefix("(version 1)\n(deny default)\n"))
+    }
 }
 
 @Suite("Runner tools")
