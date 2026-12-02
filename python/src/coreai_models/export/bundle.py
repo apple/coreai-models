@@ -30,6 +30,7 @@ def bundle_llm_asset(
     speculative_config: dict[str, Any] | None = None,
     max_batch_size: int = 1,
     backend: BackendName = "huggingface",
+    extra_language: dict[str, Any] | None = None,
 ) -> None:
     """Add tokenizer and metadata.json to an LLM bundle.
 
@@ -50,6 +51,8 @@ def bundle_llm_asset(
         max_batch_size: Upper bound on the request batch the graph serves;
             > 1 selects the 0.3 schema (adds the ``max_batch_size`` field).
         backend: Model download backend (see ``coreai_models.hub``).
+        extra_language: Model-specific fields added to the ``"language"`` block
+            (``ModelEntry.language_metadata``); may not replace a standard field.
     """
     tok_id = tokenizer_model_id or hf_model_id
     _write_tokenizer(bundle_path / "tokenizer", tok_id, backend=backend)
@@ -62,6 +65,7 @@ def bundle_llm_asset(
         drafter_name=drafter_name,
         speculative_config=speculative_config,
         max_batch_size=max_batch_size,
+        extra_language=extra_language,
     )
 
 
@@ -73,6 +77,19 @@ def _write_tokenizer(dest: Path, hf_model_id: str, backend: BackendName = "huggi
     tokenizer.save_pretrained(str(dest))
 
 
+# Every field `_write_metadata` may put in `language`, whether or not this call writes it.
+_STANDARD_LANGUAGE_KEYS = frozenset(
+    {
+        "tokenizer",
+        "vocab_size",
+        "max_context_length",
+        "embedded_tokenizer",
+        "function_map",
+        "max_batch_size",
+    }
+)
+
+
 def _write_metadata(
     bundle_path: Path,
     hf_model_id: str,
@@ -82,6 +99,7 @@ def _write_metadata(
     drafter_name: str | None = None,
     speculative_config: dict[str, Any] | None = None,
     max_batch_size: int = 1,
+    extra_language: dict[str, Any] | None = None,
 ) -> None:
     assets: dict[str, str] = {"main": f"{name}.aimodel"}
     if drafter_name is not None:
@@ -97,6 +115,10 @@ def _write_metadata(
     }
     if is_batched:
         language["max_batch_size"] = max_batch_size
+    if extra_language:
+        if clash := _STANDARD_LANGUAGE_KEYS & extra_language.keys():
+            raise ValueError(f"extra_language would replace language fields {sorted(clash)}")
+        language.update(extra_language)
 
     metadata: dict[str, Any] = {
         "metadata_version": METADATA_VERSION_BATCHED if is_batched else METADATA_VERSION,
