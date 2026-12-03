@@ -135,6 +135,8 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
     /// include IDs the tokenizer files don't mark as turn-ending, such as Gemma 4's
     /// `<|tool_response>` (50). Empty when the bundle declares none.
     public let eosTokenIds: [Int32]
+    /// Latent-reasoning decoding settings (`latent_reasoning`); nil for models without latent mode.
+    public let latentReasoning: LatentReasoningConfig?
 
     public init(
         tokenizer: String,
@@ -147,7 +149,8 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
         overrides: LanguageOverrides? = nil,
-        eosTokenIds: [Int32] = []
+        eosTokenIds: [Int32] = [],
+        latentReasoning: LatentReasoningConfig? = nil
     ) {
         self.tokenizer = tokenizer
         self.vocabSize = vocabSize
@@ -160,6 +163,7 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         self.prefillChunkThreshold = prefillChunkThreshold
         self.overrides = overrides
         self.eosTokenIds = eosTokenIds
+        self.latentReasoning = latentReasoning
         self.maxBatchSize = 1
     }
 
@@ -176,6 +180,7 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         case overrides
         case maxBatchSize = "max_batch_size"
         case eosTokenIds = "eos_token_ids"
+        case latentReasoning = "latent_reasoning"
     }
 
     public init(from decoder: Swift.Decoder) throws {
@@ -201,6 +206,7 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         self.overrides = try c.decodeIfPresent(LanguageOverrides.self, forKey: .overrides)
         self.maxBatchSize = try c.decodeIfPresent(Int.self, forKey: .maxBatchSize) ?? 1
         self.eosTokenIds = try c.decodeIfPresent([Int32].self, forKey: .eosTokenIds) ?? []
+        self.latentReasoning = try c.decodeIfPresent(LatentReasoningConfig.self, forKey: .latentReasoning)
     }
 
     // MARK: - Additional Stop Tokens

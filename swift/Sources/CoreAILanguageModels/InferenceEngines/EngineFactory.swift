@@ -204,6 +204,58 @@ public struct EngineFactory: Sendable {
         )
     }
 
+    /// Build the GPU-resident `LatentReasoningEngine` for a bundle that declares
+    /// `language.latent_reasoning` with `decoder_inputs: ids_or_latent`.
+    package static func makeLatentReasoningEngine(
+        bundle: LanguageModelBundle,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> LatentReasoningEngine {
+        let (config, languageModelURL) = try latentReasoningModelConfig(bundle: bundle, options: options)
+        CLILogger.log("EngineFactory: Creating latent-reasoning engine for \(bundle.name)")
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+        return try LatentReasoningEngine(config: config, main: llmModel, options: options)
+    }
+
+    /// Build the `LatentReasoningPipelinedEngine` for a bundle that declares
+    /// `language.latent_reasoning` with `decoder_inputs: ids_or_latent`; its control graph decodes
+    /// with `reasoning` (the bundle's settings with any overrides).
+    package static func makeLatentReasoningPipelinedEngine(
+        bundle: LanguageModelBundle,
+        reasoning: LatentReasoningConfig,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> LatentReasoningPipelinedEngine {
+        let (config, languageModelURL) = try latentReasoningModelConfig(bundle: bundle, options: options)
+        CLILogger.log("EngineFactory: Creating pipelined latent-reasoning engine for \(bundle.name)")
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+        return try LatentReasoningPipelinedEngine(
+            config: config, main: llmModel, options: options, reasoning: reasoning)
+    }
+
+    /// The engine config and `main` asset of a latent-reasoning bundle; throws unless the bundle
+    /// declares `language.latent_reasoning` with `ids_or_latent` decoder inputs. The latent engines
+    /// are not `Variant`s: an explicit variant other than auto/default throws
+    /// `unsupportedEngineVariant`.
+    static func latentReasoningModelConfig(
+        bundle: LanguageModelBundle,
+        options: EngineOptions
+    ) throws -> (ModelConfig, URL) {
+        guard let reasoning = bundle.language.latentReasoning else {
+            throw InferenceRuntimeError.invalidArgument("\(bundle.name) does not declare language.latent_reasoning")
+        }
+        try reasoning.requireSupportedDecoderInputs()
+        if let variant = options.variant, variant != "auto", variant != "default" {
+            throw InferenceRuntimeError.unsupportedEngineVariant(
+                "Variant '\(variant)' does not run latent-reasoning bundles, which run on the latent-reasoning engines")
+        }
+        try bundle.modelBundle.validateModelAssets()
+        let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        var config = ModelConfig(bundle: bundle)
+        config.applyChunkingOverrides(
+            prefillChunkSize: options.prefillChunkSize ?? bundle.language.prefillChunkSize,
+            prefillChunkThreshold: options.prefillChunkThreshold ?? bundle.language.prefillChunkThreshold)
+        return (config, languageModelURL)
+    }
+
     /// Checks the variant override for a VLM. Each token-merge mode runs on one engine: a
     /// separate-embedding VLM on `coreai-sequential`, a decoder-gather VLM on `static-shape`.
     /// Auto-detection and that engine's variant pass; any other variant throws

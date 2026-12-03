@@ -330,6 +330,7 @@ let package = Package(
             resources: [
                 .copy("Resources/MinimalTokenizer"),
                 .copy("Resources/QwenSplitTokenizer"),
+                .copy("Resources/hybridagent_latent_reasoning.json"),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")

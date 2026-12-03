@@ -113,18 +113,35 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     )
     var rawContinuation: String?
 
-    @Option(help: "Maximum number of tokens to generate (default: 50)")
-    var maxTokens: Int = 50
+    /// Defaults of `--max-tokens` and `--temperature`. The options are optional so a
+    /// latent-reasoning run can tell a given value from the default.
+    static let defaultMaxTokens = 50
+    static let defaultTemperature = 0.7
 
-    @Option(help: "Temperature for sampling (0.0 = greedy, higher = more random)")
-    var temperature: Double = 0.7
+    @Option(name: .customLong("max-tokens"), help: "Maximum number of tokens to generate (default: 50)")
+    var maxTokensOption: Int?
+    var maxTokens: Int { maxTokensOption ?? Self.defaultMaxTokens }
 
-    @Option(name: .customLong("top-k"), help: "Top-K sampling: only consider K most likely tokens (e.g., 50)")
+    @Option(
+        name: .customLong("temperature"),
+        help:
+            "Temperature for sampling (0.0 = greedy, higher = more random; default: 0.7). On a latent-reasoning bundle: overrides the bundle's temperature."
+    )
+    var temperatureOption: Double?
+    var temperature: Double { temperatureOption ?? Self.defaultTemperature }
+
+    @Option(
+        name: .customLong("top-k"),
+        help:
+            "Top-K sampling: only consider K most likely tokens (e.g., 50). On a latent-reasoning bundle: overrides the bundle's top_k."
+    )
     var topK: Int?
 
     @Option(
         name: .customLong("top-p"),
-        help: "Top-P (nucleus) sampling: consider tokens in top P probability mass (e.g., 0.9)")
+        help:
+            "Top-P (nucleus) sampling: consider tokens in top P probability mass (e.g., 0.9). On a latent-reasoning bundle: overrides the bundle's top_p."
+    )
     var topP: Double?
 
     @Option(
@@ -134,7 +151,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @Option(
         name: .customLong("repetition-penalty"),
-        help: "Repetition penalty factor (>= 1.0). Penalizes tokens that appeared in recent generation (e.g., 1.2)")
+        help:
+            "Repetition penalty factor (>= 1.0). Penalizes tokens that appeared in recent generation (e.g., 1.2). On a latent-reasoning bundle: overrides the bundle's repetition_penalty (applied over the whole context)."
+    )
     var repetitionPenalty: Double?
 
     @Option(
@@ -142,8 +161,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         help: "Number of recent tokens to consider for repetition penalty (default: all; GPU engine caps at 256)")
     var repetitionPenaltyWindow: Int?
 
-    @Option(help: "Sampling strategy. Options: 'temperature' (default), 'greedy'")
-    var samplingStrategy: String = "temperature"
+    @Option(
+        name: .customLong("sampling-strategy"),
+        help:
+            "Sampling strategy. Options: 'temperature' (default), 'greedy'. On a latent-reasoning bundle, 'greedy' means temperature 0."
+    )
+    var samplingStrategyOption: String?
+    var samplingStrategy: String { samplingStrategyOption ?? "temperature" }
 
     @Option(
         name: .customLong("sampler"),
@@ -200,8 +224,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     )
     var grammarProposalMax: Int?
 
-    @Option(help: "Model inference engine variant. Defaults to 'default'")
-    var inferenceEngineVariant: String = "default"
+    @Option(
+        name: .customLong("inference-engine-variant"), help: "Model inference engine variant. Defaults to 'default'")
+    var inferenceEngineVariantOption: String?
+    var inferenceEngineVariant: String { inferenceEngineVariantOption ?? "default" }
 
     @Option(
         name: .customLong("kv-cache-strategy"),
@@ -367,7 +393,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     @Option(
         name: .customLong("seed"),
         help:
-            "Speculative decoding with temperature sampling: seed the random number generator so a run is reproducible (default: the system generator)."
+            "Speculative decoding with temperature sampling, and latent reasoning: seed the random number generator so a run is reproducible (default: the system generator; latent reasoning: 0)."
     )
     var seed: UInt64?
 
@@ -398,6 +424,59 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     var promptLookupMinNgram: Int = SpeculativeDefaults.lookupMinNgram
 
     @OptionGroup var memoryOptions: MemoryOptions
+
+    @Option(
+        name: .customLong("trace-json-output"),
+        help: "Latent reasoning: write the trajectory result (output, end_reason, counters, timing) as JSON here.")
+    var traceJSONOutput: String?
+
+    @Option(
+        name: .customLong("tools"),
+        help:
+            "Latent reasoning: comma-separated tools to run besides the search placeholder (available: python, sandboxed). A call to a tool not enabled gets an unregistered-tool error observation.",
+        transform: RunnerTool.parseList)
+    var enabledTools: [RunnerTool] = []
+
+    @Option(
+        name: .customLong("min-latent-steps"),
+        help: "Latent reasoning: latent steps before the exit anchor may close a span (default: metadata).")
+    var minLatentSteps: Int?
+
+    @Option(
+        name: .customLong("max-latent-steps"),
+        help: "Latent reasoning: latent steps that force a span closed, 0 for no cap (default: metadata).")
+    var maxLatentSteps: Int?
+
+    @Option(
+        name: .customLong("max-response-tokens"),
+        help: "Latent reasoning: budget of text tokens plus latent steps (default: metadata).")
+    var maxResponseTokens: Int?
+
+    @Option(
+        name: .customLong("dump-latents"),
+        help:
+            "Latent reasoning: write every latent vector fed back as input (raw little-endian float16, hidden-size values each, concatenated, no header)."
+    )
+    var dumpLatents: String?
+
+    @Option(
+        name: .customLong("replay-trajectory"),
+        help:
+            "Latent reasoning, debug: teacher-force the trajectory along this reference trajectory (JSON with snake_case keys: prompt_ids, prompt_len, generated_ids, latent_span_steps, latent_span_exits, observations [{after, tag, content, text, token_ids}], output, end_reason, and end_tool_tag when end_reason is tool_cap) and record where our loop's decisions differ; needs temperature 0 (--temperature 0 or a temperature-0 bundle)."
+    )
+    var replayTrajectory: String?
+
+    @Option(
+        name: .customLong("replay-report"),
+        help: "Latent reasoning, debug: write the --replay-trajectory report as JSON here.")
+    var replayReport: String?
+
+    @Option(
+        name: .customLong("latent-engine"),
+        help:
+            "Latent reasoning: 'pipelined' runs each step's sampling and latent/think state on the GPU ahead of the CPU; 'sync' waits for every step. Default: pipelined, or sync with --replay-trajectory or --dump-latents (which need it)."
+    )
+    var latentEngine: LatentEngineChoice?
 
     func validate() throws {
         try prefixCache.validate(defaultMB: 0)
@@ -519,9 +598,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             throw ValidationError("--draft-head-pack \(draftHeadPack) does not exist")
         }
         let speculating = draftModel != nil || promptLookup || speculative
-        if seed != nil && !speculating {
-            throw ValidationError(
-                "--seed applies to speculative decoding (--draft-model, --prompt-lookup or --speculative)")
+        if let problem = latentReasoningFlagProblem() {
+            throw ValidationError(problem)
         }
         // Speculative decoding samples with the reference sampler's math, and the
         // --batch-prototype rows are greedy or seeded, which always use the reference sampler.
@@ -566,6 +644,30 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Test signpost right at the start
         InstrumentsProfiler.logMemoryUsage(phase: "AppStart")
 
+        // A bundle that declares `language.latent_reasoning` runs a latent-reasoning trajectory, or
+        // scores text when logits are requested.
+        let bundle = try LanguageModelBundle(from: resolvedPath)
+        let speculating = draftModel != nil || promptLookup || speculative
+        if let config = bundle.language.latentReasoning {
+            if scoresLatentLogits {
+                if let problem = latentScoringProblem(speculating: speculating) {
+                    print("Error: \(problem)")
+                    throw ExitCode.failure
+                }
+                try await runLatentScoring(bundle: bundle)
+                return
+            }
+            if let problem = latentReasoningRunProblem(speculating: speculating) {
+                print("Error: \(problem)")
+                throw ExitCode.failure
+            }
+            try await runLatentReasoning(bundle: bundle, config: latentReasoningConfig(from: config))
+            return
+        }
+        if let problem = plainDecodingProblem(speculating: speculating) {
+            print("Error: \(problem)")
+            throw ExitCode.failure
+        }
         try await runModel(path: resolvedPath, resolver: resolver)
     }
 

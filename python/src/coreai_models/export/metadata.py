@@ -85,6 +85,16 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "family. Source: https://huggingface.co/Qwen/Qwen3-8B"
         ),
     ),
+    "togethercomputer/HybridAgent-8B-Agentic": AIModelMetadataFields(
+        author="Together AI",
+        license="MIT",
+        model_description=(
+            "HybridAgent-8B-Agentic is a Qwen3-8B based tool-using agent that "
+            "interleaves text reasoning with latent steps fed back through a "
+            "HybridLink adapter. "
+            "Source: https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic"
+        ),
+    ),
     "Qwen/Qwen3-Coder-30B-A3B-Instruct": AIModelMetadataFields(
         author="Qwen Team",
         license="Apache-2.0",
@@ -258,7 +268,8 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Gemma 4 E2B IT QAT is a ~5B-parameter instruction-tuned on-device model from "
             "Google's Gemma 4 family using Per-Layer Embeddings, trained with quantization-aware "
             "training; this export targets the text decoder and keeps the checkpoint's own "
-            "quantized weights. "
+            "quantized weights and, unless exported weights-only, its static INT8 activation "
+            "quantization. "
             "Source: https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers"
         ),
     ),
