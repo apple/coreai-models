@@ -4,10 +4,10 @@ Google's Gemma 4 models for on-device inference via Core AI (iOS).
 
 ## Supported Models
 
-| Model                | Parameters | iOS | Min. Device RAM |
-| -------------------- | ---------- | --- | --------------- |
-| Gemma 4 E2B Instruct | 5.0B       | Yes (27.2+) | 8 GB |
-| Gemma 4 E4B Instruct | 8.0B       | Yes (27.2+) | 12 GB+ |
+| Model                | Parameters | iOS         | Min. Device RAM |
+| -------------------- | ---------- | ----------- | --------------- |
+| Gemma 4 E2B Instruct | 5.0B       | Yes (27.2+) | 8 GB            |
+| Gemma 4 E4B Instruct | 8.0B       | Yes (27.2+) | 12 GB+          |
 
 > **Device fit:** The 4-bit palettized E4B export is ~5.6 GB on disk and
 > peaks above 6 GB resident during on-device specialization. On 8 GB
