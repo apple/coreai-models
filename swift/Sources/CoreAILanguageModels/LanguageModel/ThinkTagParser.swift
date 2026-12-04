@@ -12,7 +12,8 @@ import Tokenizers
 /// Two formats are supported:
 ///
 /// **Tag-pair**: symmetric open/close markers wrap
-/// reasoning content inline: `<think>reasoning</think>response`.
+/// reasoning content inline: `<think>reasoning</think>response`. A tool call's open marker, given as
+/// an exit marker, also ends the reasoning: a model can write its call before it closes the block.
 ///
 /// **Agentic**: multi-turn message routing where reasoning
 /// is emitted as `to=self` messages and responses as `to=user` messages,
@@ -36,26 +37,63 @@ public struct ThinkTagParser {
         case agentic(selfMarker: String, userMarker: String, endOfMessage: String, endOfTurn: String)
     }
 
-    private let format: Format
-    private var buffer: String = ""
-    private var insideThink: Bool = false
+    /// A tool call's markers, given to a parser so a call written before the close ends the
+    /// reasoning block (``init(format:startsInReasoning:exitMarkers:)``).
+    public struct ExitMarker: Sendable, Equatable {
+        public let open: String
+        public let close: String
 
-    public init(open: String = "<think>", close: String = "</think>") {
-        self.format = .tagPair(open: open, close: close)
+        public init(open: String, close: String) {
+            self.open = open
+            self.close = close
+        }
+
+        /// The exit markers for a reply that may hold tool calls: the detected format's, when tools are
+        /// offered and the model has one, and none otherwise.
+        public static func forToolCalls(_ detection: ToolCallDetection?, offered: Bool) -> [ExitMarker] {
+            guard offered, let detection else { return [] }
+            return [ExitMarker(open: detection.openMarker, close: detection.closeMarker)]
+        }
     }
 
-    public init(format: Format) {
+    private let format: Format
+    /// Tool calls that end a tag-pair reasoning block as the close does, and stay in the text.
+    private let exitMarkers: [ExitMarker]
+    private var buffer: String = ""
+    private var insideThink: Bool = false
+    /// Reasoning met an exit marker, which starts the buffer, and its call has not closed yet. Until it
+    /// does, nothing is emitted: if the close comes first, the marker was only mentioned.
+    private var pendingExit: ExitMarker?
+    /// Reasoning ended at a tool call, so the close the model may still write closes nothing, and is
+    /// dropped. Only outside a call: `inCall` is the call the text is in.
+    private var closeStillDue = false
+    private var inCall: ExitMarker?
+
+    /// - Parameter exitMarkers: Tool calls whose open marker also ends a reasoning block, written
+    ///   before the close. Tag-pair format only.
+    public init(open: String = "<think>", close: String = "</think>", exitMarkers: [ExitMarker] = []) {
+        self.format = .tagPair(open: open, close: close)
+        self.exitMarkers = exitMarkers.filter { !$0.open.isEmpty && !$0.close.isEmpty }
+    }
+
+    public init(format: Format, exitMarkers: [ExitMarker] = []) {
         self.format = format
+        self.exitMarkers = exitMarkers.filter { !$0.open.isEmpty && !$0.close.isEmpty }
         if case .agentic = format {
             self.insideThink = true
         }
     }
 
-    /// - Parameter startsInReasoning: The prompt already ends inside a reasoning block, so the
-    ///   output begins as reasoning and the first marker the model writes is the close. See
-    ///   ``promptOpensReasoning(_:tokenizer:format:)``.
-    public init(format: Format, startsInReasoning: Bool) {
-        self.init(format: format)
+    /// - Parameters:
+    ///   - startsInReasoning: The prompt already ends inside a reasoning block, so the output begins
+    ///     as reasoning and the first marker the model writes is the close. See
+    ///     ``promptOpensReasoning(_:tokenizer:format:)``.
+    ///   - exitMarkers: Tool calls whose open marker also ends a reasoning block, written before the
+    ///     close. The call stays in the text, for a tool call parser to read. An open marker the
+    ///     reasoning only mentions, with the close after it and no call closing first, stays reasoning;
+    ///     the text after such a mention is held until the parser can tell. Tag-pair format only.
+    public init(format: Format, startsInReasoning: Bool, exitMarkers: [ExitMarker] = []) {
+        self.init(format: format, exitMarkers: exitMarkers)
         if case .tagPair = format, startsInReasoning {
             self.insideThink = true
         }
@@ -112,6 +150,24 @@ public struct ThinkTagParser {
     private mutating func drainTagPair(isFinal: Bool) -> [Event] {
         var events: [Event] = []
         while true {
+            if let exit = pendingExit {
+                guard resolveExit(exit, isFinal: isFinal, into: &events) else { return events }
+                continue
+            }
+            if insideThink, let (exit, range) = earliestExitMarker(),
+                buffer.range(of: closeMarkerForTagPair).map({ range.lowerBound < $0.lowerBound }) ?? true
+            {
+                // Maybe a tool call before the close. Held from its open marker until it is known.
+                let before = String(buffer[buffer.startIndex..<range.lowerBound])
+                if !before.isEmpty { events.append(.reasoning(before)) }
+                buffer = String(buffer[range.lowerBound...])
+                pendingExit = exit
+                continue
+            }
+            if !insideThink, closeStillDue {
+                guard drainAfterExit(isFinal: isFinal, into: &events) else { return events }
+                continue
+            }
             let marker = insideThink ? closeMarkerForTagPair : openMarkerForTagPair
             let makeEvent: (String) -> Event = insideThink ? { .reasoning($0) } : { .text($0) }
 
@@ -121,15 +177,129 @@ public struct ThinkTagParser {
                 buffer = String(buffer[range.upperBound...])
                 insideThink.toggle()
             } else {
-                let safe = isFinal ? buffer.endIndex : lastSafeIndex(forTag: marker)
-                if safe > buffer.startIndex {
-                    let toEmit = String(buffer[buffer.startIndex..<safe])
-                    if !toEmit.isEmpty { events.append(makeEvent(toEmit)) }
-                    buffer = String(buffer[safe...])
-                }
+                // Inside reasoning, the start of an exit marker is held back too, so `<tool_` at the
+                // end of one delta is not emitted as reasoning before the rest arrives.
+                let held = insideThink ? [marker] + exitMarkers.map(\.open) : [marker]
+                emitSafe(holding: held, isFinal: isFinal, as: makeEvent, into: &events)
                 return events
             }
         }
+    }
+
+    /// Decides what a held exit marker was, once its call closes, the stream ends, or neither yet.
+    /// Returns false while it has to wait for more.
+    ///
+    /// The call is real when it closes and no close of the reasoning comes before another open marker
+    /// does: a close inside the call's arguments is part of them. A close that comes first, with the
+    /// call never closing or another one opening after it, means the marker was only mentioned, and
+    /// the reasoning goes on to that close.
+    private mutating func resolveExit(_ exit: ExitMarker, isFinal: Bool, into events: inout [Event]) -> Bool {
+        let afterOpen = buffer.index(buffer.startIndex, offsetBy: exit.open.count)
+        let close = closeMarkerForTagPair
+        if let callClose = buffer.range(of: exit.close, range: afterOpen..<buffer.endIndex) {
+            let call = afterOpen..<callClose.lowerBound
+            let lastOpen = buffer.range(of: exit.open, options: .backwards, range: call)
+            if let lastOpen,
+                let mention = buffer.range(of: close, range: afterOpen..<lastOpen.lowerBound)
+            {
+                endReasoning(at: mention, into: &events)
+            } else {
+                // A call: the reasoning ends at its marker, which the text keeps.
+                pendingExit = nil
+                insideThink = false
+                closeStillDue = true
+                inCall = exit
+            }
+            return true
+        }
+        guard isFinal else { return false }
+        if let mention = buffer.range(of: close, range: afterOpen..<buffer.endIndex) {
+            endReasoning(at: mention, into: &events)
+        } else {
+            // A call cut off, or a mention the reasoning never closed: reasoning, as it always was.
+            if !buffer.isEmpty { events.append(.reasoning(buffer)) }
+            buffer = ""
+            pendingExit = nil
+        }
+        return true
+    }
+
+    /// Ends the reasoning at a close that came after a mentioned exit marker.
+    private mutating func endReasoning(at close: Range<String.Index>, into events: inout [Event]) {
+        let reasoning = String(buffer[buffer.startIndex..<close.lowerBound])
+        if !reasoning.isEmpty { events.append(.reasoning(reasoning)) }
+        buffer = String(buffer[close.upperBound...])
+        pendingExit = nil
+        insideThink = false
+    }
+
+    /// Text after reasoning ended at a tool call: passed through, calls included, except the close the
+    /// model writes late, outside a call. Returns false when it needs more input.
+    private mutating func drainAfterExit(isFinal: Bool, into events: inout [Event]) -> Bool {
+        if let call = inCall {
+            // The call's own text, a close of the reasoning in its arguments included.
+            let afterOpen =
+                buffer.hasPrefix(call.open)
+                ? buffer.index(buffer.startIndex, offsetBy: call.open.count) : buffer.startIndex
+            guard let end = buffer.range(of: call.close, range: afterOpen..<buffer.endIndex) else {
+                emitSafe(holding: [call.close], isFinal: isFinal, as: { .text($0) }, into: &events)
+                return false
+            }
+            events.append(.text(String(buffer[buffer.startIndex..<end.upperBound])))
+            buffer = String(buffer[end.upperBound...])
+            inCall = nil
+            return true
+        }
+        let close = closeMarkerForTagPair
+        let open = openMarkerForTagPair
+        var next: (range: Range<String.Index>, kind: Int, call: ExitMarker?)?
+        func consider(_ range: Range<String.Index>?, _ kind: Int, _ call: ExitMarker? = nil) {
+            guard let range, next.map({ range.lowerBound < $0.range.lowerBound }) ?? true else { return }
+            next = (range, kind, call)
+        }
+        consider(buffer.range(of: close), 0)
+        consider(buffer.range(of: open), 1)
+        for exit in exitMarkers { consider(buffer.range(of: exit.open), 2, exit) }
+        guard let next else {
+            emitSafe(
+                holding: [close, open] + exitMarkers.map(\.open), isFinal: isFinal, as: { .text($0) },
+                into: &events)
+            return false
+        }
+        let before = String(buffer[buffer.startIndex..<next.range.lowerBound])
+        if !before.isEmpty { events.append(.text(before)) }
+        switch next.kind {
+        case 0:
+            // The close of a block that already ended: dropped.
+            buffer = String(buffer[next.range.upperBound...])
+            closeStillDue = false
+        case 1:
+            // A new block: the close that follows is its own.
+            buffer = String(buffer[next.range.upperBound...])
+            closeStillDue = false
+            insideThink = true
+        default:
+            buffer = String(buffer[next.range.lowerBound...])
+            inCall = next.call
+        }
+        return true
+    }
+
+    /// Emits all of the buffer but a tail that could start one of `held`, or all of it at the end.
+    private mutating func emitSafe(
+        holding held: [String], isFinal: Bool, as makeEvent: (String) -> Event, into events: inout [Event]
+    ) {
+        let safe = isFinal ? buffer.endIndex : held.map { lastSafeIndex(forTag: $0) }.min() ?? buffer.endIndex
+        guard safe > buffer.startIndex else { return }
+        let toEmit = String(buffer[buffer.startIndex..<safe])
+        if !toEmit.isEmpty { events.append(makeEvent(toEmit)) }
+        buffer = String(buffer[safe...])
+    }
+
+    /// The earliest exit marker in the buffer, and where.
+    private func earliestExitMarker() -> (ExitMarker, Range<String.Index>)? {
+        exitMarkers.compactMap { exit in buffer.range(of: exit.open).map { (exit, $0) } }
+            .min { $0.1.lowerBound < $1.1.lowerBound }
     }
 
     private var openMarkerForTagPair: String {
