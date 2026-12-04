@@ -264,7 +264,7 @@ Defaults: 512 prompt tokens, 1024 generation tokens, 5 trials. Override with `-p
 
 ## Evaluation
 
-| HF ID | MMLU (BF16) | MMLU (4-bit palettized, 8-bit PLE) |
+| HF ID                 | MMLU (BF16) | MMLU (4-bit palettized, 8-bit PLE) |
 | --------------------- | ----------- | ---------------------------------- |
-| google/gemma-4-E2B-it | 0.5752 | 0.5240 |
-| google/gemma-4-E4B-it | 0.6995 | 0.6546 |
+| google/gemma-4-E2B-it | 0.5752      | 0.5240                             |
+| google/gemma-4-E4B-it | 0.6995      | 0.6546                             |
