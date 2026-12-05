@@ -263,8 +263,6 @@ MACOS_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Palettization only, for correctness on the Neural Engine and not only for speed:
-# per-block int quantization gives wrong output there (#279).
 IOS_PRESETS: dict[str, dict[str, Any]] = {
     "none": {
         "suffix": "",
