@@ -79,6 +79,7 @@ jobs:
       # The skill-script helpers are coreai-independent (torch only), so one
       # runtime job is enough to cover them.
       - run: uv run pytest skills/skills/model-compression-exploration/scripts/test_compression_metrics.py -q
+      - run: uv run pytest skills/skills/auditing-helper-reuse/scripts/test_graph_identity.py -q
       - name: Test summary
         if: always()
         run: python3 .github/scripts/test_summary.py ${{ github.job }} test-results/python.xml
