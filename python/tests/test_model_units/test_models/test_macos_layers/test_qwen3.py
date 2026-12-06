@@ -317,6 +317,41 @@ class TestmacOSQwen3ForCausalLM:
             head_dim,
         )
 
+    def test_attention_bias_matches_hf(self):
+        """attention_bias=True fuses q/k/v/o biases and matches HF logits.
+
+        Biases are drawn away from zero: a loader that drops them still strict-loads
+        a zero bias and would otherwise match an HF checkpoint whose biases were
+        left at their zero init.
+        """
+        torch.manual_seed(0)
+        hf_config = _make_hf_qwen3_config(num_hidden_layers=2)
+        hf_config.attention_bias = True
+        our_config = _make_qwen3_config(num_hidden_layers=2)
+        our_config.attention_bias = True
+
+        hf_model = HFQwen3ForCausalLM(hf_config).to(torch.float32).eval()
+        with torch.no_grad():
+            for name, param in hf_model.named_parameters():
+                if name.endswith(".bias") and "self_attn" in name:
+                    param.normal_(0, 0.5)
+
+        our_model = Qwen3ForCausalLM(our_config, model_device="cpu").to(torch.float32).eval()
+        sd = dict(hf_model.state_dict())
+        our_model._mutate_state_dict(sd)
+        our_model.load_state_dict(sd, assign=True, strict=True)
+
+        seq_len = 8
+        input_ids = torch.randint(0, 100, (1, seq_len))
+        position_ids = torch.arange(seq_len, dtype=torch.int32).unsqueeze(0)
+        k_cache, v_cache = KVCache.create_cache_tensors(our_config, dtype=torch.float32)
+
+        with torch.no_grad():
+            our_out = our_model(input_ids, position_ids, k_cache, v_cache)
+            hf_out = hf_model(input_ids=input_ids, position_ids=position_ids.long())
+
+        torch.testing.assert_close(our_out, hf_out.logits, atol=1e-5, rtol=1e-5)
+
 
 # =============================================================================
 # Functional-parity tests

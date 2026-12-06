@@ -251,6 +251,25 @@ class TestNEMistralForCausalLM:
         # lm_head should be prefixed with extend.
         assert "extend.lm_head.weight" in sd
 
+    def test_sliding_window_narrower_than_context_is_rejected(self):
+        """Export refuses a window the runtime's full causal mask cannot express."""
+        config = _make_ne_mistral_config(max_position_embeddings=32)
+        config.sliding_window = 4
+        model = MistralForCausalLMForiOS(
+            config, model_device="cpu", disable_embedding_quantization=True
+        )
+        with pytest.raises(ValueError, match="sliding_window=4"):
+            model.validate_export_contract({}, {})
+
+    def test_sliding_window_covering_the_context_is_allowed(self):
+        """A window at least as wide as the context is full causal, so it loads."""
+        config = _make_ne_mistral_config(max_position_embeddings=32)
+        config.sliding_window = 32
+        model = MistralForCausalLMForiOS(
+            config, model_device="cpu", disable_embedding_quantization=True
+        )
+        assert model.config.sliding_window == 32
+
 
 @pytest.fixture
 def base_mistral_config():
