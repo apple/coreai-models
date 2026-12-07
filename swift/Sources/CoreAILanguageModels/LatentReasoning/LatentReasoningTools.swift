@@ -43,6 +43,9 @@ package struct LatentReasoningTool: Sendable {
 /// Failures (a timeout, an output limit, a nonzero exit, an interpreter that does not start) are
 /// returned as the observation text the model is trained on, never thrown.
 ///
+/// macOS only: it needs `Process` and `sandbox-exec`, which iOS does not have. On other platforms every
+/// call returns an error observation and nothing is started.
+///
 /// Differences from the reference: no `RLIMIT_AS` bound (setting it fails on macOS), and on timeout
 /// or an output limit only the interpreter process is killed, not its process group.
 package struct PythonInterpreterTool: Tool {
@@ -114,6 +117,7 @@ package struct PythonInterpreterTool: Tool {
     /// Asks the configured interpreter, outside the sandbox and with no model code, for its layout;
     /// cached per path (a failure is not).
     static func layout(of pythonPath: String) throws -> InterpreterLayout {
+        #if os(macOS)
         layoutCache.lock.lock()
         let cached = layoutCache.layouts[pythonPath]
         layoutCache.lock.unlock()
@@ -160,6 +164,10 @@ package struct PythonInterpreterTool: Tool {
         layoutCache.layouts[pythonPath] = layout
         layoutCache.lock.unlock()
         return layout
+        #else
+        throw InferenceRuntimeError.invalidArgument(
+            "the python tool runs only on macOS: it needs Process and /usr/bin/sandbox-exec")
+        #endif
     }
 
     /// `path` with every symlink resolved, as Seatbelt matches it (`/var/...` is `/private/var/...`).
@@ -319,6 +327,7 @@ package struct PythonInterpreterTool: Tool {
     }
 
     func run(_ code: String) -> String {
+        #if os(macOS)
         let maxOutputBytes = max(4_096, maxOutputChars * 4)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         do {
@@ -449,6 +458,10 @@ package struct PythonInterpreterTool: Tool {
             return diagnostic(stderr, stdout, "")
         }
         return diagnostic("Python exited with code \(status)", stdout, stderr)
+        #else
+        return String(
+            "Error: could not start Python process: the python tool runs only on macOS".prefix(maxOutputChars))
+        #endif
     }
 
     private func diagnostic(_ header: String, _ stdout: String, _ stderr: String) -> String {
