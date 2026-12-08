@@ -12,6 +12,7 @@ no prepared model and no checkpoint downloads.
 
 from __future__ import annotations
 
+import pytest
 from torch import nn
 
 from compression_metrics import (
@@ -165,6 +166,21 @@ class TestPureMathHelpers:
         axis_neg_mb = (weight_bits + 128 * 2 * 16) / 8 / (1024 * 1024)
         assert abs(compute_compressed_size_mb([axis_0]) - axis_0_mb) < 1e-12
         assert abs(compute_compressed_size_mb([axis_neg]) - axis_neg_mb) < 1e-12
+
+    @pytest.mark.parametrize("axis", [4, -5])
+    def test_per_block_out_of_range_axis_raises(self, axis):
+        # A 4-D weight only has axes -4..3; anything else must raise rather
+        # than wrap around onto a valid axis.
+        spec = LayerSpec(
+            name="conv",
+            weight_shape=(128, 64, 3, 3),
+            n_bits=4,
+            granularity="per_block",
+            axis=axis,
+            block_size=32,
+        )
+        with pytest.raises(IndexError):
+            compute_compressed_size_mb([spec])
 
     def test_compression_ratio(self):
         assert abs(compression_ratio(100.0, 25.0) - 4.0) < 1e-9
