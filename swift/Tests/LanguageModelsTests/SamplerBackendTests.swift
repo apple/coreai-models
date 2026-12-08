@@ -34,9 +34,11 @@ struct SamplerBackendTests {
         let error = SamplingConfiguration.parameterError(0.8, seed: 1, backend: .bnns)
         #expect(error?.parameter == .backend)
         #expect(SamplingConfiguration.parameterError(0.8, seed: 1, backend: .reference) == nil)
+        #if os(macOS)
         await #expect(processExitsWith: .failure) {
             _ = SamplingConfiguration(temperature: 0.8, seed: 1, backend: .bnns)
         }
+        #endif
     }
 
     @Test("normalized() keeps the backend")
