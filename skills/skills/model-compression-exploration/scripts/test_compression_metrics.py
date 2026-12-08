@@ -12,6 +12,7 @@ no prepared model and no checkpoint downloads.
 
 from __future__ import annotations
 
+import pytest
 from torch import nn
 
 from compression_metrics import (
@@ -109,6 +110,77 @@ class TestPureMathHelpers:
         ]
         # (100*4 + 300*16) / 400 = 13.0
         assert abs(compute_average_bitwidth(specs) - 13.0) < 1e-9
+
+    def test_per_block_linear_has_one_scale_per_block(self):
+        # (96, 64), blocks of 32 along axis 1: 96 * 2 fp16 scales.
+        spec = LayerSpec(
+            name="fc",
+            weight_shape=(96, 64),
+            n_bits=4,
+            granularity="per_block",
+            axis=1,
+            block_size=32,
+        )
+        expected_bits = 96 * 64 * 4 + 96 * 2 * 16
+        expected_mb = expected_bits / 8 / (1024 * 1024)
+        assert abs(compute_compressed_size_mb([spec]) - expected_mb) < 1e-12
+
+    def test_per_block_conv_blocks_span_the_kernel(self):
+        # coreai-opt's single-axis per-block weight mode collapses only the
+        # two channel axes; the kernel dims stay whole, so each block covers
+        # the full kernel. Conv2d(64, 128, 3) with w4_per_block(32) resolves
+        # to axis 1 and stores a (128, 2, 1, 1) scale: 256 scales, not
+        # 256 * 3 * 3.
+        spec = LayerSpec(
+            name="conv",
+            weight_shape=(128, 64, 3, 3),
+            n_bits=4,
+            granularity="per_block",
+            axis=1,
+            block_size=32,
+        )
+        expected_bits = 128 * 64 * 3 * 3 * 4 + 128 * 2 * 16
+        expected_mb = expected_bits / 8 / (1024 * 1024)
+        assert abs(compute_compressed_size_mb([spec]) - expected_mb) < 1e-12
+
+    def test_per_block_conv_axis_0_and_negative_axis(self):
+        # axis=0: (128 / 32) * 64 scales. axis=-3 is the same dim as axis=1.
+        axis_0 = LayerSpec(
+            name="conv",
+            weight_shape=(128, 64, 3, 3),
+            n_bits=4,
+            granularity="per_block",
+            axis=0,
+            block_size=32,
+        )
+        axis_neg = LayerSpec(
+            name="conv",
+            weight_shape=(128, 64, 3, 3),
+            n_bits=4,
+            granularity="per_block",
+            axis=-3,
+            block_size=32,
+        )
+        weight_bits = 128 * 64 * 3 * 3 * 4
+        axis_0_mb = (weight_bits + 4 * 64 * 16) / 8 / (1024 * 1024)
+        axis_neg_mb = (weight_bits + 128 * 2 * 16) / 8 / (1024 * 1024)
+        assert abs(compute_compressed_size_mb([axis_0]) - axis_0_mb) < 1e-12
+        assert abs(compute_compressed_size_mb([axis_neg]) - axis_neg_mb) < 1e-12
+
+    @pytest.mark.parametrize("axis", [4, -5])
+    def test_per_block_out_of_range_axis_raises(self, axis):
+        # A 4-D weight only has axes -4..3; anything else must raise rather
+        # than wrap around onto a valid axis.
+        spec = LayerSpec(
+            name="conv",
+            weight_shape=(128, 64, 3, 3),
+            n_bits=4,
+            granularity="per_block",
+            axis=axis,
+            block_size=32,
+        )
+        with pytest.raises(IndexError):
+            compute_compressed_size_mb([spec])
 
     def test_compression_ratio(self):
         assert abs(compression_ratio(100.0, 25.0) - 4.0) < 1e-9

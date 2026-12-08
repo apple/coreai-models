@@ -141,8 +141,18 @@ def _scale_groups(weight_shape: tuple, spec: LayerSpec) -> int:
     if spec.granularity == "per_block":
         if spec.block_size is None:
             raise ValueError(f"per_block granularity requires block_size: {spec.name}")
-        groups_along = math.ceil(weight_shape[spec.axis] / spec.block_size)
-        other = math.prod(d for i, d in enumerate(weight_shape) if i != spec.axis)
+        # coreai-opt's single-axis weight mode splits the block axis into blocks
+        # and gives every index of the other channel axis (dims 0 and 1) its own
+        # scale; trailing dims such as a conv kernel stay whole inside each block.
+        ndim = len(weight_shape)
+        if not -ndim <= spec.axis < ndim:
+            raise IndexError(
+                f"axis {spec.axis} is out of range for weight shape "
+                f"{tuple(weight_shape)}: {spec.name}"
+            )
+        axis = spec.axis % ndim
+        groups_along = math.ceil(weight_shape[axis] / spec.block_size)
+        other = math.prod(d for i, d in enumerate(weight_shape[:2]) if i != axis)
         return groups_along * other
     if spec.granularity == "per_grouped_channel":
         if spec.group_size is None:
