@@ -3,12 +3,15 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 from transformers.models.mistral.modeling_mistral import MistralConfig
 from transformers.models.mistral.modeling_mistral import (
     MistralForCausalLM as HFMistralForCausalLM,
 )
+from typing_extensions import override
 
 from coreai_models._hf import resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLMForiOS
@@ -21,6 +24,26 @@ from coreai_models.primitives.ios.quantization import (
 from coreai_models.primitives.ios.rms_norm import RMSNorm
 from coreai_models.primitives.ios.rope import RoPECache, apply_rope
 from coreai_models.primitives.ios.sdpa import SDPA
+
+
+def _reject_sliding_window(config: MistralConfig) -> None:
+    """Refuse a window the iOS graph cannot apply.
+
+    The causal mask is an input from the runtime, and that mask is full-causal.
+    A ``sliding_window`` narrower than the context would export a model whose
+    attention does not match the checkpoint. A window at least as wide as the
+    context is the same mask, so it is left alone.
+    """
+    sliding_window = getattr(config, "sliding_window", None)
+    max_pos = getattr(config, "max_position_embeddings", None)
+    if sliding_window and max_pos and sliding_window < max_pos:
+        raise ValueError(
+            f"iOS Mistral cannot export sliding_window={sliding_window} with "
+            f"max_position_embeddings={max_pos}: the runtime supplies a full causal "
+            "mask, so tokens outside the window would still be attended. Export the "
+            "macOS model, or set sliding_window to None when the checkpoint is full "
+            "attention."
+        )
 
 
 class Attention(nn.Module):
@@ -235,6 +258,15 @@ class MistralForCausalLMForiOS(BaseForCausalLMForiOS):
 
     def _init_model(self, config: MistralConfig) -> None:
         self.extend = MistralExtend(config)
+
+    @override
+    def validate_export_contract(
+        self, reference_inputs: dict[str, dict[str, Any]], dynamic_shapes: dict[str, Any]
+    ) -> None:
+        # Before tracing. A short eager run can still load: sequences inside the
+        # window match full attention, which is what the layer tests rely on.
+        _reject_sliding_window(self.config)
+        super().validate_export_contract(reference_inputs, dynamic_shapes)
 
     def forward(
         self,
