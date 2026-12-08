@@ -1,0 +1,91 @@
+// Copyright 2026 Apple Inc.
+//
+// Use of this source code is governed by a BSD-3-clause license that can
+// be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
+import TestUtilities
+import Testing
+import Tokenizers
+
+@testable import CoreAILanguageModels
+
+/// The deltas `StreamingTextDecoder` returns must concatenate to the decoded text. MockTokenizer
+/// emits one token per UTF-8 byte, so every multi-byte character spans several tokens.
+@Suite("Streaming text decoder")
+struct StreamingTextDecoderTests {
+    private let tokenizer = MockTokenizer()
+
+    /// Feeds `text` one byte-token at a time and joins the deltas.
+    private func streamed(_ text: String) -> String {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        return tokenizer.encode(text: text).compactMap { decoder.append(Int32($0)) }.joined()
+    }
+
+    @Test(
+        "Deltas concatenate to the decoded text",
+        arguments: [
+            "plain ascii",
+            "a \u{1F600} b",
+            "\u{1F600}\u{1F600} twice",
+            "caf\u{00E9} au lait",
+            "cafe\u{0301} au lait",
+            "family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} ok",
+            "\u{0B95}\u{0BB3}\u{0BBF}\u{0BB2}\u{0BCD} tamil",
+            "line one\r\nline two\r\n",
+        ])
+    func concatenates(text: String) {
+        #expect(streamed(text) == text)
+    }
+
+    @Test("Text after a multi-token character keeps streaming")
+    func continuesAfterMultiTokenCharacter() {
+        #expect(streamed("ok \u{1F44D} and the rest") == "ok \u{1F44D} and the rest")
+    }
+
+    @Test("A partial UTF-8 sequence yields nil until the character completes")
+    func holdsPartialSequence() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let bytes = Array("\u{1F600}".utf8)
+        for byte in bytes.dropLast() {
+            #expect(decoder.append(Int32(byte)) == nil)
+        }
+        #expect(decoder.append(Int32(bytes.last!)) == "\u{1F600}")
+    }
+
+    @Test("The \\n of a \\r\\n split across two tokens is streamed")
+    func keepsNewlineAfterCarriageReturn() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        #expect(decoder.append(Int32(UInt8(ascii: "x"))) == "x")
+        #expect(decoder.append(Int32(UInt8(ascii: "\r"))) == "\r")
+        #expect(decoder.append(Int32(UInt8(ascii: "\n"))) == "\n")
+    }
+
+    @Test("A reply after reasoning that contains an emoji is not lost")
+    func reasoningWithEmoji() {
+        var parser = ThinkTagParser(open: "<think>", close: "</think>")
+        let events = parser.consume(streamed("<think>\u{1F914} hmm</think>The answer is 4.")) + parser.flush()
+        var reasoning = ""
+        var reply = ""
+        for event in events {
+            switch event {
+            case .reasoning(let text): reasoning += text
+            case .text(let text): reply += text
+            }
+        }
+        #expect(reasoning == "\u{1F914} hmm")
+        #expect(reply == "The answer is 4.")
+    }
+
+    /// `QwenSplitTokenizer` has Qwen3's 256 byte-level tokens, so each emoji spans several tokens.
+    @Test("A byte-level BPE tokenizer streams the text after an emoji")
+    func qwenByteLevel() async throws {
+        let tokenizer = try await AutoTokenizer.from(
+            modelFolder: try #require(TestResources.url(for: "QwenSplitTokenizer")))
+        let text = "ok \u{1F44D} and \u{1F914}\r\nnext line"
+        let ids = tokenizer.encode(text: text, addSpecialTokens: false)
+        #expect(ids.count > text.unicodeScalars.count)
+
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        #expect(ids.compactMap { decoder.append(Int32($0)) }.joined() == text)
+    }
+}
