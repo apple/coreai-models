@@ -7,9 +7,10 @@
 
 Request encoding, probabilities, metadata and CLI tests need no hardware or weights. The bundle
 tests export a tiny random GLiNER2 checkpoint with a word-level tokenizer and compare the Core AI
-runtime (CPU and GPU) with Hugging Face's ``DebertaV2Model`` plus a reference head. The last test
-runs only when the ``fastino/GLiNER2.5-Decide`` snapshot is in the local Hugging Face cache: it
-compares encodings and float32 logits with values recorded from the ``gliner2`` package.
+runtime (CPU and GPU) with Hugging Face's ``DebertaV2Model`` plus a reference head. The last two
+tests run only when the ``fastino/GLiNER2.5-Decide`` snapshot is in the local Hugging Face cache:
+they compare encodings, logits and probabilities with values recorded from the ``gliner2``
+package, the second on full 512-token rows in float32 and float16.
 """
 
 from __future__ import annotations
@@ -52,6 +53,10 @@ from tests.test_model_units.test_export._embedding_host import (
     asset_signatures,
     run_function,
     runtime_options,
+)
+from tests.test_model_units.test_export._gliner2_full_length import (
+    cached_snapshot,
+    check_full_length,
 )
 
 ACTIVATION = {"single_label": "softmax", "multi_label": "sigmoid"}
@@ -671,7 +676,6 @@ def test_registry_lists_the_decision_models():
 # Recorded with the gliner2 package (2.2.0, CPU, float32) for fastino/GLiNER2.5-Decide at
 # RECORDED_REVISION: token count, CRC-32 of the little-endian int32 ids, and each task's label
 # logits.
-RECORDED_REVISION = "9d1bfb848cd16d93ee56ccbc59cd92bf0f284d90"
 RECORDED = [
     (
         "My subscription renewed on April 15 for ¥5,400 after the service was already down. "
@@ -763,31 +767,12 @@ RECORDED = [
 ]
 
 
-def _cached_snapshot() -> Path:
-    """The cached snapshot at ``RECORDED_REVISION``; skips when it is not in the local cache."""
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
-
-    try:
-        path = snapshot_download(
-            GLINER2_5_DECIDE.hf_model_id,
-            revision=RECORDED_REVISION,
-            allow_patterns=["*.json", "*.safetensors"],
-            local_files_only=True,
-        )
-    except LocalEntryNotFoundError:
-        pytest.skip(f"fastino/GLiNER2.5-Decide@{RECORDED_REVISION} is not in the local cache")
-    if not any(Path(path).glob("*.safetensors")):
-        pytest.skip("the cached fastino/GLiNER2.5-Decide snapshot has no weights")
-    return Path(path)
-
-
 def test_real_checkpoint_matches_recorded_gliner2_outputs():
     """Encodings equal the gliner2 package's and float32 logits match within 1e-3."""
     from coreai_models.decision.gliner2 import load_tokenizer, marker_ids
     from coreai_models.models.macos.gliner2 import load_gliner2_classifier
 
-    snapshot = _cached_snapshot()
+    snapshot = cached_snapshot()
     tokenizer = load_tokenizer(snapshot)
     model = load_gliner2_classifier(snapshot)
     for text, spec, count, crc, logits in RECORDED:
@@ -803,3 +788,17 @@ def test_real_checkpoint_matches_recorded_gliner2_outputs():
             )[0]
         want = torch.tensor([v for task in logits for v in task])
         torch.testing.assert_close(got, want, atol=1e-3, rtol=0)
+
+
+# Measured max |dp| on the full-length rows: 1.5e-6 (float32), 8.0e-4 (float16; the Core AI float16
+# GPU bundle gives 1.7e-3). 5e-3 is below the smallest decision margin in those requests (a
+# multi-label probability 7.8e-3 from its threshold; half the smallest top-two gap is 8.9e-3), so
+# a model within it selects the same labels.
+@pytest.mark.parametrize(("dtype", "tolerance"), [(torch.float32, 1e-4), (torch.float16, 5e-3)])
+def test_real_checkpoint_full_length_rows_match_recorded_gliner2_outputs(dtype, tolerance):
+    """512-token rows: finite logits, the package's top and selected labels, and probabilities
+    within ``tolerance`` of its float32 ones, with the encoder in ``dtype``."""
+    from coreai_models.models.macos.gliner2 import load_gliner2_classifier
+
+    snapshot = cached_snapshot()
+    check_full_length(load_gliner2_classifier(snapshot, dtype), snapshot, tolerance)
