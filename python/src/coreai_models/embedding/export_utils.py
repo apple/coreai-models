@@ -6,7 +6,8 @@
 """Building blocks for embedding exporters.
 
 - ``EmbeddingExporter``: what a model provides to ``coreai.embedding.export``.
-- ``resolve_snapshot``, ``save_tokenizer``: get the checkpoint and write ``tokenizer/``.
+- ``SNAPSHOT_PATTERNS``, ``save_tokenizer``: the checkpoint files to download, and writing
+  ``tokenizer/``.
 - ``read_prompts``, ``fetch_weights``: read the sentence-transformers prompts and download the
   ``*.safetensors`` weights of a snapshot.
 - ``FunctionSpec``, ``bucket_plan``: static ``len{L}_b{B}`` text functions.
@@ -39,25 +40,6 @@ SNAPSHOT_PATTERNS = [
     "*.json",
     "pytorch_model.bin",
 ]
-
-
-def resolve_snapshot(hf_model_id: str, model_dir: str | None = None) -> tuple[Path, str]:
-    """Return ``(snapshot_dir, revision)``: ``model_dir``, or the downloaded snapshot.
-
-    ``revision`` is the name of a Hugging Face cache snapshot directory (``.../snapshots/<sha>``),
-    or ``""`` for a directory outside the cache. Raises ``FileNotFoundError`` if ``model_dir`` is
-    not a directory.
-    """
-    if model_dir is not None:
-        path = Path(model_dir).expanduser().resolve()
-        if not path.is_dir():
-            raise FileNotFoundError(f"model dir {path} is not a directory")
-    else:
-        from huggingface_hub import snapshot_download
-
-        path = Path(snapshot_download(hf_model_id, allow_patterns=SNAPSHOT_PATTERNS)).resolve()
-    sha = path.name if path.parent.name == "snapshots" else ""
-    return path, sha
 
 
 def read_prompts(snapshot: Path) -> tuple[dict[str, str], str | None]:
