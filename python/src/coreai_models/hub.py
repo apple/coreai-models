@@ -16,6 +16,7 @@ package, so environments that never opt in need not install it.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal, Protocol
 
 BackendName = Literal["huggingface", "modelscope"]
@@ -158,11 +159,37 @@ def resolve_local(
     download id (translating the HuggingFace id via the registry override
     when needed), pre-downloads the snapshot, and returns the local path.
     """
-    from pathlib import Path
-
     if Path(hf_model_id_or_path).is_dir():
         return hf_model_id_or_path
     if backend == "huggingface":
         return hf_model_id_or_path
     ms_id = resolve_download_id(hf_model_id_or_path, backend)
     return get_backend("modelscope").snapshot(ms_id, allow_patterns=allow_patterns)
+
+
+def resolve_snapshot(
+    hf_model_id: str,
+    model_dir: str | None = None,
+    *,
+    allow_patterns: list[str],
+    backend: BackendName = "huggingface",
+) -> tuple[Path, str]:
+    """Return ``(snapshot_dir, revision)``: ``model_dir``, or the snapshot ``backend`` downloads
+    with ``allow_patterns``.
+
+    ``revision`` is the name of a Hugging Face cache snapshot directory (``.../snapshots/<sha>``),
+    or ``""`` for any other directory.
+
+    Raises:
+        FileNotFoundError: if ``model_dir`` is not a directory.
+    """
+    if model_dir is not None:
+        path = Path(model_dir).expanduser().resolve()
+        if not path.is_dir():
+            raise FileNotFoundError(f"model dir {path} is not a directory")
+    else:
+        download_id = resolve_download_id(hf_model_id, backend)
+        snapshot = get_backend(backend).snapshot(download_id, allow_patterns=list(allow_patterns))
+        path = Path(snapshot).resolve()
+    sha = path.name if path.parent.name == "snapshots" else ""
+    return path, sha

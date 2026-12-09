@@ -13,7 +13,9 @@ from types import SimpleNamespace
 import pytest
 
 from coreai_models._constants import METADATA_VERSION, METADATA_VERSION_BATCHED
-from coreai_models.export.bundle import _write_metadata
+from coreai_models.export import paths
+from coreai_models.export.bundle import _write_metadata, staged_bundle_dir
+from coreai_models.export.paths import default_export_dir, find_repo_root
 
 
 def test_llm_writer_defaults_to_0_2(tmp_path: Path) -> None:
@@ -154,3 +156,70 @@ def test_partial_diffusion_export_stamps_every_merged_asset_with_its_unit(tmp_pa
         "transformer": ["neural_engine"],
         "vae_decoder": ["neural_engine"],
     }
+
+
+def test_find_repo_root_is_the_checkout_above_the_package():
+    import coreai_models
+
+    root = find_repo_root()
+    assert root is not None
+    assert (root / "pyproject.toml").exists() and (root / "python").is_dir()
+    assert Path(coreai_models.__file__).resolve().is_relative_to(root)
+
+
+def test_find_repo_root_is_none_outside_a_checkout(tmp_path, monkeypatch):
+    """Installed outside a checkout, the walk reaches the filesystem root and returns None."""
+    package = tmp_path / "site-packages" / "coreai_models" / "export"
+    package.mkdir(parents=True)
+    monkeypatch.setattr(paths, "__file__", str(package / "paths.py"))
+    assert find_repo_root() is None
+    assert default_export_dir() == Path("exports")
+
+
+def test_find_repo_root_needs_a_python_directory(tmp_path, monkeypatch):
+    """A ``pyproject.toml`` without a ``python/`` directory beside it is not the root."""
+    package = tmp_path / "site-packages" / "coreai_models" / "export"
+    package.mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text("")
+    (tmp_path / "site-packages" / "pyproject.toml").write_text("")
+    (tmp_path / "site-packages" / "python").write_text("")  # a file, not a directory
+    monkeypatch.setattr(paths, "__file__", str(package / "paths.py"))
+    assert find_repo_root() is None
+    (tmp_path / "python").mkdir()
+    assert find_repo_root() == tmp_path.resolve()
+    assert default_export_dir() == tmp_path.resolve() / "exports"
+
+
+def _bundle(path: Path, text: str) -> None:
+    path.mkdir()
+    (path / "metadata.json").write_text(text)
+
+
+def test_staged_bundle_dir_replaces_the_bundle_once_metadata_is_written(tmp_path):
+    out = tmp_path / "exports" / "bundle"
+    with staged_bundle_dir(out) as staged:
+        assert staged.parent == out.parent and staged != out and not out.exists()
+        (staged / "metadata.json").write_text("new")
+    assert (out / "metadata.json").read_text() == "new"
+    with pytest.raises(FileExistsError, match="--overwrite"), staged_bundle_dir(out):
+        pass
+    with staged_bundle_dir(out, overwrite=True) as staged:
+        (staged / "metadata.json").write_text("newer")
+    assert (out / "metadata.json").read_text() == "newer"
+    assert [p.name for p in out.parent.iterdir()] == ["bundle"]
+
+
+def test_staged_bundle_dir_keeps_the_old_bundle_when_the_export_fails(tmp_path):
+    out = tmp_path / "bundle"
+    _bundle(out, "old")
+    with pytest.raises(KeyboardInterrupt), staged_bundle_dir(out, overwrite=True) as staged:
+        (staged / "model.aimodel").write_text("partial")
+        raise KeyboardInterrupt
+    with (
+        pytest.raises(RuntimeError, match="no metadata.json"),
+        staged_bundle_dir(out, overwrite=True) as staged,
+    ):
+        (staged / "model.aimodel").write_text("partial")
+    assert sorted(p.name for p in out.iterdir()) == ["metadata.json"]
+    assert (out / "metadata.json").read_text() == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]

@@ -8,7 +8,6 @@
 import argparse
 import logging
 import sys
-from pathlib import Path
 
 from coreai_models.diffusion.components import get_valid_components
 from coreai_models.diffusion.models import get_pipeline_type
@@ -18,17 +17,8 @@ from coreai_models.diffusion.pipeline import (
     resolve_palettization,
 )
 from coreai_models.diffusion.presets import DEFAULT_COMPRESSION_PRESET
+from coreai_models.export.paths import default_export_dir
 from coreai_models.model_registry import try_lookup_preset, try_lookup_preset_by_hf_id
-
-
-def _default_output_dir() -> str:
-    """Resolve exports/ relative to the workspace root (where pyproject.toml lives)."""
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return str(d / "exports")
-        d = d.parent
-    return "exports"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -168,7 +158,7 @@ def main() -> None:
     hf_model_id = args.model
     compression = args.compression
     compute_precision = args.compute_precision
-    output_dir = args.output_dir or _default_output_dir()
+    output_dir = args.output_dir or str(default_export_dir())
 
     preset = None
     if not _is_hf_id(args.model):

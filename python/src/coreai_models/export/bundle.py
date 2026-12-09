@@ -7,6 +7,11 @@
 
 import json
 import logging
+import os
+import shutil
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +22,47 @@ from coreai_models._constants import METADATA_VERSION, METADATA_VERSION_BATCHED
 from coreai_models.hub import SNAPSHOT_PATTERNS, BackendName, resolve_local
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def staged_bundle_dir(output_dir: Path, *, overwrite: bool = False) -> Iterator[Path]:
+    """Yield an empty sibling directory to build a bundle in; on success it replaces
+    ``output_dir``.
+
+    The bundle is built in ``.<name>.partial-*`` next to ``output_dir``. When the ``with`` body
+    returns and the staged directory holds ``metadata.json``, an existing ``output_dir`` is moved
+    aside, the staged directory is renamed to ``output_dir``, and the old one is removed. When the
+    body raises, or writes no ``metadata.json``, the staged directory is removed and
+    ``output_dir`` is left as it was.
+
+    Raises:
+        FileExistsError: if ``output_dir`` exists and ``overwrite`` is False.
+        RuntimeError: if the body returns without writing ``metadata.json``.
+    """
+    out = Path(output_dir)
+    if out.exists() and not overwrite:
+        raise FileExistsError(f"{out} exists (pass --overwrite)")
+    token = uuid.uuid4().hex[:8]
+    staged = out.with_name(f".{out.name}.partial-{token}")
+    staged.mkdir(parents=True)
+    try:
+        yield staged
+        if not (staged / "metadata.json").is_file():
+            raise RuntimeError(f"the export wrote no metadata.json to {staged}")
+        old = out.with_name(f".{out.name}.old-{token}") if out.exists() else None
+        if old is not None:
+            os.replace(out, old)
+        try:
+            os.replace(staged, out)
+        except BaseException:
+            if old is not None:
+                os.replace(old, out)
+                old = None
+            raise
+        if old is not None:
+            shutil.rmtree(old, ignore_errors=True)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
 
 
 def bundle_llm_asset(
