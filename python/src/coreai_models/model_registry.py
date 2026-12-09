@@ -890,6 +890,16 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "encoding",
         "models/t5/export.py",
     ),
+    # --- Decision ---
+    UtilityModel(
+        "gliner2.5-decide",
+        "fastino/GLiNER2.5-Decide",
+        "gliner2",
+        "decision",
+        "coreai.decision.export",
+        platforms=("macOS",),
+        notes="Caller-named tasks and labels; a probability per label in one forward pass.",
+    ),
     # --- Classification ---
     UtilityModel(
         "pvt-v2-b0",

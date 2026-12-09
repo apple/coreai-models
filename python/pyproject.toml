@@ -50,6 +50,7 @@ dependencies = [
 "coreai.llm.eval" = "coreai_models.llm.eval:main"
 "coreai.vlm.export" = "coreai_models.vlm.export:main"
 "coreai.embedding.export" = "coreai_models.embedding.export:main"
+"coreai.decision.export" = "coreai_models.decision.export:main"
 "coreai.diffusion.export" = "coreai_models.diffusion.export:main"
 "coreai.model.registry" = "coreai_models.model_registry:main"
 
