@@ -172,9 +172,8 @@ def resolve_snapshot(
     model_dir: str | None = None,
     *,
     allow_patterns: list[str],
-    backend: BackendName = "huggingface",
 ) -> tuple[Path, str]:
-    """Return ``(snapshot_dir, revision)``: ``model_dir``, or the snapshot ``backend`` downloads
+    """Return ``(snapshot_dir, revision)``: ``model_dir``, or the Hugging Face snapshot downloaded
     with ``allow_patterns``.
 
     ``revision`` is the name of a Hugging Face cache snapshot directory (``.../snapshots/<sha>``),
@@ -188,8 +187,9 @@ def resolve_snapshot(
         if not path.is_dir():
             raise FileNotFoundError(f"model dir {path} is not a directory")
     else:
-        download_id = resolve_download_id(hf_model_id, backend)
-        snapshot = get_backend(backend).snapshot(download_id, allow_patterns=list(allow_patterns))
+        snapshot = get_backend("huggingface").snapshot(
+            hf_model_id, allow_patterns=list(allow_patterns)
+        )
         path = Path(snapshot).resolve()
     sha = path.name if path.parent.name == "snapshots" else ""
     return path, sha

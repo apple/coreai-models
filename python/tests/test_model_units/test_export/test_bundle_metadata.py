@@ -7,6 +7,7 @@
 0.2 for everything else."""
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -221,5 +222,72 @@ def test_staged_bundle_dir_keeps_the_old_bundle_when_the_export_fails(tmp_path):
     ):
         (staged / "model.aimodel").write_text("partial")
     assert sorted(p.name for p in out.iterdir()) == ["metadata.json"]
+    assert (out / "metadata.json").read_text() == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+
+
+def test_staged_bundle_dir_rolls_back_when_the_swap_fails(tmp_path, monkeypatch):
+    """A failed rename of the staged bundle puts the previous bundle back."""
+    from coreai_models.export import bundle
+
+    out = tmp_path / "bundle"
+    _bundle(out, "old")
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if Path(src).name.startswith(".bundle.partial-"):
+            raise OSError("disk full")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(bundle.os, "replace", replace)
+    with pytest.raises(OSError, match="disk full"), staged_bundle_dir(out, overwrite=True) as s:
+        (s / "metadata.json").write_text("new")
+    assert (out / "metadata.json").read_text() == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+
+
+def test_staged_bundle_dir_names_the_old_bundle_when_the_rollback_fails(tmp_path, monkeypatch):
+    """When the rollback also fails, the error says where the previous bundle is."""
+    from coreai_models.export import bundle
+
+    out = tmp_path / "bundle"
+    _bundle(out, "old")
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if Path(src).name.startswith(".bundle.partial-") or Path(dst) == out:
+            raise OSError("disk full")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(bundle.os, "replace", replace)
+    with (
+        pytest.raises(RuntimeError, match=r"previous bundle left at .*\.bundle\.old-") as info,
+        staged_bundle_dir(out, overwrite=True) as staged,
+    ):
+        (staged / "metadata.json").write_text("new")
+    assert isinstance(info.value.__cause__, OSError)
+    (left,) = tmp_path.glob(".bundle.old-*")
+    assert (left / "metadata.json").read_text() == "old"
+
+
+def test_staged_bundle_dir_clears_leftovers_of_an_interrupted_export(tmp_path):
+    """Staged directories left by a killed export are removed on the next run."""
+    out = tmp_path / "bundle"
+    _bundle(out, "old")
+    stale = tmp_path / ".bundle.partial-dead0000"
+    stale.mkdir()
+    (stale / "model.aimodel").write_text("partial")
+    with staged_bundle_dir(out, overwrite=True) as staged:
+        (staged / "metadata.json").write_text("new")
+    assert (out / "metadata.json").read_text() == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+
+
+def test_staged_bundle_dir_restores_a_bundle_stranded_by_an_interrupted_swap(tmp_path):
+    """If a kill left only ``.<name>.old-*``, it is moved back before the export starts."""
+    out = tmp_path / "bundle"
+    _bundle(tmp_path / ".bundle.old-dead0000", "old")
+    with pytest.raises(FileExistsError, match="--overwrite"), staged_bundle_dir(out):
+        pass
     assert (out / "metadata.json").read_text() == "old"
     assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
