@@ -37,11 +37,13 @@ from coreai_models._constants import (
 
 try:
     import coreai.runtime as rt
+    from transformers.models.phi3.configuration_phi3 import Phi3Config
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
     from coreai_models.export.externalize import patch_model_for_externalization
     from coreai_models.export.macos import export_macos_model
     from coreai_models.models.base import TraceSpec
+    from coreai_models.models.macos.phi3 import Phi3ForCausalLM
     from coreai_models.models.macos.qwen3 import Qwen3ForCausalLM
     from coreai_models.primitives.macos.cache import KVCache
 
@@ -82,6 +84,39 @@ def _tiny_config() -> Qwen3Config:
     )
 
 
+def _tiny_phi3_gqa_config() -> Phi3Config:
+    """Smallest GQA Phi-3 with full rotary, so each layer calls one composite ``rope``
+    twice: query, then key. In the last layer the trim kills the query call and keeps
+    the key one, a dead call site ahead of a live one of the same op.
+    """
+    config = Phi3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=MAX_CTX,
+        partial_rotary_factor=1.0,
+        rope_theta=10000.0,
+        tie_word_embeddings=True,
+        pad_token_id=None,
+    )
+    config.rope_scaling = None
+    config.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+    return config
+
+
+_FLATTENED_CASES = ["qwen3", "phi3_gqa"]
+
+
+def _flattened_case(case: str) -> tuple[type, Qwen3Config | Phi3Config]:
+    """Model class and config for one flattened-export case."""
+    if case == "phi3_gqa":
+        return Phi3ForCausalLM, _tiny_phi3_gqa_config()
+    return Qwen3ForCausalLM, _tiny_config()
+
+
 def _export(*, opts_in: bool) -> tuple[torch.nn.Module, object]:
     """Export a tiny random model, opting the prefill graph in or out.
 
@@ -118,7 +153,7 @@ async def _function_descriptors(program) -> dict[str, object]:  # type: ignore[n
             return {name: model.load_function(name).desc for name in model.function_names}
 
 
-def _prefill_inputs(config: Qwen3Config) -> tuple[torch.Tensor, torch.Tensor]:
+def _prefill_inputs(config: Qwen3Config | Phi3Config) -> tuple[torch.Tensor, torch.Tensor]:
     """One whole prompt: ``position_ids`` is as long as ``input_ids``, so offset 0."""
     generator = torch.Generator().manual_seed(0)
     input_ids = torch.randint(
@@ -128,9 +163,13 @@ def _prefill_inputs(config: Qwen3Config) -> tuple[torch.Tensor, torch.Tensor]:
     return input_ids, position_ids
 
 
-def _zeroed_caches() -> tuple[torch.Tensor, torch.Tensor]:
+def _zeroed_caches(
+    config: Qwen3Config | Phi3Config | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """A fresh, empty cache at the exported context length."""
-    return KVCache.create_cache_tensors(_tiny_config(), dtype=torch.float16, seq_len=MAX_CTX)
+    return KVCache.create_cache_tensors(
+        config or _tiny_config(), dtype=torch.float16, seq_len=MAX_CTX
+    )
 
 
 async def _run_entrypoint(
@@ -138,6 +177,7 @@ async def _run_entrypoint(
     name: str,
     input_ids: torch.Tensor,
     position_ids: torch.Tensor,
+    config: Qwen3Config | Phi3Config | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run one entrypoint over an empty cache and return the state it wrote.
 
@@ -145,7 +185,7 @@ async def _run_entrypoint(
     the state arrays are what there is to compare. They're copied out before the asset
     is torn down, since they may alias memory it owns.
     """
-    k_cache, v_cache = _zeroed_caches()
+    k_cache, v_cache = _zeroed_caches(config)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.aimodel"
         asset = program.save_asset(path, rt.AIModelAssetMetadata())
@@ -172,6 +212,7 @@ def _torch_prefill(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
     position_ids: torch.Tensor,
+    config: Qwen3Config | Phi3Config | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Eager reference: run ``forward`` in prefill mode and return the caches it filled.
 
@@ -179,7 +220,7 @@ def _torch_prefill(
     is the only reference available: HuggingFace has no prefill-only forward to compare
     against. So this pins the conversion, not the authoring.
     """
-    k_cache, v_cache = _zeroed_caches()
+    k_cache, v_cache = _zeroed_caches(config)
     model.set_prefill_mode(True)
     try:
         with torch.no_grad():
@@ -221,15 +262,17 @@ def test_prefill_graph_is_absent_when_opted_out() -> None:
     assert model.prefill_mode is False
 
 
-def _export_flattened() -> tuple[torch.nn.Module, object]:
+def _export_flattened(
+    case: str = "qwen3",
+) -> tuple[torch.nn.Module, object, Qwen3Config | Phi3Config]:
     """Export the way graph-mode quantization does: mark, capture, hand over the graph.
 
     Returns the eager model -- still the export contract's source of truth, and the
-    reference for what prefill should write -- alongside the program.
+    reference for what prefill should write -- alongside the program and the config.
     """
-    config = _tiny_config()
+    model_class, config = _flattened_case(case)
     torch.manual_seed(0)
-    model = Qwen3ForCausalLM(config).to(torch.float16).eval()
+    model = model_class(config).to(torch.float16).eval()
     spec = TraceSpec(max_context_length=MAX_CTX, cache_seq_len=MAX_CTX)
     reference_inputs = model.build_reference_inputs(config, torch.float16, spec)[MAIN_GRAPH_NAME]
     dynamic_shapes = model.build_dynamic_shapes(config, spec)[MAIN_GRAPH_NAME]
@@ -243,17 +286,19 @@ def _export_flattened() -> tuple[torch.nn.Module, object]:
 
     assert model.exports_prefill_graph
     export_config = SimpleNamespace(max_context_length=MAX_CTX, compute_precision="float16")
-    return model, export_macos_model(flattened, config, export_config, externalized_model=model)
+    program = export_macos_model(flattened, config, export_config, externalized_model=model)
+    return model, program, config
 
 
-def test_flattened_model_gets_a_trimmed_prefill_graph() -> None:
+@pytest.mark.parametrize("case", _FLATTENED_CASES)
+def test_flattened_model_gets_a_trimmed_prefill_graph(case: str) -> None:
     """Graph-mode quantization hands the exporter a flattened module, which resolved
     ``prefill_mode`` when it was captured, so there is no second trace to take. The
     exporter stages the one decode trace again with its non-state outputs trimmed, which
     leaves the LM head dead. The result has to satisfy the same runner contract as the
     twice-traced eager one.
     """
-    _, program = _export_flattened()
+    _, program, _ = _export_flattened(case)
 
     descs = asyncio.run(_function_descriptors(program))
     assert set(descs) == {MAIN_GRAPH_NAME, PREFILL_GRAPH_NAME}
@@ -265,20 +310,22 @@ def test_flattened_model_gets_a_trimmed_prefill_graph() -> None:
     assert set(prefill.state_names) == set(main.state_names) == {KEY_CACHE_NAME, VALUE_CACHE_NAME}
 
 
-def test_flattened_prefill_graph_kv_writes_match_torch() -> None:
+@pytest.mark.parametrize("case", _FLATTENED_CASES)
+def test_flattened_prefill_graph_kv_writes_match_torch(case: str) -> None:
     """Trimming the outputs must not take the cache writes with it.
 
     Same check as the eager path's, and the same eager reference: the graph declares no
-    outputs, so the cache is the only place a mistrimmed graph would show up.
+    outputs, so the cache is the only place a mistrimmed graph would show up. The GQA
+    Phi-3 case also catches composite sub-programs paired with the wrong call sites.
     """
     skip_os_coreai_below_macos((27, 2), MACOS_27_KNOWN_ISSUE)
-    model, program = _export_flattened()
-    input_ids, position_ids = _prefill_inputs(_tiny_config())
+    model, program, config = _export_flattened(case)
+    input_ids, position_ids = _prefill_inputs(config)
 
     k_coreai, v_coreai = asyncio.run(
-        _run_entrypoint(program, PREFILL_GRAPH_NAME, input_ids, position_ids)
+        _run_entrypoint(program, PREFILL_GRAPH_NAME, input_ids, position_ids, config)
     )
-    k_torch, v_torch = _torch_prefill(model, input_ids, position_ids)
+    k_torch, v_torch = _torch_prefill(model, input_ids, position_ids, config)
 
     written = (slice(None), slice(None), slice(None), slice(0, PREFILL_LEN))
     assert torch.any(k_torch[written] != 0)
