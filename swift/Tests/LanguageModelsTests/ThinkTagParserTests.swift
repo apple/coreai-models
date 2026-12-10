@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import Foundation
 import TestUtilities
 import Testing
 
@@ -84,6 +85,169 @@ struct ThinkTagParserTests {
             default: return nil
             }
         }
+    }
+}
+
+/// A tool call a reasoning model writes before it closes `</think>`. Only text outside reasoning
+/// reaches the tool call parser, so a call left in reasoning is shown and never run.
+@Suite("ThinkTagParser — A tool call before the close")
+struct ThinkTagParserToolCallExitTests {
+    /// What Qwen3.6 wrote after a prompt that opened `<think>`: the call comes before any `</think>`.
+    static let output = """
+        The binary is built, so run it on 0.
+        <tool_call>
+        <function=bash>
+        <parameter=command>
+        echo "0" | /tmp/even_odd 2>&1
+        </parameter>
+        </function>
+        </tool_call>
+        """
+
+    static let reasoning = "The binary is built, so run it on 0.\n"
+    static let format = ThinkTagParser.Format.tagPair(open: "<think>", close: "</think>")
+    static let toolCall = ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>")
+
+    struct Result: Equatable {
+        var reasoning: String
+        var text: String
+        var calls: [String]
+        var arguments: [String]
+    }
+
+    /// The reasoning, the text and the tool calls `deltas` come to, fed through both parsers in the
+    /// order the server feeds them.
+    static func run(_ deltas: [String], exitMarkers: [ThinkTagParser.ExitMarker] = [toolCall]) -> Result {
+        var think = ThinkTagParser(format: format, startsInReasoning: true, exitMarkers: exitMarkers)
+        var tools = ToolCallParser(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        var result = Result(reasoning: "", text: "", calls: [], arguments: [])
+        var toolEvents: [ToolCallParser.Event] = []
+        for event in deltas.flatMap({ think.consume($0) }) + think.flush() {
+            switch event {
+            case .reasoning(let r): result.reasoning += r
+            case .text(let t): toolEvents += tools.consume(t)
+            }
+        }
+        for event in toolEvents + tools.flush() {
+            switch event {
+            case .text(let t): result.text += t
+            case .toolCall(_, let name, let args):
+                result.calls.append(name)
+                result.arguments.append(args)
+            }
+        }
+        return result
+    }
+
+    /// `run` on `text` whole and split at every character, which must all agree.
+    static func runSplit(_ text: String) -> Result {
+        let whole = run([text])
+        for offset in 1..<text.count {
+            let at = text.index(text.startIndex, offsetBy: offset)
+            let split = run([String(text[..<at]), String(text[at...])])
+            #expect(split == whole, "split at \(offset)")
+            if split != whole { break }
+        }
+        #expect(run(text.map { String($0) }) == whole, "a character at a time")
+        return whole
+    }
+
+    static func command(_ arguments: String) -> String? {
+        let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
+        return object?["command"] as? String
+    }
+
+    @Test("Without an exit marker, a call before the close stays reasoning and is never parsed")
+    func callIsReasoningWithoutExitMarkers() {
+        let result = Self.run([Self.output], exitMarkers: [])
+        #expect(result.reasoning.contains("<tool_call>"))
+        #expect(result.calls.isEmpty)
+    }
+
+    @Test("A tool call's open marker ends the reasoning, and the call reaches the tool call parser")
+    func callEndsReasoning() throws {
+        let result = Self.runSplit(Self.output)
+        #expect(result.reasoning == Self.reasoning)
+        #expect(result.calls == ["bash"])
+        let arguments = try #require(result.arguments.first)
+        #expect(Self.command(arguments)?.contains(#"echo "0" | /tmp/even_odd 2>&1"#) == true)
+    }
+
+    @Test("A close written after the call closes nothing, and is dropped rather than shown")
+    func lateCloseIsDropped() {
+        let result = Self.runSplit(Self.output + "\n</think>\nDone.")
+        #expect(result.calls == ["bash"])
+        #expect(!result.text.contains("</think>") && result.text.contains("Done."))
+    }
+
+    @Test("A close inside a call's arguments is part of them")
+    func closeInArgumentsIsKept() throws {
+        let call = #"<tool_call>{"name":"bash","arguments":{"command":"grep '</think>' log"}}</tool_call>"#
+        let result = Self.runSplit("Search the log.\n" + call + "\n</think>\n")
+        #expect(result.reasoning == "Search the log.\n")
+        let arguments = try #require(result.arguments.first)
+        #expect(Self.command(arguments) == "grep '</think>' log")
+        #expect(!result.text.contains("</think>"))
+    }
+
+    @Test("Two calls before the close are both parsed, and the late close dropped")
+    func twoCalls() {
+        let call = #"<tool_call>{"name":"ls","arguments":{}}</tool_call>"#
+        let result = Self.runSplit("Look first.\n" + call + "\n" + call + "\n</think>")
+        #expect(result.calls == ["ls", "ls"])
+        #expect(!result.text.contains("</think>"))
+    }
+
+    @Test("An open marker the reasoning only mentions stays reasoning, and the answer after it is kept")
+    func mentionStaysReasoning() {
+        let result = Self.runSplit("Calls go in <tool_call> tags.</think>\nThe answer is 4.")
+        #expect(result.reasoning == "Calls go in <tool_call> tags.")
+        #expect(result.text == "\nThe answer is 4.")
+        #expect(result.calls.isEmpty)
+    }
+
+    @Test("A mention, then a real call after the close: the mention is reasoning and the call parses")
+    func mentionThenCall() {
+        let call = #"<tool_call>{"name":"ls","arguments":{}}</tool_call>"#
+        let result = Self.runSplit("Calls go in <tool_call> tags.</think>\nListing.\n" + call)
+        #expect(result.reasoning == "Calls go in <tool_call> tags.")
+        #expect(result.calls == ["ls"])
+        #expect(result.text.contains("Listing."))
+    }
+
+    @Test("A call the stream cuts off before it closes is reasoning, as it was")
+    func cutOffCallIsReasoning() {
+        let cut = String(Self.output.dropLast(20))
+        let result = Self.run([cut])
+        #expect(result.reasoning == cut)
+        #expect(result.calls.isEmpty && result.text.isEmpty)
+    }
+
+    @Test("A new block after the call is reasoning, closed by its own close")
+    func newBlockAfterCall() {
+        let result = Self.runSplit(Self.output + "\n<think>again</think>Done.")
+        #expect(result.calls == ["bash"])
+        #expect(result.reasoning == Self.reasoning + "again")
+        #expect(result.text.hasSuffix("Done."))
+    }
+
+    @Test("A turn that closes its reasoning before the call parses as it always did")
+    func closedReasoningIsUnchanged() {
+        let turn = "Run it.</think>\n" + Self.output.replacingOccurrences(of: Self.reasoning, with: "")
+        let with = Self.run([turn])
+        let without = Self.run([turn], exitMarkers: [])
+        #expect(with == without)
+        #expect(with.reasoning == "Run it." && with.calls == ["bash"])
+    }
+
+    @Test("Outside reasoning an exit marker means nothing to the parser, and a later block still opens")
+    func exitMarkerOutsideReasoning() {
+        var parser = ThinkTagParser(format: Self.format, exitMarkers: [Self.toolCall])
+        let events = parser.consume("<tool_call>x</tool_call><think>more</think>end") + parser.flush()
+        let text = events.compactMap { if case .text(let t) = $0 { return t } else { return nil } }.joined()
+        let reasoning = events.compactMap { if case .reasoning(let r) = $0 { return r } else { return nil } }
+        #expect(text == "<tool_call>x</tool_call>end")
+        #expect(reasoning == ["more"])
     }
 }
 

@@ -301,8 +301,22 @@ final class ServerState: @unchecked Sendable {
     /// Input modalities the model accepts besides text.
     var modalities: Modalities { Modalities(vision: vision != nil) }
 
-    func makeToolCallParser() -> ToolCallParser? {
-        guard let detection = toolCallDetection else { return nil }
+    /// Whether `request`'s reply is parsed for tool calls: it offers tools, and the model has a tool call
+    /// format. Streaming or not, so the two return the same calls.
+    func parsesToolCalls(for request: ChatCompletionRequest) -> Bool {
+        request.tools != nil && toolCallDetection != nil
+    }
+
+    /// Tool calls that end a reasoning block for `request` as well as the close, whenever its reply is
+    /// parsed for them. A reasoning model can write its call before it closes the block, and only text
+    /// outside reasoning reaches the tool call parser.
+    func reasoningExitMarkers(for request: ChatCompletionRequest) -> [ThinkTagParser.ExitMarker] {
+        ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: parsesToolCalls(for: request))
+    }
+
+    /// A tool call parser for `request`'s reply, or nil when it is not parsed for tool calls.
+    func makeToolCallParser(for request: ChatCompletionRequest) -> ToolCallParser? {
+        guard parsesToolCalls(for: request), let detection = toolCallDetection else { return nil }
         return ToolCallParser(
             openMarker: detection.openMarker,
             closeMarker: detection.closeMarker,

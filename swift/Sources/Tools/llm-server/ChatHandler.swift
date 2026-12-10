@@ -242,7 +242,8 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
     if chatRequest.raw != true {
         // Separate reasoning from text using the streaming parser on the full output
         var thinkParser = ThinkTagParser(
-            format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning)
+            format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning,
+            exitMarkers: state.reasoningExitMarkers(for: chatRequest))
         let events = thinkParser.consume(text) + thinkParser.flush()
         var textParts: [String] = []
         var reasoningParts: [String] = []
@@ -260,7 +261,7 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
             responseReasoningContent = reasoningParts.joined()
         }
 
-        if chatRequest.tools != nil, var parser = state.makeToolCallParser() {
+        if var parser = state.makeToolCallParser(for: chatRequest) {
             let events = parser.consume(cleaned) + parser.flush()
             var textParts: [String] = []
             var toolCalls: [ToolCall] = []
@@ -496,8 +497,9 @@ func runStreamingLoop(
     let tokenStream = started.tokens
 
     var thinkParser = ThinkTagParser(
-        format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning)
-    var toolParser = state.makeToolCallParser()
+        format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning,
+        exitMarkers: state.reasoningExitMarkers(for: chatRequest))
+    var toolParser = state.makeToolCallParser(for: chatRequest)
     var tokenCount = 0
     var hasToolCalls = false
     var toolCallIndex = 0

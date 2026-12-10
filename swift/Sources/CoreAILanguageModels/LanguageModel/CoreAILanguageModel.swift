@@ -321,6 +321,7 @@ public struct CoreAILanguageModel: LanguageModel {
                         promptTokens: promptTokens,
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
+                        offersTools: !request.enabledToolDefinitions.isEmpty,
                         channel: channel
                     )
                 }
@@ -335,6 +336,7 @@ public struct CoreAILanguageModel: LanguageModel {
             promptTokens: [Int],
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
+            offersTools: Bool,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
@@ -362,11 +364,13 @@ public struct CoreAILanguageModel: LanguageModel {
             // user-facing `Transcript.Response`. Markers were resolved at
             // model init from the tokenizer's known token ids. A chat template
             // that writes the open marker itself leaves the prompt inside the
-            // block, so the stream starts as reasoning.
+            // block, so the stream starts as reasoning. When tools are offered, a tool call's open
+            // marker also ends the block: a model can write its call before the close.
             var thinkParser = ThinkTagParser(
                 format: model.thinkingFormat,
                 startsInReasoning: ThinkTagParser.promptOpensReasoning(
-                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat))
+                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
+                exitMarkers: ThinkTagParser.ExitMarker.forToolCalls(model.toolCallDetection, offered: offersTools))
             // Routes tool call markup to .toolCalls(...) channel events.
             // nil when the model's tokenizer has no tool call tokens.
             var toolCallParser: ToolCallParser? = model.toolCallDetection.map {
