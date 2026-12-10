@@ -55,7 +55,7 @@ Models with variable sequence lengths can be transformed and chunked into a coll
 **macOS** — optimize for scale with available compute and memory:
 
 - Models need not be restricted to static shapes and can have data dependencies and control flow
-- Int4 linear per-block quantization is recommended for weight compression
+- Int4 linear per-block quantization is recommended for weight compression; compare output against an fp32 reference on the compute unit you ship (see [issue #279](https://github.com/apple/coreai-models/issues/279))
 
 ### Specialization options
 
@@ -68,4 +68,4 @@ If you override the default and set a preferred compute unit explicitly, align t
 | Neural Engine | Static shapes, palettized weights (not linear per-block quantization), optimized for energy efficiency |
 | GPU | Linear quantization, no chunked dynamic shapes, optimized to scale with available compute |
 
-Whichever unit you pin, compare the compressed model's output against an fp32 reference on that unit. Per-block quantization is wrong on the Neural Engine; it has also been reported wrong on macOS with the GPU preferred, which is still under investigation (see [issue #279](https://github.com/apple/coreai-models/issues/279)). The runtime gives no warning in either case.
+Whichever unit you pin, compare the compressed model's output against an fp32 reference on that unit. In [issue #279](https://github.com/apple/coreai-models/issues/279), 8-bit per-block weights (block size 32) gave wrong output on the Neural Engine on an iPhone 16 Pro Max with iOS 27.0 and on an iPhone 17 Pro with iOS 27.3 and Xcode 27.3 RC, while the GPU result was correct on both. A bare int4 per-block `Linear` was also reported wrong on macOS 27.0 with the GPU preferred, which is still under investigation. The runtime gives no warning in either case.
