@@ -218,6 +218,14 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
             hasNonTruncatableStates: stateHandlers.hasNonTruncatableStates
         )
 
+        // Load the prefill graph first: the input layout plans prefill on it only if it is loaded.
+        self.prefillFunction = try loadPrefillGraph(
+            from: model, matching: descriptor, mainName: config.function, policy: options.prefillGraphPolicy,
+            weightBytes: preparedModel.weightBytes)
+        if self.prefillFunction != nil {
+            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
+        }
+
         let logitsName: String
         if let vision {
             // Vision-language decoder: token embeddings in, from `embed_tokens` plus the image
@@ -273,6 +281,7 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         } else {
             let layout = try InputLayout.analyze(
                 model: model, functionName: config.function, config: config,
+                hasPrefillGraph: self.prefillFunction != nil,
                 useCompactPositionIds: stateHandlers.isAllSlidingCache)
 
             logitsName = layout.logitsName
@@ -336,12 +345,6 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         }
 
         // Load inference function
-        self.prefillFunction = try loadPrefillGraph(
-            from: model, matching: descriptor, mainName: config.function)
-        if self.prefillFunction != nil {
-            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
-        }
-
         guard let fn = try model.loadFunction(named: config.function) else {
             throw InferenceRuntimeError.genericError(
                 "Cannot load function '\(config.function)'")
@@ -742,7 +745,8 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         try requireBatchableDecoder()
         guard prefillFunction != nil else {
             throw InferenceRuntimeError.invalidState(
-                "batched prefill requires an asset with a '\(prefillGraphFunctionName)' graph")
+                "batched prefill requires the '\(prefillGraphFunctionName)' graph, which this asset lacks or "
+                    + "--prefill-graph did not load")
         }
         guard session.kvCache is GrowingNDArrayState else {
             throw InferenceRuntimeError.invalidState(
@@ -772,7 +776,8 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
     func prefillPiece(_ tokens: ArraySlice<Int32>, scratch: GenerationSessionState) async throws {
         guard let prefillFn = prefillFunction else {
             throw InferenceRuntimeError.invalidState(
-                "batched prefill requires an asset with a '\(prefillGraphFunctionName)' graph")
+                "batched prefill requires the '\(prefillGraphFunctionName)' graph, which this asset lacks or "
+                    + "--prefill-graph did not load")
         }
         var remaining = tokens
         for size in prefillChunkSizes(

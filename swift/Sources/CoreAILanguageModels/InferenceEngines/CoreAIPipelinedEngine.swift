@@ -808,10 +808,18 @@ struct EngineImpl: ~Copyable {
         // Additional growing states beyond the primary pair
         let extraGrowingNames = Array(growingNames.dropFirst(2))
 
+        // Load the prefill graph first: the input layout plans prefill on it only if it is loaded.
+        let prefillFn = try loadPrefillGraph(
+            from: model, matching: descriptor, mainName: config.function, policy: options.prefillGraphPolicy,
+            weightBytes: preparedModel.weightBytes)
+        if prefillFn != nil {
+            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
+        }
+
         // Analyze descriptor for name resolution and shape policy
         let layout = try InputLayout.analyze(
             model: model, functionName: config.function, config: config,
-            useCompactPositionIds: false)
+            hasPrefillGraph: prefillFn != nil, useCompactPositionIds: false)
         let inputIdsName = layout.inputIdsName
         let positionIdsName = layout.positionIdsName
         let logitsOutputName = layout.logitsName
@@ -918,11 +926,6 @@ struct EngineImpl: ~Copyable {
         // Without a prefill graph, prefill runs through `function` exactly as before.
         let prefillMaxQueryLen = prefillQueryLength(
             prefillChunkSize: config.prefillChunkSize, maxContextLength: config.maxContextLength)
-        let prefillFn = try loadPrefillGraph(
-            from: model, matching: descriptor, mainName: config.function)
-        if prefillFn != nil {
-            CLILogger.log("Found '\(prefillGraphFunctionName)' graph — prefill skips the LM head")
-        }
 
         // Create growing logits buffer (reuses TensorStorage+CoreAI.swift).
         // Static-logits bundles (S=1 GDN) must match the fixed dim; dynamic models
