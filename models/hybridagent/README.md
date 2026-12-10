@@ -65,6 +65,16 @@ See [Latent reasoning](../README.md#latent-reasoning) for the full option list a
 
 Latent decoding runs in the `llm-runner` tool today. The Foundation Models adapter (`CoreAILanguageModel`) does not drive latent-reasoning bundles yet: their `main` graph takes the two latent inputs, which the standard engines refuse at load.
 
+### Read a latent trace
+
+`models/hybridagent/eval/play.py` runs one question and renders each latent span as the nearest-token readout of its vectors (the reference repo's `readout.py`):
+
+```bash
+uv run python models/hybridagent/eval/prepare_data.py   # the 5 reference example questions
+uv run python models/hybridagent/eval/play.py --model exports/hybridagent-8b-4bit \
+  --bench examples --id q4 --steps --html
+```
+
 ## Benchmark a Core AI Language Model
 
 ```bash
@@ -75,14 +85,17 @@ For latent-reasoning bundles the benchmark runs the pipelined latent engine for 
 
 ## Evaluation
 
-Perplexity score on the [`WikiText-2`](https://huggingface.co/datasets/EleutherAI/wikitext_document_level) dataset computed using the [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/wikitext/README.md) with the Core AI PyTorch models (MPS, float16, 4096-token window), next to the HuggingFace model under the same settings. tinyMMLU is the 100-question MMLU subset, zero-shot.
+Perplexity score on the [`WikiText-2`](https://huggingface.co/datasets/EleutherAI/wikitext_document_level) dataset computed using the [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/wikitext/README.md) with the Core AI PyTorch models.
 
-| Model | Compression               | Bits Per Weight (BPW) | Platform | Perplexity Score | tinyMMLU |
-|-------|---------------------------|-----------------------|----------|------------------|----------|
-| 8B    | HuggingFace (`float16`)   | 16.00                 | —        | 12.78            | 73.02    |
-| 8B    | none (`float16`)          | 16.00                 | macOS    | 12.78            | 73.02    |
-| 8B    | [4-bit quantized](hybridagent_8b_4bit.yaml) | 4.50 | macOS    | 13.21            | 72.42    |
+| Model | Compression                                 | Bits Per Weight (BPW) | Platform | Perplexity Score |
+| ----- | ------------------------------------------- | --------------------- | -------- | ---------------- |
+| 8B    | none (`float16`)                            | 16.00                 | macOS    | 12.78            |
+| 8B    | [4-bit quantized](hybridagent_8b_4bit.yaml) | 4.50                  | macOS    | 13.21            |
 
-The HuggingFace rows use eager attention: on MPS, PyTorch 2.9's `scaled_dot_product_attention` gives wrong results for this model from the first layer (tinyMMLU 58.97). With eager attention, MPS matches the CPU in float32 (tinyMMLU 73.02 on both).
+To run end-to-end agentic trajectories through `llm-runner` on the example questions (or any `<name>.jsonl` question set in `models/hybridagent/eval/data/`):
 
-Numerical equivalence, on the reference repo's first example prompt (550 tokens) followed by 50 teacher-forced latent steps, no sampling: the Core AI PyTorch model matches HuggingFace transformers plus the reference HybridLink in float32 (last-position logits within 7e-5, teacher-forced latent-step logits within 3e-5), with the same top token at all 550 positions and every latent step. The exported float16 bundle matches it to a logits cosine of at least 0.99999 and a `latent_next` cosine of at least 0.999997, with the same top token on all 50 latent steps and at 548 of 550 prompt positions (the other two are near-ties at float16 rounding).
+```bash
+uv run python models/hybridagent/eval/prepare_data.py
+uv run python models/hybridagent/eval/run_eval.py --model exports/hybridagent-8b-4bit \
+  --benchmarks examples --samples 1
+```
