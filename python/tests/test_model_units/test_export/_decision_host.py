@@ -47,10 +47,12 @@ class DecisionResult:
 class DecisionBundle:
     """A bundle directory, used through its metadata alone.
 
-    Use as an async context manager; ``classify`` runs one request.
+    Use as an async context manager; ``classify`` runs one request. ``compute_unit``
+    (``"gpu"``, ``"neural_engine"`` or ``"cpu"``) is the preferred compute unit; the default is
+    the bundle's first ``compute_units`` entry.
     """
 
-    def __init__(self, path: str | Path, compute_unit: str = "gpu") -> None:
+    def __init__(self, path: str | Path, compute_unit: str | None = None) -> None:
         self.path = Path(path)
         self.metadata = json.loads((self.path / "metadata.json").read_text())
         if self.metadata.get("kind") != BUNDLE_KIND:
@@ -63,7 +65,7 @@ class DecisionBundle:
         self.tokenizer = load_tokenizer(self.path / "tokenizer")
         self.markers = {role: m["id"] for role, m in self.block["markers"].items()}
         self.functions = sorted(self.block["functions"], key=lambda f: f["length"])
-        self.compute_unit = compute_unit
+        self.compute_unit = compute_unit or self.block["compute_units"][0]
         self._model: Any = None
         self._context: Any = None
         self._loaded: dict[str, Any] = {}
@@ -111,8 +113,12 @@ class DecisionBundle:
         if self.compute_unit == "cpu":
             options = rt.SpecializationOptions.cpu_only()
         else:
+            kind = {
+                "gpu": rt.ComputeUnitKind.gpu,
+                "neural_engine": rt.ComputeUnitKind.neural_engine,
+            }
             options = rt.SpecializationOptions.from_preferred_compute_unit_kind(
-                rt.ComputeUnitKind.gpu()
+                kind[self.compute_unit]()
             )
         asset = AIModelAsset.load(self.path / self.metadata["assets"]["model"])
         self._context = asset.executable(options)

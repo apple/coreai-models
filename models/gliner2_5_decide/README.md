@@ -16,7 +16,13 @@ brew install uv
 uv run coreai.decision.export gliner2.5-decide
 ```
 
-Saves to `<repo-root>/exports/gliner2.5-decide/` (GPU, float16 compute). The export is for macOS. Pass `--output-dir <path>` to change the parent directory; `--compute-precision float32` writes `gliner2.5-decide-float32/`.
+Saves to `<repo-root>/exports/gliner2.5-decide/` (macOS, GPU, float16 compute). Pass `--output-dir <path>` to change the parent directory; `--compute-precision float32` writes `gliner2.5-decide-float32/`.
+
+```sh
+uv run coreai.decision.export gliner2.5-decide --platform iOS
+```
+
+Saves to `<repo-root>/exports/gliner2.5-decide-ios/`: the same bundle for the Neural Engine, float16 only. The encoder is rewritten for the Neural Engine ([`models/ios/gliner2.py`](../../python/src/coreai_models/models/ios/gliner2.py): channels-first layout, 1x1-convolution linears, overflow-safe float16 LayerNorms, DeBERTa's relative-position scores folded into the attention mask, and the label states read with a one-hot matmul); the inputs and outputs are the macOS bundle's.
 
 ```sh
 uv run coreai.decision.export --help
@@ -26,7 +32,8 @@ uv run coreai.decision.export --help
 
 | Flag                   | Description                                        | Default                |
 | ---------------------- | -------------------------------------------------- | ---------------------- |
-| `--compute-precision`  | `float16` or `float32`                             | `float16`              |
+| `--platform`           | `macOS` (GPU) or `iOS` (Neural Engine)             | `macOS`                |
+| `--compute-precision`  | `float16` or `float32` (iOS: `float16`)            | `float16`              |
 | `--output-dir`         | Parent directory for the bundle                    | `<repo-root>/exports/` |
 | `--model-dir`          | A local snapshot directory instead of downloading  | —                      |
 | `--overwrite`          | Overwrite an existing bundle                       | —                      |
@@ -40,10 +47,9 @@ uv run coreai.decision.export --help
 | ---------------- | ------------------------ | ---------- |
 | gliner2.5-decide | fastino/GLiNER2.5-Decide | 340M       |
 
-
 ## Bundle
 
-`metadata.json` (`kind: "decision"`, [contract](../../python/src/coreai_models/decision/contract.py)) lists `model.aimodel` under `assets`. The asset has one batch-1 function per token length, sharing one copy of the weights:
+`metadata.json` (`kind: "decision"`, [contract](../../python/src/coreai_models/decision/contract.py)) lists `model.aimodel` under `assets`; `compute_units` is `["gpu"]` for the macOS bundle and `["neural_engine"]` for the iOS bundle. The asset has one batch-1 function per token length, sharing one copy of the weights:
 
 | Function | Tokens | Label slots | Inputs                                                                         | Output                 |
 | -------- | ------ | ----------- | ------------------------------------------------------------------------------ | ---------------------- |
@@ -68,11 +74,13 @@ The tokenizer is the checkpoint's SentencePiece Unigram `tokenizer.json`. `swift
 
 Parity with the `gliner2` package (2.2.0, PyTorch float32 on CPU) on 25 requests (36 tasks: single-label, multi-task, multi-label, questions, label descriptions, ordinal scales; 30 to 444 tokens, every function length). Token ids equal the package's on all 25 requests.
 
-| Runtime                            | max \|Δ logit\| | max \|Δ p\| | Argmax agreement | Selections agreement |
-| ---------------------------------- | --------------- | ----------- | ---------------- | -------------------- |
-| PyTorch definition, float32 (CPU)  | 4.3e-6          | 8.1e-7      | 36/36            | —                    |
-| Core AI float32 bundle, GPU        | 1.1e-5          | 2.6e-6      | 36/36            | 36/36                |
-| Core AI float32 bundle, CPU        | 6.7e-6          | 1.2e-6      | 36/36            | 36/36                |
-| Core AI float16 bundle, GPU        | 6.2e-3          | 2.1e-3      | 36/36            | 36/36                |
+| Runtime                                        | max \|Δ logit\| | max \|Δ p\| | Argmax agreement | Selections agreement |
+| ---------------------------------------------- | --------------- | ----------- | ---------------- | -------------------- |
+| PyTorch definition, float32 (CPU)              | 4.3e-6          | 8.1e-7      | 36/36            | —                    |
+| Core AI float32 bundle, GPU                    | 1.1e-5          | 2.6e-6      | 36/36            | 36/36                |
+| Core AI float32 bundle, CPU                    | 6.7e-6          | 1.2e-6      | 36/36            | 36/36                |
+| Core AI float16 bundle, GPU                    | 6.2e-3          | 2.1e-3      | 36/36            | 36/36                |
+| PyTorch iOS definition, float16 (CPU)          | 2.2e-2          | 3.5e-3      | 36/36            | 36/36                |
+| Core AI iOS bundle, Neural Engine (Mac, Swift) | —               | 8.3e-3      | 36/36            | 36/36                |
 
 [^1]: [Paper](https://arxiv.org/abs/2507.18546) · [GitHub](https://github.com/fastino-ai/GLiNER2) · [HuggingFace](https://huggingface.co/fastino/GLiNER2.5-Decide)

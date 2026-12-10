@@ -16,7 +16,9 @@ C1. Top-level keys: ``metadata_version``, ``kind`` (``"decision"``), ``name``, `
 
 C2. ``decision`` keys:
     - ``format``: how a request becomes tokens. ``"gliner2"`` is the only format (C5).
-    - ``compute_precision``, ``compute_units``
+    - ``compute_precision``, ``compute_units``: ``["gpu"]`` for a macOS bundle,
+      ``["neural_engine"]`` for an iOS bundle (float16 only). Both take the same inputs and give
+      the same outputs.
     - ``inputs``, ``outputs``: name -> ``"dtype[shape]"``, always int32 or float32. ``L`` is the
       token length and ``K`` the label slots of a function.
     - ``functions``: ``[{function, length, labels}]``; every function has batch 1.
@@ -67,7 +69,8 @@ INPUT_NAMES = ("input_ids", "attention_mask", "label_positions")
 OUTPUT_NAME = "logits"
 FORMATS = ("gliner2",)
 ACTIVATIONS = ("softmax", "sigmoid")
-PLATFORMS = ("macOS",)
+PLATFORMS = ("macOS", "iOS")
+COMPUTE_UNITS = ("gpu", "neural_engine")
 SUPPORTED_COMPUTE_PRECISIONS = ("float16", "float32")
 MARKER_ROLES = ("prompt", "label", "description", "sep_struct", "sep_text")
 # The ``text`` keys C3 and C5 name, with their types.
@@ -131,6 +134,13 @@ def validate_block(block: dict[str, Any], assets: dict[str, str]) -> None:
     for key in ("single_label", "multi_label"):
         if activation.get(key) not in ACTIVATIONS:
             problems.append(f"activation.{key} {activation.get(key)!r} not in {ACTIVATIONS}")
+    units = block.get("compute_units")
+    if not (isinstance(units, list) and units and all(u in COMPUTE_UNITS for u in units)):
+        problems.append(f"compute_units {units!r} must be a non-empty list from {COMPUTE_UNITS}")
+    elif "neural_engine" in units and block.get("compute_precision") != "float16":
+        problems.append(
+            f"a neural_engine bundle computes in float16, not {block.get('compute_precision')!r}"
+        )
     functions = block.get("functions") or []
     if not functions:
         problems.append("functions must be a non-empty array")

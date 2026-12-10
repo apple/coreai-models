@@ -43,3 +43,31 @@ class LayerNormReauthored(nn.Module):
         if layer_norm.bias is not None:
             ane_norm.bias.data = layer_norm.bias.data.reshape(1, dim, 1, 1)
         return ane_norm
+
+
+class MaxAbsLayerNorm(LayerNormReauthored):
+    """:class:`LayerNormReauthored` that divides each position by its max magnitude first.
+
+    LayerNorm is scale invariant, so with ``m = max|x|`` over the channels and ``xn = x / m``,
+    in exact arithmetic::
+
+        (xn - mean(xn)) * rsqrt(var(xn) + (sqrt(eps) / m)^2)
+            ==  (x - mean(x)) * rsqrt(var(x) + eps)
+
+    The plain form squares ``x - mean(x)`` and overflows float16 once that exceeds ~256; here
+    every squared value is at most 4. In float16, ``(sqrt(eps) / m)^2`` rounds to 0 for large
+    ``m`` (above ~13 with eps = 1e-5), so the denominator ``var(xn) + (sqrt(eps) / m)^2`` is
+    floored at the dtype's smallest normal number: a position whose channels are all equal
+    (``var(xn) == 0``) returns ``bias``, as LayerNorm does, instead of ``0 * inf``. ``m`` is
+    floored at ``1e-4`` so an all-zero position stays finite. All ops run in the input dtype.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        m = torch.clamp(x.abs().amax(dim=1, keepdim=True), min=1e-4)
+        xn = x / m
+        eps_sqrt = torch.tensor(self._eps**0.5, dtype=x.dtype, device=x.device)
+        eps_term = (eps_sqrt / m) * (eps_sqrt / m)
+        centered = xn - xn.mean(dim=1, keepdim=True)
+        var = (centered * centered).mean(dim=1, keepdim=True)
+        denominator = torch.clamp(var + eps_term, min=torch.finfo(x.dtype).tiny)
+        return centered * torch.rsqrt(denominator) * self.weight + self.bias

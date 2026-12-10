@@ -7,7 +7,9 @@
 
 The bundle holds ``model.aimodel`` with one batch-1 function per token length
 (``len128``, ``len256``, ``len512``), all sharing one copy of the weights, and the checkpoint's
-tokenizer. ``encode_request`` writes a request the way the ``gliner2`` package does for
+tokenizer. The macOS program runs on the GPU (``models/macos/gliner2.py``); the iOS program is
+the float16 channels-first rewrite for the Neural Engine (``models/ios/gliner2.py``) with the same
+inputs and outputs. ``encode_request`` writes a request the way the ``gliner2`` package does for
 ``classify_text``; ``probabilities`` and ``decide`` turn the logits into per-label probabilities
 and selections.
 """
@@ -30,6 +32,7 @@ from coreai_models.decision.contract import (
     INPUT_NAMES,
     MODEL_COMPONENT,
     OUTPUT_NAME,
+    PLATFORMS,
     function_name,
     io_specs,
 )
@@ -60,25 +63,38 @@ class GLiNER2Family:
 
     key: str
     hf_model_id: str
-    # allowed compute precisions, default first
-    precisions: tuple[str, ...] = ("float16", "float32")
+    # platform -> allowed compute precisions, default first
+    precisions: Mapping[str, tuple[str, ...]] = field(
+        default_factory=lambda: {"macOS": ("float16", "float32"), "iOS": ("float16",)}
+    )
     length_buckets: tuple[int, ...] = (128, 256, 512)
     max_labels: int = 64
     default_threshold: float = 0.5
 
 
-def resolve_compute_precision(family: GLiNER2Family, requested: str | None = None) -> str:
-    """``requested``, or the family's default precision when it is None.
+def resolve_compute_precision(
+    family: GLiNER2Family, requested: str | None = None, platform: str = "macOS"
+) -> str:
+    """``requested``, or the family's default precision on ``platform`` when it is None.
 
     Raises:
-        ValueError: if ``requested`` is not one of the family's precisions.
+        ValueError: if the family has no ``platform`` export or ``requested`` is not one of its
+            precisions there.
     """
-    precision = requested or family.precisions[0]
-    if precision not in family.precisions:
+    allowed = family.precisions.get(platform)
+    if platform not in PLATFORMS or not allowed:
+        raise ValueError(f"{family.key} has no {platform} export")
+    precision = requested or allowed[0]
+    if precision not in allowed:
         raise ValueError(
-            f"{family.key} computes in {' or '.join(family.precisions)}, not {precision}"
+            f"{family.key} on {platform} computes in {' or '.join(allowed)}, not {precision}"
         )
     return precision
+
+
+def compute_units(platform: str) -> list[str]:
+    """The ``compute_units`` of a ``platform`` bundle: the Neural Engine on iOS, else the GPU."""
+    return ["neural_engine"] if platform == "iOS" else ["gpu"]
 
 
 GLINER2_5_DECIDE = GLiNER2Family(key="gliner2.5-decide", hf_model_id="fastino/GLiNER2.5-Decide")
@@ -315,19 +331,23 @@ def marker_ids(tokenizer: Any) -> dict[str, int]:
 
 
 def decision_block(
-    family: GLiNER2Family, markers: Mapping[str, int], pad_token_id: int, compute_precision: str
+    family: GLiNER2Family,
+    markers: Mapping[str, int],
+    pad_token_id: int,
+    compute_precision: str,
+    platform: str = "macOS",
 ) -> dict[str, Any]:
     """The ``decision`` block of ``metadata.json`` (C2).
 
     Raises:
-        ValueError: if ``compute_precision`` is not one of the family's.
+        ValueError: if ``compute_precision`` is not one of the family's on ``platform``.
     """
-    resolve_compute_precision(family, compute_precision)
+    resolve_compute_precision(family, compute_precision, platform)
     inputs, outputs = io_specs()
     return {
         "format": "gliner2",
         "compute_precision": compute_precision,
-        "compute_units": ["gpu"],
+        "compute_units": compute_units(platform),
         "inputs": inputs,
         "outputs": outputs,
         "functions": [
@@ -374,25 +394,47 @@ def export_program(
     block: dict[str, Any],
     include_debug_info: bool,
 ) -> None:
-    """Convert the classifier at the block's precision and save ``out/model.aimodel``."""
+    """Convert the classifier at the block's precision and save ``out/model.aimodel``.
+
+    A ``neural_engine`` block gets the Neural Engine model, converted with Core AI's Neural Engine
+    lowerings; any other block the macOS model.
+    """
     import torch
 
-    from coreai_models.converter import add_function, make_converter
+    from coreai_models.converter import add_function, convert_ane_functions, make_converter
     from coreai_models.export import metadata as export_metadata
-    from coreai_models.models.macos.gliner2 import load_gliner2_classifier
 
     dtype = {"float16": torch.float16, "float32": torch.float32}[block["compute_precision"]]
-    model = load_gliner2_classifier(snapshot, dtype=dtype)
-    converter = make_converter(include_debug_info)
-    for entry in block["functions"]:
+
+    def args(entry: Mapping[str, int]) -> tuple[Any, ...]:
         length, slots = entry["length"], entry["labels"]
-        args = (
+        return (
             torch.zeros(1, length, dtype=torch.int32),
             torch.ones(1, length, dtype=torch.int32),
             torch.zeros(1, slots, dtype=torch.int32),
         )
-        add_function(converter, entry["function"], model, args, INPUT_NAMES, [OUTPUT_NAME])
-    program = converter.to_coreai()
+
+    if "neural_engine" in block["compute_units"]:
+        from coreai_models.models.ios.gliner2 import load_gliner2_classifier_for_neural_engine
+
+        model = load_gliner2_classifier_for_neural_engine(snapshot, dtype=dtype)
+        program = convert_ane_functions(
+            [
+                (entry["function"], model, args(entry), INPUT_NAMES, (OUTPUT_NAME,))
+                for entry in block["functions"]
+            ],
+            include_debug_info=include_debug_info,
+        )
+    else:
+        from coreai_models.models.macos.gliner2 import load_gliner2_classifier
+
+        model = load_gliner2_classifier(snapshot, dtype=dtype)
+        converter = make_converter(include_debug_info)
+        for entry in block["functions"]:
+            add_function(
+                converter, entry["function"], model, args(entry), INPUT_NAMES, [OUTPUT_NAME]
+            )
+        program = converter.to_coreai()
     program.save_asset(
         out / f"{MODEL_COMPONENT}.aimodel",
         export_metadata.build_aimodel_metadata(family.hf_model_id, component=MODEL_COMPONENT),
