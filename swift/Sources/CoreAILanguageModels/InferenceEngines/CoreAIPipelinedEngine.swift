@@ -770,7 +770,7 @@ struct EngineImpl: ~Copyable {
                 "Cannot find function '\(config.function)' in model")
         }
 
-        // Validate: 2 inputs, 1+ output, 2 states
+        // Validate: 2 inputs, 1+ output, 2+ states (KV pair + any persistent states)
         guard descriptor.inputNames.count == 2 else {
             throw InferenceRuntimeError.invalidInputType(
                 "Expected 2 inputs, got \(descriptor.inputNames.count): \(descriptor.inputNames)")
@@ -779,9 +779,9 @@ struct EngineImpl: ~Copyable {
             throw InferenceRuntimeError.invalidOutputType(
                 "Expected at least 1 output, got \(descriptor.outputNames.count)")
         }
-        guard descriptor.stateNames.count >= 2 && descriptor.stateNames.count <= 4 else {
+        guard descriptor.stateNames.count >= 2 else {
             throw InferenceRuntimeError.invalidOutputType(
-                "Expected 2–4 states, got \(descriptor.stateNames.count): \(descriptor.stateNames)"
+                "Expected at least 2 states, got \(descriptor.stateNames.count): \(descriptor.stateNames)"
             )
         }
 

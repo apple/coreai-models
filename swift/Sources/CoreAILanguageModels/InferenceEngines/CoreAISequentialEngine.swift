@@ -26,7 +26,7 @@ enum PrefillStrategy {
 /// - **2 inputs**: token IDs (`input_ids`, Int32) or, for a vision-language model, token
 ///   embeddings (`inputs_embeds` / `in_embeddings`, Float16); plus `position_ids` (Int32)
 /// - **1 output**: `logits` (Float16)
-/// - **2–4 states**: KV cache pair + optional persistent states (hybrid models), updated in-place
+/// - **2+ states**: KV cache pair + optional persistent states (hybrid models), updated in-place
 ///
 /// KV cache NDArrays start small (256 tokens) and grow dynamically with 2× expansion.
 /// Passed as `states` on every forward pass; the model graph updates them in-place.
@@ -157,11 +157,11 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         let visionConfig: VisionConfig
     }
 
-    /// Checks the decoder's state count: a KV cache pair plus up to two persistent states.
+    /// Checks the decoder's state count: a KV cache pair plus any number of persistent states.
     static func validateStateNames(_ stateNames: [String], outputNames: [String] = []) throws {
-        guard stateNames.count >= 2 && stateNames.count <= 4 else {
+        guard stateNames.count >= 2 else {
             throw InferenceRuntimeError.invalidOutputType(
-                "Expected 2–4 states (KV cache + optional persistent states), got \(stateNames.count): "
+                "Expected at least 2 states (KV cache + optional persistent states), got \(stateNames.count): "
                     + "states=\(stateNames), outputs=\(outputNames)")
         }
     }
