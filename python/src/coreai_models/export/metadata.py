@@ -462,6 +462,15 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "last token. Source: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
         ),
     ),
+    "fastino/GLiNER2.5-Decide": AIModelMetadataFields(
+        author="Fastino AI",
+        license="Apache-2.0",
+        model_description=(
+            "GLiNER2.5-Decide is an English zero-shot decision model on a DeBERTa-v3-large "
+            "encoder: given a text and caller-named tasks and labels, one forward pass returns a "
+            "logit per label. Source: https://huggingface.co/fastino/GLiNER2.5-Decide"
+        ),
+    ),
 }
 
 

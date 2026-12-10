@@ -155,7 +155,7 @@ Pass `--include-debug-info` to switch the converter to `DEBUG` mode, which embed
 uv run coreai.llm.export Qwen/Qwen3-0.6B --include-debug-info
 ```
 
-The flag is available on `coreai.llm.export`, `coreai.vlm.export`, `coreai.diffusion.export`, `coreai.segmentation.export`, `coreai.embedding.export`, and every standalone `models/<name>/export.py` recipe, so all export paths produce assets carrying the same debug information by default.
+The flag is available on `coreai.llm.export`, `coreai.vlm.export`, `coreai.diffusion.export`, `coreai.segmentation.export`, `coreai.embedding.export`, `coreai.decision.export`, and every standalone `models/<name>/export.py` recipe, so all export paths produce assets carrying the same debug information by default.
 
 **Note:** `--include-debug-info` is independent of `--verbose`/`-v`. `--verbose` only raises the console log level; it does not change what goes into the asset.
 
@@ -293,6 +293,19 @@ Details are in the [CLIP](clip), [CLAP](clap), [EmbeddingGemma 2](embedding_gemm
 add a `UtilityModel` row with `export_script="coreai.embedding.export"` to
 `UTILITY_PRESETS`.
 
+### Decision Models
+
+```bash
+uv run coreai.decision.export --list-models
+uv run coreai.decision.export gliner2.5-decide                              # float16 (macOS)
+```
+
+The export writes a bundle directory `exports/<name>/` with `model.aimodel` (one function per token
+length), `tokenizer/` and `metadata.json`, which says how a host writes the tasks and the text as
+tokens and turns the logits into per-label probabilities
+([contract](../python/src/coreai_models/decision/contract.py)). Details are in the
+[GLiNER2.5-Decide](gliner2_5_decide) model card.
+
 ### Standalone Export Scripts
 
 Models with a standalone `export.py` are run directly:
@@ -350,6 +363,10 @@ uv run models/<name>/export.py --include-debug-info   # embed debug information 
 
 - [RoBERTa](roberta)
 - [T5](t5)
+
+### Decision Models
+
+- [GLiNER2.5-Decide](gliner2_5_decide)
 
 ### Embedding Models
 
