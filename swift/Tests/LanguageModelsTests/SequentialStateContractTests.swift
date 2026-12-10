@@ -21,6 +21,13 @@ struct SequentialStateContractTests {
         try CoreAISequentialEngine.validateStateNames(["k_cache", "v_cache", "conv_states", "recurrent_states"])
     }
 
+    @Test("accepts a six-state decoder (hybrid states + per-layer-embedding states)")
+    func acceptsSixStates() throws {
+        try CoreAISequentialEngine.validateStateNames([
+            "keyCache", "valueCache", "convStates", "recurrentStates", "pleTokenStates", "pleConvStates",
+        ])
+    }
+
     @Test("rejects fewer than two states")
     func rejectsOneState() {
         #expect(throws: InferenceRuntimeError.self) {
@@ -28,10 +35,10 @@ struct SequentialStateContractTests {
         }
     }
 
-    @Test("rejects more than four states")
-    func rejectsFiveStates() {
+    @Test("rejects no states")
+    func rejectsNoStates() {
         #expect(throws: InferenceRuntimeError.self) {
-            try CoreAISequentialEngine.validateStateNames(["s0", "s1", "s2", "s3", "s4"])
+            try CoreAISequentialEngine.validateStateNames([])
         }
     }
 }
