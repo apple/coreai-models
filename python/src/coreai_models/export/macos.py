@@ -20,11 +20,13 @@ outputs trimmed off, which leaves the LM head dead.
 import copy
 import dataclasses
 import logging
+from collections import Counter
 from typing import Any
 
 import coreai_torch
 import torch
 from coreai.authoring import AIProgram
+from coreai_torch._utils import _find_all_custom_op_nodes
 from torch.export.graph_signature import ExportGraphSignature, OutputKind
 
 from coreai_models._constants import (
@@ -190,22 +192,42 @@ def _drop_user_outputs(
     )
 
 
-def _rename_for_second_entrypoint(externalized_programs: list, graph: torch.fx.Graph) -> list:
+def _rename_for_second_entrypoint(
+    externalized_programs: list,
+    exported_program: torch.export.ExportedProgram,
+    trimmed_graph: torch.fx.Graph,
+) -> list:
     """Re-badge externalized composite sub-programs for a second entrypoint.
 
     Each entry becomes one named ``coreai.graph`` in the module, and the name is fixed
     when the model is patched, so handing the same entries to two entrypoints emits the
     same symbol twice and the module fails to verify. The eager path re-patches per
     entrypoint and gets fresh names that way; a flattened model can't be re-patched
-    (its call sites were baked in at capture), so rename the entries instead. Entries
-    whose call sites the trim killed are dropped -- nothing would invoke them.
+    (its call sites were baked in at capture), so rename the entries instead.
+
+    Entries whose call sites the trim killed are dropped -- nothing would invoke them.
+    The converter hands an op's n-th call site in a graph its n-th entry, so dropping
+    has to go by position: one ``rope`` called for query then key leaves a dead call
+    site ahead of a live one in the last layer.
     """
-    live = {node.name for node in graph.nodes}
-    return [
-        dataclasses.replace(ext, name=f"{ext.name}_{PREFILL_GRAPH_NAME}")
-        for ext in externalized_programs
-        if any(node in live for node in ext.source_nodes)
-    ]
+    live = {node.name for node in trimmed_graph.nodes}
+    call_sites_live: dict[str, list[bool]] = {}
+    seen: Counter[str] = Counter()
+    kept = []
+    for ext in externalized_programs:
+        if ext.op_name not in call_sites_live:
+            call_sites_live[ext.op_name] = [
+                node.name in live
+                for node in _find_all_custom_op_nodes(exported_program, ext.op_name)
+            ]
+        index = seen[ext.op_name]
+        seen[ext.op_name] += 1
+        # An op with no call site in the top graph is nested in another one; keep it.
+        sites = call_sites_live[ext.op_name]
+        if sites and not sites[index]:
+            continue
+        kept.append(dataclasses.replace(ext, name=f"{ext.name}_{PREFILL_GRAPH_NAME}"))
+    return kept
 
 
 def export_to_coreai(
@@ -371,7 +393,7 @@ def export_to_coreai(
                 state_names=state_names,
                 entrypoint_name=PREFILL_GRAPH_NAME,
                 _externalized_exported_programs=_rename_for_second_entrypoint(  # type: ignore[call-arg]
-                    externalized_programs, prefill_program.graph
+                    externalized_programs, exported_program, prefill_program.graph
                 ),
             )
     elif isinstance(model, torch.nn.Module):
