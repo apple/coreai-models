@@ -72,7 +72,7 @@ The tokenizer is the checkpoint's SentencePiece Unigram `tokenizer.json`. `swift
 
 ## Accuracy
 
-Parity with the `gliner2` package (2.2.0, PyTorch float32 on CPU) on 25 requests (36 tasks: single-label, multi-task, multi-label, questions, label descriptions, ordinal scales; 30 to 444 tokens, every function length). Token ids equal the package's on all 25 requests.
+Parity with the `gliner2` package (2.2.0, PyTorch float32 on CPU) on 25 requests (36 tasks: single-label, multi-task, multi-label, questions, label descriptions, ordinal scales; 30 to 444 tokens, every function length). Token ids equal the package's on all 25 requests. PyTorch rows run on the CPU; Core AI rows run the exported bundles through the Core AI Python runtime on a Mac, on the compute unit named in the row.
 
 | Runtime                                        | max \|Δ logit\| | max \|Δ p\| | Argmax agreement | Selections agreement |
 | ---------------------------------------------- | --------------- | ----------- | ---------------- | -------------------- |
@@ -81,6 +81,6 @@ Parity with the `gliner2` package (2.2.0, PyTorch float32 on CPU) on 25 requests
 | Core AI float32 bundle, CPU                    | 6.7e-6          | 1.2e-6      | 36/36            | 36/36                |
 | Core AI float16 bundle, GPU                    | 6.2e-3          | 2.1e-3      | 36/36            | 36/36                |
 | PyTorch iOS definition, float16 (CPU)          | 2.2e-2          | 3.5e-3      | 36/36            | 36/36                |
-| Core AI iOS bundle, Neural Engine (Mac, Swift) | —               | 8.3e-3      | 36/36            | 36/36                |
+| Core AI iOS bundle, Neural Engine              | 3.0e-2          | 8.3e-3      | 36/36            | 36/36                |
 
 [^1]: [Paper](https://arxiv.org/abs/2507.18546) · [GitHub](https://github.com/fastino-ai/GLiNER2) · [HuggingFace](https://huggingface.co/fastino/GLiNER2.5-Decide)
