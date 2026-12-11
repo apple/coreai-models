@@ -7,24 +7,74 @@ import Foundation
 
 /// An async counting semaphore.
 ///
-/// `drain` exists for stream teardown: a producer parked in `acquire` is suspended on a
-/// continuation, which cancellation alone would leave hanging.
+/// `acquire()` is cancellable: a task cancelled while parked in `acquire()`
+/// throws `CancellationError` promptly instead of hanging until `drain()` or
+/// `release()` resumes it. A cancelled caller always throws, even after
+/// `drain()`. `drain` exists for stream teardown: it resumes every parked caller
+/// and makes later `acquire` calls by tasks that aren't cancelled return immediately.
 actor AsyncPermits {
     private var available: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
     private var drained = false
+    private var nextID: UInt64 = 0
 
     init(_ count: Int) {
         self.available = max(1, count)
     }
 
-    func acquire() async {
+    /// Number of callers currently parked in `acquire()`. For tests only.
+    var waiterCount: Int {
+        waiters.count
+    }
+
+    /// Number of permits currently available. For tests only.
+    var availableCount: Int {
+        available
+    }
+
+    func acquire() async throws {
+        // Check before `drained` and before parking, so a cancelled task never
+        // takes a permit or slips past a drained semaphore. Teardown runs
+        // `drain()` and the producer's cancellation concurrently, and if
+        // `drain()` won, a cancelled producer would otherwise run to completion.
+        try Task.checkCancellation()
         if drained { return }
         if available > 0 {
             available -= 1
             return
         }
-        await withCheckedContinuation { waiters.append($0) }
+        let id = nextID
+        nextID &+= 1
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                } else if drained {
+                    cont.resume()
+                } else {
+                    waiters.append((id, cont))
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(id: id)
+            }
+        }
+
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
+        }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+
+        let waiter = waiters.remove(at: index)
+        waiter.cont.resume(throwing: CancellationError())
     }
 
     func release() {
@@ -32,7 +82,8 @@ actor AsyncPermits {
         if waiters.isEmpty {
             available += 1
         } else {
-            waiters.removeFirst().resume()
+            let waiter = waiters.removeFirst()
+            waiter.cont.resume()
         }
     }
 
@@ -41,7 +92,7 @@ actor AsyncPermits {
         drained = true
         let parked = waiters
         waiters.removeAll()
-        for waiter in parked { waiter.resume() }
+        for waiter in parked { waiter.cont.resume() }
     }
 }
 
@@ -74,7 +125,7 @@ private final class IteratorBox<Element: Sendable>: @unchecked Sendable {
 public func backpressuredStream<Element: Sendable>(
     depth: Int,
     produce:
-        @escaping @Sendable (_ yield: @Sendable @escaping (Element) async -> Void)
+        @escaping @Sendable (_ yield: @Sendable @escaping (Element) async throws -> Void)
         async throws -> Void
 ) -> AsyncThrowingStream<Element, Error> {
     let permits = AsyncPermits(depth)
@@ -83,7 +134,7 @@ public func backpressuredStream<Element: Sendable>(
     let task = Task {
         do {
             try await produce { element in
-                await permits.acquire()
+                try await permits.acquire()
                 continuation.yield(element)
             }
             continuation.finish()
