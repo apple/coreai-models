@@ -33,24 +33,29 @@ public struct MockTokenizer: Tokenizer, Sendable {
     /// the default first-UTF-8-byte behaviour (which collides for tokens sharing
     /// a leading character, e.g. `<eos>` and `<end_of_turn>`).
     public let vocab: [String: Int]
+    /// When true, `encode` prepends a BOS token (ID 1) unless
+    /// `addSpecialTokens` is false, like Gemma and Llama tokenizers do.
+    public let prependsBos: Bool
 
-    public init(vocab: [String: Int] = [:]) {
+    public init(vocab: [String: Int] = [:], prependsBos: Bool = false) {
         self.vocab = vocab
+        self.prependsBos = prependsBos
     }
 
-    public var bosToken: String? { nil }
-    public var bosTokenId: Int? { nil }
+    public var bosToken: String? { prependsBos ? "<bos>" : nil }
+    public var bosTokenId: Int? { prependsBos ? 1 : nil }
     public var eosToken: String? { "<eos>" }
     public var eosTokenId: Int? { 2 }
     public var unknownToken: String? { "<unk>" }
     public var unknownTokenId: Int? { 0 }
 
     public func encode(text: String) -> [Int] {
-        Array(text.utf8).map { Int($0) }
+        encode(text: text, addSpecialTokens: true)
     }
 
     public func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-        encode(text: text)
+        let bytes = Array(text.utf8).map { Int($0) }
+        return prependsBos && addSpecialTokens ? [1] + bytes : bytes
     }
 
     public func callAsFunction(_ text: String, addSpecialTokens: Bool) -> [Int] {
