@@ -29,19 +29,7 @@ class Attention(nn.Module):
         self.n_kv_heads = n_kv_heads = config.num_key_value_heads
         self.head_dim = head_dim = getattr(config, "head_dim", None) or dim // n_heads
 
-        # Use separate projections for GQA (n_heads != n_kv_heads) to work around
-        # a narrow lowering bug in the Core AI compiler. MHA uses fused QKV.
-        self.use_separate_qkv = n_heads != n_kv_heads
-        if self.use_separate_qkv:
-            self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
-            self.k_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
-            self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
-        else:
-            self.qkv_proj = nn.Linear(
-                dim,
-                n_heads * head_dim + n_kv_heads * head_dim + n_kv_heads * head_dim,
-                bias=False,
-            )
+        self.qkv_proj = nn.Linear(dim, (n_heads + 2 * n_kv_heads) * head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
         sliding_window = getattr(config, "sliding_window", None)
@@ -89,35 +77,16 @@ class Attention(nn.Module):
         torch._check_is_size(offset)
         rope_positions = position_ids.narrow(-1, offset, query_len)
 
-        if self.use_separate_qkv:
-            query = (
-                self.q_proj(x)
-                .reshape(batch_size, query_len, n_heads, self.head_dim)
-                .permute(0, 2, 1, 3)
-            )
-            key = (
-                self.k_proj(x)
-                .reshape(batch_size, query_len, n_kv_heads, self.head_dim)
-                .permute(0, 2, 1, 3)
-            )
-            value = (
-                self.v_proj(x)
-                .reshape(batch_size, query_len, n_kv_heads, self.head_dim)
-                .permute(0, 2, 1, 3)
-            )
-            query = self.rope(query, position_ids=rope_positions)
-            key = self.rope(key, position_ids=rope_positions)
-        else:
-            qkv = (
-                self.qkv_proj(x)
-                .reshape(batch_size, query_len, n_heads + 2 * n_kv_heads, self.head_dim)
-                .permute(0, 2, 1, 3)
-            )
-            query_key = qkv.narrow(1, 0, n_heads + n_kv_heads)
-            query_key = self.rope(query_key, position_ids=rope_positions)
-            query = query_key.narrow(1, 0, n_heads)
-            key = query_key.narrow(1, n_heads, n_kv_heads)
-            value = qkv.narrow(1, n_heads + n_kv_heads, n_kv_heads)
+        qkv = (
+            self.qkv_proj(x)
+            .reshape(batch_size, query_len, n_heads + 2 * n_kv_heads, self.head_dim)
+            .permute(0, 2, 1, 3)
+        )
+        query_key = qkv.narrow(1, 0, n_heads + n_kv_heads)
+        query_key = self.rope(query_key, position_ids=rope_positions)
+        query = query_key.narrow(1, 0, n_heads)
+        key = query_key.narrow(1, n_heads, n_kv_heads)
+        value = qkv.narrow(1, n_heads + n_kv_heads, n_kv_heads)
 
         if cache is not None:
             key, value = cache.update_and_fetch(
@@ -229,23 +198,8 @@ class Phi3ForCausalLM(BaseForCausalLM):
 
     @override
     def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:
-        is_gqa = self.config.num_attention_heads != self.config.num_key_value_heads
-        if is_gqa:
-            n_heads = self.config.num_attention_heads
-            n_kv_heads = self.config.num_key_value_heads
-            head_dim = getattr(self.config, "head_dim", None) or (
-                self.config.hidden_size // n_heads
-            )
-            q_size = n_heads * head_dim
-            k_size = n_kv_heads * head_dim
-            v_size = n_kv_heads * head_dim
-            for key in [k for k in list(state_dict.keys()) if "qkv_proj.weight" in k]:
-                qkv_weight = state_dict.pop(key)
-                prefix = key.replace("qkv_proj.weight", "")
-                q, k, v = qkv_weight.split([q_size, k_size, v_size], dim=0)
-                state_dict[prefix + "q_proj.weight"] = q
-                state_dict[prefix + "k_proj.weight"] = k
-                state_dict[prefix + "v_proj.weight"] = v
+        # Hugging Face's fused qkv_proj and gate_up_proj weights load as they are.
+        pass
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         super().load_state_dict(state_dict, strict=strict, assign=assign)
