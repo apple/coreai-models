@@ -12,6 +12,19 @@ import Testing
 /// Covers how `llm-runner` parses the raw-token options.
 @Suite("LLMRunner arguments")
 struct LLMRunnerArgumentTests {
+    @Test("--prefill-graph parses auto, on and off, defaults to auto, and rejects anything else")
+    func parsesPrefillGraph() throws {
+        #expect(try LLMRunner.parse(["--model", "bundle"]).prefillGraphPolicy == .auto)
+        for policy in PrefillGraphPolicy.allCases {
+            #expect(
+                try LLMRunner.parse(["--model", "bundle", "--prefill-graph", policy.rawValue]).prefillGraphPolicy
+                    == policy)
+        }
+        #expect(throws: (any Error).self) {
+            try LLMRunner.parse(["--model", "bundle", "--prefill-graph", "skip"])
+        }
+    }
+
     @Test("--raw-continuation names the ids to score beside --raw-tokens")
     func parsesRawContinuation() throws {
         let runner = try LLMRunner.parse([
@@ -113,6 +126,7 @@ struct LLMRunnerArgumentTests {
             (["--prompt", "q", "--top-p", "1.5"], "--top-p must be in (0, 1]"),
             (["--prompt", "q", "--warmup", "off"], "--warmup"),
             (["--prompt", "q", "--measure-peak-memory"], "memory measurement"),
+            (["--prompt", "q", "--prefill-graph", "off"], "--prefill-graph off"),
             ([], "requires --prompt or --prompt-file"),
             (["--prompt", "q", "--prompt-file", "q.txt"], "mutually exclusive"),
         ]
@@ -217,6 +231,7 @@ struct LLMRunnerArgumentTests {
             (["--prompt", "text", "--max-tokens", "0", "--top-k", "5"], "--top-k"),
             (["--prompt", "text", "--max-tokens", "0", "--temperature", "0.7"], "--temperature"),
             (["--prompt", "text", "--max-tokens", "0", "--inference-engine-variant", "ane"], "--inference-engine"),
+            (["--prompt", "text", "--max-tokens", "0", "--prefill-graph", "off"], "--prefill-graph off"),
         ]
         for (misuse, expected) in misuses {
             let runner = try LLMRunner.parse(scoring + misuse)

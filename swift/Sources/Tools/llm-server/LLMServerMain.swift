@@ -96,6 +96,13 @@ struct LLMServer: AsyncParsableCommand {
     @Option(name: .customLong("kv-cache-strategy"), help: "KV cache strategy: auto, growing, fixed_size")
     var kvCacheStrategy: KVCacheStrategy = .auto
 
+    @Option(
+        name: .customLong("prefill-graph"),
+        help:
+            "Load the 'prefill' graph: 'auto' (default, only if it fits the GPU working set), 'on' or 'off'."
+    )
+    var prefillGraphPolicy: PrefillGraphPolicy = .auto
+
     @Option(name: .customLong("kv-cache-initial-capacity"), help: "Initial KV cache capacity in tokens")
     var kvCacheInitialCapacity: Int?
 
@@ -208,6 +215,7 @@ struct LLMServer: AsyncParsableCommand {
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: resolvedChunkSize,
             prefillChunkThreshold: resolvedChunkThreshold,
+            prefillGraphPolicy: prefillGraphPolicy,
             tensorData: bundle.tensorData,
             prefixCacheBytes: prefixCache.memoryBytes(defaultMB: Self.defaultPrefixCacheMB),
             prefixCacheDiskBytes: prefixCache.diskBytes,

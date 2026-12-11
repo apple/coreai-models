@@ -41,6 +41,7 @@ public struct EngineFactory: Sendable {
         CLILogger.log("EngineFactory: Creating engine for \(parsedConfig.name)")
         CLILogger.log("  - variant: \(options.variant ?? "auto")")
         CLILogger.log("  - kvCacheStrategy: \(options.kvCacheStrategy.rawValue)")
+        CLILogger.log("  - prefillGraphPolicy: \(options.prefillGraphPolicy.rawValue)")
         if let size = options.kvCacheSize {
             CLILogger.log("  - kvCacheSize: \(size) (override)")
         }
@@ -243,6 +244,10 @@ public struct EngineFactory: Sendable {
             throw InferenceRuntimeError.invalidArgument("\(bundle.name) does not declare language.latent_reasoning")
         }
         try reasoning.requireSupportedDecoderInputs()
+        switch options.prefillGraphPolicy {
+        case .auto, .on: break
+        case .off: throw InferenceRuntimeError.invalidArgument("latent reasoning needs the prefill graph")
+        }
         if let variant = options.variant, variant != "auto", variant != "default" {
             throw InferenceRuntimeError.unsupportedEngineVariant(
                 "Variant '\(variant)' does not run latent-reasoning bundles, which run on the latent-reasoning engines")
@@ -496,6 +501,9 @@ public struct EngineOptions: Sendable {
     /// When set, takes precedence over model metadata and engine defaults.
     public var prefillChunkThreshold: Int?
 
+    /// Whether to load the asset's `prefill` function (see `PrefillGraphPolicy`).
+    public var prefillGraphPolicy: PrefillGraphPolicy
+
     /// Tensor data the bundle ships alongside the model, for weights too large to bake
     /// into the graph, keyed by the role name under `auxiliary_assets` in `metadata.json` (see
     /// ``TensorDataKey``). A role absent here is data the bundle does not ship.
@@ -562,6 +570,7 @@ public struct EngineOptions: Sendable {
     ///     Defaults to `nil`.
     ///   - prefillChunkSize: Tokens per prefill chunk, or `nil` to use model/engine default.
     ///   - prefillChunkThreshold: Minimum prompt tokens to trigger chunking, or `nil` for default.
+    ///   - prefillGraphPolicy: Whether to load the asset's `prefill` function. Defaults to `.auto`.
     ///   - tensorData: Tensor data URLs keyed by `auxiliary_assets` role. Defaults to empty.
     ///   - prefixCacheBytes: Bytes of earlier prompts' state to keep. Defaults to zero, off.
     ///   - prefixCacheDiskBytes: Bytes of disk the prefix cache may also use. Defaults to zero, off.
@@ -572,6 +581,7 @@ public struct EngineOptions: Sendable {
         kvCacheSize: Int? = nil,
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
+        prefillGraphPolicy: PrefillGraphPolicy = .auto,
         tensorData: [String: URL] = [:],
         prefixCacheBytes: Int = 0,
         prefixCacheDiskBytes: Int = 0,
@@ -582,6 +592,7 @@ public struct EngineOptions: Sendable {
         self.kvCacheSize = kvCacheSize
         self.prefillChunkSize = prefillChunkSize
         self.prefillChunkThreshold = prefillChunkThreshold
+        self.prefillGraphPolicy = prefillGraphPolicy
         self.tensorData = tensorData
         self.prefixCacheBytes = prefixCacheBytes
         self.prefixCacheDiskBytes = prefixCacheDiskBytes

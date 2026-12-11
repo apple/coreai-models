@@ -96,6 +96,7 @@ extension LLMRunner {
                 continuation != nil ? "--continuation" : nil,
                 maxTokensOption != nil ? "--max-tokens (the budget is --max-response-tokens)" : nil,
                 applyChatTemplate ? nil : "--apply-chat-template=false (the prompt always takes the bundle's format)",
+                prefillGraphPolicy == .off ? "--prefill-graph off (latent reasoning needs the prefill graph)" : nil,
             ].compactMap { $0 } + latentIgnoredOptions
         if !unsupported.isEmpty {
             return "latent reasoning cannot be combined with \(unsupported.joined(separator: ", ")); it decodes with "
@@ -152,6 +153,7 @@ extension LLMRunner {
                 jsonSchema != nil ? "--json-schema" : nil,
                 batchPrototypeRows != nil ? "--batch-prototype" : nil,
                 seed != nil ? "--seed" : nil,
+                prefillGraphPolicy == .off ? "--prefill-graph off (latent reasoning needs the prefill graph)" : nil,
             ].compactMap { $0 } + latentReasoningFlags + latentSamplingOptions + latentIgnoredOptions
         if !unsupported.isEmpty {
             return "\(unsupported.joined(separator: ", ")) cannot be combined with --save-logits or --print-logits "
@@ -194,6 +196,7 @@ extension LLMRunner {
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: chunkSize,
             prefillChunkThreshold: chunkThreshold,
+            prefillGraphPolicy: prefillGraphPolicy,
             tensorData: bundle.tensorData)
     }
 

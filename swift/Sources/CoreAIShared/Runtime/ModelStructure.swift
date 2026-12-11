@@ -121,6 +121,9 @@ public struct PreparedModel: Sendable {
     /// Detected model structure (chunked/static vs dynamic).
     public let structure: ModelStructure
 
+    /// The on-disk size of the asset's files, or nil if it can't be read.
+    public let weightBytes: Int?
+
     // MARK: - Cache Inspection
 
     /// Enumerates the Core AI model asset(s) reachable from `url`.
@@ -224,7 +227,8 @@ public struct PreparedModel: Sendable {
 
         return PreparedModel(
             model: model,
-            structure: structure
+            structure: structure,
+            weightBytes: url.recursiveFileSizeInBytes()
         )
     }
 

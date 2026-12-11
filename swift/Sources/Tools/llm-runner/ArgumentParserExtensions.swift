@@ -36,3 +36,5 @@ extension KVCacheStrategy: ExpressibleByArgument {
 }
 
 extension LogitsLength: ExpressibleByArgument {}
+
+extension PrefillGraphPolicy: ExpressibleByArgument {}

@@ -6,32 +6,34 @@
 import Foundation
 
 extension URL {
-    /// Recursively sums the on-disk byte size of the file or directory at this URL.
-    ///
-    /// For a single file this is its size; for a directory it is the sum of all
-    /// contained files' sizes (descending into subdirectories). This reflects
-    /// bytes on disk, not resident memory.
-    ///
-    /// - Returns: Total size in bytes, or `nil` if the path does not exist or
-    ///   its attributes cannot be read.
+    /// The on-disk byte size of the file or directory at this URL, summed over every file under it.
+    /// Symlinks are followed, and each file is counted once. Nil if the path can't be read.
     public func recursiveFileSizeInBytes() -> Int? {
-        let fm = FileManager.default
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDirectory) else { return nil }
+        var counted = Set<String>()
+        return resolvingSymlinksInPath().fileSizeInBytes(counted: &counted)
+    }
 
-        if !isDirectory.boolValue {
-            return (try? fm.attributesOfItem(atPath: path)[.size] as? Int) ?? nil
+    /// The size of this (symlink-resolved) path; `counted` holds the real paths already summed.
+    private func fileSizeInBytes(counted: inout Set<String>) -> Int? {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let values = try? resourceValues(forKeys: keys) else { return nil }
+        guard counted.insert(standardizedFileURL.path).inserted else { return 0 }
+        if values.isRegularFile == true {
+            return values.fileSize
         }
-
         guard
-            let enumerator = fm.enumerator(
-                at: self, includingPropertiesForKeys: [.fileSizeKey], options: [])
+            values.isDirectory == true,
+            let files = FileManager.default.enumerator(
+                at: self, includingPropertiesForKeys: Array(keys), options: [], errorHandler: nil)
         else { return nil }
-
         var total = 0
-        for case let fileURL as URL in enumerator {
-            if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                total += size
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: keys) else { continue }
+            if values.isSymbolicLink == true {
+                // A symlink: size its target.
+                total += file.resolvingSymlinksInPath().fileSizeInBytes(counted: &counted) ?? 0
+            } else if values.isRegularFile == true, counted.insert(file.standardizedFileURL.path).inserted {
+                total += values.fileSize ?? 0
             }
         }
         return total
