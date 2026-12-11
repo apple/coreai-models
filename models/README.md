@@ -298,11 +298,12 @@ add a `UtilityModel` row with `export_script="coreai.embedding.export"` to
 ```bash
 uv run coreai.decision.export --list-models
 uv run coreai.decision.export gliner2.5-decide                              # float16 (macOS)
+uv run coreai.decision.export gliner2.5-decide --platform iOS               # float16 (Neural Engine), writes exports/gliner2.5-decide-ios/
 ```
 
-The export writes a bundle directory `exports/<name>/` with `model.aimodel` (one function per token
-length), `tokenizer/` and `metadata.json`, which says how a host writes the tasks and the text as
-tokens and turns the logits into per-label probabilities
+The export writes a bundle directory `exports/<name>/`, or `exports/<name>-ios/` for iOS, with
+`model.aimodel` (one function per token length), `tokenizer/` and `metadata.json`, which says how
+a host writes the tasks and the text as tokens and turns the logits into per-label probabilities
 ([contract](../python/src/coreai_models/decision/contract.py)). Details are in the
 [GLiNER2.5-Decide](gliner2_5_decide) model card.
 

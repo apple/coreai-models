@@ -20,7 +20,8 @@ import torch.nn as nn
 class BidirectionalSDPA(nn.Module):
     """Per-head split/cat SDPA for iOS.
 
-    Chunks the query when ``query_seq > query_chunk_size``
+    Chunks the query when ``query_seq > query_chunk_size``. ``scale`` multiplies the scores
+    (default ``head_dim ** -0.5``); pass 1.0 when the query is already scaled.
     """
 
     def __init__(
@@ -28,13 +29,16 @@ class BidirectionalSDPA(nn.Module):
         num_heads: int,
         head_dim: int,
         query_chunk_size: int = 576,
+        scale: float | None = None,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.query_chunk_size = query_chunk_size
+        self.scaled = scale != 1.0
         # Scale as f16 buffer to avoid f32 constants in the graph.
-        self.register_buffer("_scale", torch.tensor(head_dim**-0.5, dtype=torch.float16))
+        value = head_dim**-0.5 if scale is None else scale
+        self.register_buffer("_scale", torch.tensor(value, dtype=torch.float16))
 
     def forward(
         self,
@@ -95,7 +99,9 @@ class BidirectionalSDPA(nn.Module):
             attn_score = attn_score.permute(0, 3, 1, 2)  # (B, key_seq, 1, query_seq)
             scores.append(attn_score)
 
-        full_scores = torch.cat(scores, dim=2) * scale
+        full_scores = torch.cat(scores, dim=2)
+        if self.scaled:
+            full_scores = full_scores * scale
 
         if attention_mask is not None:
             mask = attention_mask.permute(0, 3, 1, 2)

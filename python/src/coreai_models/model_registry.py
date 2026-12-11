@@ -897,8 +897,8 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "gliner2",
         "decision",
         "coreai.decision.export",
-        platforms=("macOS",),
-        notes="Caller-named tasks and labels; a probability per label in one forward pass.",
+        notes="Caller-named tasks and labels; a probability per label in one forward pass. "
+        "iOS: float16 Neural Engine build (--platform iOS).",
     ),
     # --- Classification ---
     UtilityModel(

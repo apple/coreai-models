@@ -10,7 +10,7 @@ from coreai_models.primitives.ios.embedding import (
     LoadEmbeddings,
 )
 from coreai_models.primitives.ios.gelu import GELUReauthored, gelu_ane
-from coreai_models.primitives.ios.layer_norm import LayerNormReauthored
+from coreai_models.primitives.ios.layer_norm import LayerNormReauthored, MaxAbsLayerNorm
 from coreai_models.primitives.ios.mlp import MLP
 from coreai_models.primitives.ios.quantization import (
     dequantize_per_tensor,
@@ -27,6 +27,7 @@ __all__ = [
     "KVCacheHandler",
     "LayerNormReauthored",
     "LoadEmbeddings",
+    "MaxAbsLayerNorm",
     "MLP",
     "RMSNorm",
     "RoPECache",
