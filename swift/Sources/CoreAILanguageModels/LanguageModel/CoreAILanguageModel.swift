@@ -396,6 +396,12 @@ public struct CoreAILanguageModel: LanguageModel {
                 }
             }
 
+            // Text held back because it ended in U+FFFD; it goes through the parsers before they flush.
+            for event in thinkParser.consume(textDecoder.flush()) {
+                if case .reasoning = event { reasoningTokenCount += 1 }
+                await dispatch(event: event, toolCallParser: &toolCallParser, channel: channel)
+            }
+
             // Flush parsers — drains any content held back waiting for a marker.
             // Without this, content right at the EOS boundary (or inside an
             // unclosed block) would be lost.

@@ -34,10 +34,7 @@ struct StreamingTextDecoder {
         // is final (a generated U+FFFD, a stray continuation byte), and the next token streams it.
         guard !Self.isIncomplete(text) else { return nil }
 
-        // Compare Unicode scalars, not Characters: a token can join the previous Character (the
-        // \n of a \r\n, a combining mark, a ZWJ sequence), and a Character diff then drops it.
-        let common = zip(text.unicodeScalars, windowText.unicodeScalars).prefix(while: { $0 == $1 }).count
-        let delta = String(String.UnicodeScalarView(text.unicodeScalars.dropFirst(common)))
+        let delta = Self.delta(from: windowText, to: text)
 
         // Keep the shortest suffix of the window that decodes to complete text. The whole window
         // just did, so the search always ends.
@@ -51,6 +48,23 @@ struct StreamingTextDecoder {
             }
         }
         return delta
+    }
+
+    /// The text held back since the last delta, as the full decode renders it. Call once after the
+    /// last token: a reply that ends in U+FFFD (generated, or a sequence cut off by the token limit)
+    /// is otherwise never streamed.
+    mutating func flush() -> String {
+        let delta = Self.delta(from: windowText, to: tokenizer.decode(tokens: window))
+        window = []
+        windowText = ""
+        return delta
+    }
+
+    /// Compares Unicode scalars, not Characters: a token can join the previous Character (the \n of
+    /// a \r\n, a combining mark, a ZWJ sequence), and a Character diff then drops it.
+    private static func delta(from old: String, to new: String) -> String {
+        let common = zip(new.unicodeScalars, old.unicodeScalars).prefix(while: { $0 == $1 }).count
+        return String(String.UnicodeScalarView(new.unicodeScalars.dropFirst(common)))
     }
 
     private static func isIncomplete(_ text: String) -> Bool {

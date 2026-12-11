@@ -171,6 +171,10 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
                 await channel.send(.response(action: .appendText(delta, tokenCount: 1)))
             }
         }
+        let tail = textDecoder.flush()
+        if !tail.isEmpty {
+            await channel.send(.response(action: .appendText(tail, tokenCount: 1)))
+        }
 
         await channel.send(
             .response(
