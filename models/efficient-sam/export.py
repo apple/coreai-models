@@ -6,8 +6,8 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "coreai-core==1.0.0b3",
-#     "coreai-torch==0.4.3",
+#     "coreai-core==1.0.0",
+#     "coreai-torch==0.4.4",
 #     "efficient-sam @ git+https://github.com/yformer/EfficientSAM.git",
 #     "torch<=2.11.0"
 # ]

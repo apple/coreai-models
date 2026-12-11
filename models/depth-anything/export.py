@@ -7,8 +7,8 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "addict",
-#     "coreai-core==1.0.0b3",
-#     "coreai-torch==0.4.3",
+#     "coreai-core==1.0.0",
+#     "coreai-torch==0.4.4",
 #     "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git",
 #     "scipy<1.15",
 # ]
