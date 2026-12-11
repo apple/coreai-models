@@ -3,8 +3,8 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-"""LLM bundle metadata_version contract: 0.3 (with max_batch_size) for batched bundles,
-0.2 for everything else."""
+"""LLM bundle metadata_version contract: 0.4 (with language.ngram_hash) for n-gram hash bundles,
+0.3 (with max_batch_size) for batched bundles, 0.2 for everything else."""
 
 import json
 import os
@@ -13,7 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from coreai_models._constants import METADATA_VERSION, METADATA_VERSION_BATCHED
+from coreai_models._constants import (
+    METADATA_VERSION,
+    METADATA_VERSION_BATCHED,
+    METADATA_VERSION_NGRAM_HASH,
+)
 from coreai_models.export import paths
 from coreai_models.export.bundle import _write_metadata, staged_bundle_dir
 from coreai_models.export.paths import default_export_dir, find_repo_root
@@ -41,6 +45,24 @@ def test_llm_writer_emits_0_3_when_batched(tmp_path: Path) -> None:
     _write_metadata(tmp_path, "org/model", cfg, "4bit", "model", max_batch_size=8)
     meta = json.loads((tmp_path / "metadata.json").read_text())
     assert meta["metadata_version"] == "0.3"
+
+
+@pytest.mark.parametrize("max_batch_size", [1, 8])
+def test_llm_writer_emits_0_4_with_ngram_hash(tmp_path: Path, max_batch_size: int) -> None:
+    """A bundle whose ``language`` has ``ngram_hash`` (Qwen4) stamps the 0.4 schema."""
+    cfg = SimpleNamespace(vocab_size=256, max_position_embeddings=4096)
+    extra = {"ngram_hash": {"n_heads": 2}}
+    _write_metadata(
+        tmp_path,
+        "org/model",
+        cfg,
+        "4bit",
+        "model",
+        max_batch_size=max_batch_size,
+        extra_language=extra,
+    )
+    meta = json.loads((tmp_path / "metadata.json").read_text())
+    assert meta["metadata_version"] == "0.4"
 
 
 def test_llm_writer_stamps_max_batch_size_when_batched(tmp_path: Path) -> None:
@@ -83,9 +105,10 @@ def test_llm_writer_rejects_extra_language_max_batch_size_when_single_sequence(
 
 
 def test_version_constants() -> None:
-    """The default schema is 0.2; batched LLM bundles use 0.3."""
+    """The default schema is 0.2; batched LLM bundles use 0.3; n-gram hash bundles 0.4."""
     assert METADATA_VERSION == "0.2"
     assert METADATA_VERSION_BATCHED == "0.3"
+    assert METADATA_VERSION_NGRAM_HASH == "0.4"
 
 
 def test_other_bundle_kinds_stay_on_0_2() -> None:

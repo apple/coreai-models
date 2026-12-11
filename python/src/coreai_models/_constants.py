@@ -34,9 +34,23 @@ DRAFT_STEP_FUNCTION_NAME = "draft_step"
 CONV_STATES_NAME = "convStates"
 RECURRENT_STATES_NAME = "recurrentStates"
 
+# Qwen4 n-gram PLE state: the dilated short-conv window.
+PLE_CONV_STATES_NAME = "pleConvStates"
+# Qwen4's n-gram hash runs in the runtime: the `(B, S, n_heads)` int32 per-head table row ids
+# input, and the metadata.json `language` field holds the hash constants the runtime computes
+# them from.
+NGRAM_IDS_INPUT_NAME = "ngram_ids"
+NGRAM_HASH_METADATA_KEY = "ngram_hash"
+# The metadata.json `language` fields that set the runtime's default prefill chunk size and the
+# prompt length above which it chunks (`LanguageConfig.prefillChunkSize` and
+# `prefillChunkThreshold`); a run's own `--chunk-size` / `--chunk-threshold` still win.
+PREFILL_CHUNK_SIZE_METADATA_KEY = "prefill_chunk_size"
+PREFILL_CHUNK_THRESHOLD_METADATA_KEY = "prefill_chunk_threshold"
 # Trace-time KV cache sequence length, to bound peak trace memory. At inference the
 # cache size is dynamic.
 TRACE_KV_CACHE_SEQ_LEN = 2048
+# The runtime's starting capacity (token rows) for a growing KV cache (`KVCacheStrategy.growing`).
+RUNTIME_KV_CACHE_INITIAL_CAPACITY = 256
 
 # Trace-time `input_ids` length and `position_ids` offset for export/quantization
 QUANT_TRACE_QUERY_LEN = 16
@@ -87,6 +101,8 @@ DEFAULT_DYNAMIC_MAX_BATCH_SIZE = 8
 METADATA_VERSION = "0.2"
 # Batched LLM bundles use 0.3 (adds the max_batch_size field).
 METADATA_VERSION_BATCHED = "0.3"
+# LLM bundles with a `language.ngram_hash` field use 0.4 (0.3 plus that field).
+METADATA_VERSION_NGRAM_HASH = "0.4"
 
 # Core AI GPU gathers from a single constant return wrong/zero rows for rows
 # starting at or past this element (apple/coreai-models#313). Tables this large are split.

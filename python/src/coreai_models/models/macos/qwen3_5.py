@@ -262,14 +262,16 @@ class GatedDeltaNet(nn.Module):
 
 
 class SparseMoeBlock(nn.Module):
-    def __init__(self, config) -> None:
+    def __init__(self, config, fuse_gate_up: bool = False) -> None:
         super().__init__()
         dim = config.hidden_size
         num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
 
         self.gate = nn.Linear(dim, num_experts, bias=False)
-        self.switch_mlp = SwitchGLU(dim, config.moe_intermediate_size, num_experts)
+        self.switch_mlp = SwitchGLU(
+            dim, config.moe_intermediate_size, num_experts, fuse_gate_up=fuse_gate_up
+        )
         self.shared_expert = MLP(dim, config.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
 

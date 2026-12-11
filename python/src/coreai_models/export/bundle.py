@@ -18,8 +18,20 @@ from typing import Any
 
 from transformers import AutoTokenizer
 
-from coreai_models._constants import METADATA_VERSION, METADATA_VERSION_BATCHED
-from coreai_models.hub import SNAPSHOT_PATTERNS, BackendName, resolve_local
+from coreai_models._constants import (
+    METADATA_VERSION,
+    METADATA_VERSION_BATCHED,
+    METADATA_VERSION_NGRAM_HASH,
+    NGRAM_HASH_METADATA_KEY,
+)
+from coreai_models.export.chat_template import make_chat_template_swift_safe
+from coreai_models.hub import (
+    SNAPSHOT_PATTERNS,
+    BackendName,
+    get_backend,
+    resolve_download_id,
+    resolve_local,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +111,7 @@ def bundle_llm_asset(
     compression: str,
     name: str,
     tokenizer_model_id: str | None = None,
+    tokenizer_subfolder: str | None = None,
     drafter_name: str | None = None,
     speculative_config: dict[str, Any] | None = None,
     max_batch_size: int = 1,
@@ -116,6 +129,7 @@ def bundle_llm_asset(
         tokenizer_model_id: HF model ID to download the tokenizer from.
             Defaults to *hf_model_id* when ``None``.  Useful for drafters
             whose checkpoint has no tokenizer (they share the target's).
+        tokenizer_subfolder: Subfolder of the tokenizer repo to load the tokenizer from.
         drafter_name: Base name of the drafter ``.aimodel`` inside the bundle.
             When ``None``, no drafter is included.
         speculative_config: Runtime config for speculative decoding (e.g.
@@ -128,7 +142,9 @@ def bundle_llm_asset(
             (``ModelEntry.language_metadata``); may not replace a standard field.
     """
     tok_id = tokenizer_model_id or hf_model_id
-    _write_tokenizer(bundle_path / "tokenizer", tok_id, backend=backend)
+    write_tokenizer(
+        bundle_path / "tokenizer", tok_id, backend=backend, subfolder=tokenizer_subfolder
+    )
     _write_metadata(
         bundle_path,
         hf_model_id,
@@ -142,11 +158,29 @@ def bundle_llm_asset(
     )
 
 
-def _write_tokenizer(dest: Path, hf_model_id: str, backend: BackendName = "huggingface") -> None:
-    logger.info(f"Saving tokenizer from {hf_model_id}...")
-    tokenizer = AutoTokenizer.from_pretrained(
-        resolve_local(hf_model_id, backend, SNAPSHOT_PATTERNS)
-    )
+def write_tokenizer(
+    dest: Path,
+    hf_model_id: str,
+    backend: BackendName = "huggingface",
+    subfolder: str | None = None,
+) -> None:
+    if subfolder is None:
+        logger.info(f"Saving tokenizer from {hf_model_id}...")
+        source = resolve_local(hf_model_id, backend, SNAPSHOT_PATTERNS)
+    else:
+        # Load the subfolder by path: `from_pretrained(..., subfolder=)` also looks for a
+        # config.json inside it, which a tokenizer-only folder does not have.
+        logger.info(f"Saving tokenizer from {hf_model_id}/{subfolder}...")
+        root = Path(hf_model_id)
+        if not root.is_dir():
+            root = Path(
+                get_backend(backend).snapshot(
+                    resolve_download_id(hf_model_id, backend), allow_patterns=[f"{subfolder}/*"]
+                )
+            )
+        source = str(root / subfolder)
+    tokenizer = AutoTokenizer.from_pretrained(source)
+    make_chat_template_swift_safe(tokenizer)
     tokenizer.save_pretrained(str(dest))
 
 
@@ -161,6 +195,13 @@ _STANDARD_LANGUAGE_KEYS = frozenset(
         "max_batch_size",
     }
 )
+
+
+def _llm_metadata_version(language: dict[str, Any], is_batched: bool) -> str:
+    """The oldest schema version that has every field of this bundle's ``language``."""
+    if NGRAM_HASH_METADATA_KEY in language:
+        return METADATA_VERSION_NGRAM_HASH
+    return METADATA_VERSION_BATCHED if is_batched else METADATA_VERSION
 
 
 def _write_metadata(
@@ -194,7 +235,7 @@ def _write_metadata(
         language.update(extra_language)
 
     metadata: dict[str, Any] = {
-        "metadata_version": METADATA_VERSION_BATCHED if is_batched else METADATA_VERSION,
+        "metadata_version": _llm_metadata_version(language, is_batched),
         "kind": "llm",
         "name": name,
         "assets": assets,
