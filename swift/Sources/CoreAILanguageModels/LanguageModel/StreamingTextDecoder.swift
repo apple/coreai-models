@@ -23,14 +23,15 @@ struct StreamingTextDecoder {
         self.tokenizer = tokenizer
     }
 
-    /// The text that `token` adds, or `nil` while it leaves an incomplete UTF-8 sequence that a
-    /// later token completes.
+    /// The text that `token` adds, or `nil` while the decode ends in U+FFFD, which an incomplete
+    /// UTF-8 sequence that a later token completes decodes to.
     mutating func append(_ token: Int32) -> String? {
         window.append(Int(token))
         let text = tokenizer.decode(tokens: window)
-        // Check the whole decode, not only the new text: some tokenizers emit one U+FFFD per decode
-        // of an incomplete sequence rather than one per byte, so two partial tokens in a row can
-        // decode to the same text and leave no new text to check.
+        // Check the end of the whole decode, not only the new text: some tokenizers emit one U+FFFD
+        // per decode of an incomplete sequence rather than one per byte, so two partial tokens in a
+        // row can decode to the same text and leave no new text to check. A U+FFFD before the end
+        // is final (a generated U+FFFD, a stray continuation byte), and the next token streams it.
         guard !Self.isIncomplete(text) else { return nil }
 
         // Compare Unicode scalars, not Characters: a token can join the previous Character (the
@@ -53,6 +54,6 @@ struct StreamingTextDecoder {
     }
 
     private static func isIncomplete(_ text: String) -> Bool {
-        text.unicodeScalars.contains("\u{FFFD}")
+        text.unicodeScalars.last == "\u{FFFD}"
     }
 }

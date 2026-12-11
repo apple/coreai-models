@@ -52,6 +52,20 @@ struct StreamingTextDecoderTests {
         #expect(decoder.append(Int32(bytes.last!)) == "\u{1F600}")
     }
 
+    @Test("A generated U+FFFD does not stop the stream")
+    func generatedReplacementCharacter() {
+        #expect(streamed("a \u{FFFD} b \u{1F600} c") == "a \u{FFFD} b \u{1F600} c")
+    }
+
+    @Test("Text after a stray continuation byte keeps streaming")
+    func strayContinuationByte() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let tokens = Array("a".utf8) + [0x80] + Array(" b \u{1F600} c".utf8)
+        let deltas = tokens.compactMap { decoder.append(Int32($0)) }
+        #expect(deltas.joined() == tokenizer.decode(tokens: tokens.map(Int.init)))
+        #expect(deltas.last == "c")
+    }
+
     @Test("The \\n of a \\r\\n split across two tokens is streamed")
     func keepsNewlineAfterCarriageReturn() {
         var decoder = StreamingTextDecoder(tokenizer: tokenizer)
