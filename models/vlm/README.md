@@ -1,9 +1,8 @@
 # Vision-Language Models (VLMs)
 
 Export recipes for vision-language models, exposed through the
-`coreai.vlm.export` CLI. The model definitions live in
-[`python/src/coreai_models/vlm/export.py`](../../python/src/coreai_models/vlm/export.py);
-supported models are registered in its `SUPPORTED_MODELS` table.
+`coreai.vlm.export` CLI. The export recipes are registered in
+[`python/src/coreai_models/vlm/export.py`](../../python/src/coreai_models/vlm/export.py) in its `SUPPORTED_MODELS` table.
 
 ## Supported models
 
@@ -11,6 +10,8 @@ supported models are registered in its `SUPPORTED_MODELS` table.
 |------------|---------------------------|------------------------------------------|
 | `qwen3-vl` | `Qwen/Qwen3-VL-2B-Instruct` | 448×448 vision encoder, f16 text decoder |
 | `muse-glimmer-vl` | `meta-models/Muse-Glimmer-30B` | ViT-G/14 vision encoder, f16 text decoder |
+| [`paddleocr-vl-1.6`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.6` | Document region recognition |
+| [`paddleocr-vl-1.8`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.8` | Document region recognition |
 
 ## Exporting
 
@@ -29,7 +30,9 @@ Options:
 
 ## Bundle layout
 
-The export produces a `<name>/` directory (`metadata.json` `kind=vlm`)
+PaddleOCR uses a [region recognition bundle](../paddleocr_vl/README.md). Qwen3-VL and Muse Glimmer use the following standard bundle.
+
+The standard export produces a `<name>/` directory (`metadata.json` `kind=vlm`)
 with asset roles consumed by the Swift runner's `ModelBundle`:
 
 | Asset       | File             | Role                                            |
@@ -41,7 +44,7 @@ with asset roles consumed by the Swift runner's `ModelBundle`:
 
 ## Adding a model
 
-Add a `VLMSpec(...)` entry to `SUPPORTED_MODELS` in
+For a standard bundle, add a `VLMSpec(...)` entry to `SUPPORTED_MODELS` in
 [`vlm/export.py`](../../python/src/coreai_models/vlm/export.py) with the
 HuggingFace ID, output name, image token id, and vision geometry (resolution,
 patch/merge sizes, normalization stats). Models whose text decoder needs a
@@ -50,7 +53,7 @@ new architecture also require a class registered in
 
 ## Image preprocessing
 
-The vision encoder expects a fixed-size square input. How an arbitrary image
+The standard bundle’s vision encoder expects a fixed-size square input. How an arbitrary image
 reaches that square is controlled by `image_strategy` in `metadata.json`:
 
 | Strategy      | Behavior                                 | Use when                             |

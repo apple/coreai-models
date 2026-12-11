@@ -343,6 +343,7 @@ uv run models/<name>/export.py --include-debug-info   # embed debug information 
 
 ### Vision-Language Models (VLMs)
 
+- [PaddleOCR-VL-1.6 and 1.8](paddleocr_vl)
 - [Qwen3-VL](vlm)
 
 ### Vision Models
@@ -350,6 +351,8 @@ uv run models/<name>/export.py --include-debug-info   # embed debug information 
 - [Depth Anything v3](depth-anything)
 - [EDSR](edsr)
 - [EfficientSAM](efficient-sam)
+- [PP-DocLayoutV3](pp_doclayout_v3)
+- [PP-DocLayoutV4](pp_doclayout_v4)
 - [PVT v2](pvt)
 - [SAM 3](sam3)
 - [SAM 3 Video](sam3_video)
