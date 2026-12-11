@@ -224,4 +224,44 @@ struct BackpressuredStreamTests {
         #expect(await progress.finished)
         #expect(await progress.produced < 10)
     }
+
+    @Test("A cancelled producer that never checks cancellation still stops at yield")
+    func cancelledProducerWithoutCancellationChecksStopsAtYield() async throws {
+        // Mirrors the VideoSegmenter flush loop: the producer never calls
+        // Task.checkCancellation() itself, so only the throwing yield can stop it.
+        // Teardown cancels the producer task and drains the semaphore
+        // concurrently; if drain() wins that race, the old code let the producer
+        // run to completion. Run several trials so the race is exercised both ways.
+        for _ in 0..<20 {
+            let progress = Progress()
+            var stream: AsyncThrowingStream<Int, Error>? = backpressuredStream(depth: 1) { yield in
+                do {
+                    for value in 0..<10 {
+                        await progress.record()
+                        try await yield(value)
+                    }
+                } catch {
+                    await progress.finish()
+                    throw error
+                }
+            }
+            // A slow consumer, so the fast producer parks on its second yield.
+            let consumer = Task<Void, Error> { [stream] in
+                for try await _ in stream! {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            }
+            await waitForProduced(progress, count: 2)
+            consumer.cancel()
+            stream = nil
+            await #expect(throws: CancellationError.self) {
+                try await consumer.value
+            }
+
+            // The producer unwound instead of running to completion.
+            await waitForFinished(progress)
+            #expect(await progress.finished)
+            #expect(await progress.produced < 10)
+        }
+    }
 }

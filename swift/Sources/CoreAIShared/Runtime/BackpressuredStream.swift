@@ -9,9 +9,9 @@ import Foundation
 ///
 /// `acquire()` is cancellable: a task cancelled while parked in `acquire()`
 /// throws `CancellationError` promptly instead of hanging until `drain()` or
-/// `release()` resumes it. `drain` exists for stream teardown — it resumes
-/// every parked caller and makes later `acquire` calls return immediately —
-/// but cancellation no longer depends on it.
+/// `release()` resumes it. A cancelled caller always throws, even after
+/// `drain()`. `drain` exists for stream teardown: it resumes every parked caller
+/// and makes later `acquire` calls by tasks that aren't cancelled return immediately.
 actor AsyncPermits {
     private var available: Int
     private var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
@@ -33,10 +33,12 @@ actor AsyncPermits {
     }
 
     func acquire() async throws {
-        if drained { return }
-        // Check before parking so an already-cancelled task never parks
-        // or takes a permit.
+        // Check before `drained` and before parking, so a cancelled task never
+        // takes a permit or slips past a drained semaphore. Teardown runs
+        // `drain()` and the producer's cancellation concurrently, and if
+        // `drain()` won, a cancelled producer would otherwise run to completion.
         try Task.checkCancellation()
+        if drained { return }
         if available > 0 {
             available -= 1
             return
@@ -60,14 +62,14 @@ actor AsyncPermits {
             }
         }
 
-        if Task.isCancelled && !drained {
+        if Task.isCancelled {
             release()
             throw CancellationError()
         }
     }
 
     private func cancelWaiter(id: UInt64) {
-        guard let index = waiters.firstIndex(where: { $0.id == id}) else {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
             return
         }
 
@@ -123,7 +125,7 @@ private final class IteratorBox<Element: Sendable>: @unchecked Sendable {
 public func backpressuredStream<Element: Sendable>(
     depth: Int,
     produce:
-        @escaping @Sendable (_ yield: @Sendable @escaping (Element) async  throws -> Void)
+        @escaping @Sendable (_ yield: @Sendable @escaping (Element) async throws -> Void)
         async throws -> Void
 ) -> AsyncThrowingStream<Element, Error> {
     let permits = AsyncPermits(depth)
