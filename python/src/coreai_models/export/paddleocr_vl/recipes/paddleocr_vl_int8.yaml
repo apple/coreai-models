@@ -1,0 +1,23 @@
+quantization_config:
+  execution_mode: eager
+  global_config: null
+  module_type_configs:
+    torch.nn.modules.linear.Linear: &weight_only
+      op_input_spec: {"*": null}
+      op_output_spec: {"*": null}
+      op_state_spec:
+        weight:
+          dtype: int8
+          qscheme: symmetric_with_clipping
+          granularity:
+            type: per_block
+            block_size: 32
+    torch.nn.modules.sparse.Embedding: *weight_only
+
+kmeans_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 8
+        granularity:
+          type: per_tensor
