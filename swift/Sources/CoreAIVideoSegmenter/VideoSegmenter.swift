@@ -239,7 +239,7 @@ public final class VideoSegmenter: ResourceManaging {
         prompts: [String],
         maxFrames: Int?,
         overrides: VideoSegmentationParameters?,
-        emit: (VideoSegmentationFrame) async -> Void
+        emit: (VideoSegmentationFrame) async throws -> Void
     ) async throws {
         guard !prompts.isEmpty else { throw VideoSegmentationError.noPrompts }
         try await loadResources()
@@ -303,13 +303,13 @@ public final class VideoSegmenter: ResourceManaging {
             let elapsed = ContinuousClock.now - started
 
             guard parameters.hotstartEnabled else {
-                await emit(finish(raw, image, elapsed))
+                try await emit(finish(raw, image, elapsed))
                 return
             }
             buffer.append((raw, image, elapsed))
             if buffer.count >= parameters.hotstartDelay {
                 let (oldest, oldestImage, oldestElapsed) = buffer.removeFirst()
-                await emit(finish(oldest, oldestImage, oldestElapsed))
+                try await emit(finish(oldest, oldestImage, oldestElapsed))
             }
         }
 
@@ -339,7 +339,7 @@ public final class VideoSegmenter: ResourceManaging {
         // Flush whatever the delay is still holding. Postprocessed last, so a track dropped
         // at the very end is hidden in the buffered frames too.
         for (raw, image, elapsed) in buffer {
-            await emit(finish(raw, image, elapsed))
+            try await emit(finish(raw, image, elapsed))
         }
         lastRunTimings = processor.timings
     }
