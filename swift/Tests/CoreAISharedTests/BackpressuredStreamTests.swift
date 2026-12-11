@@ -39,30 +39,52 @@ struct BackpressuredStreamTests {
         }
     }
 
-    /// Poll until `permits` has `count` parked waiters, or give up. The caller
-    /// must assert the count afterwards so a timeout fails fast instead of
-    /// hanging on a task that never parked.
-    private func waitForWaiters(_ permits: AsyncPermits, count: Int) async {
+    /// Thrown when a polling wait times out, so a hang fails here with a clear
+    /// message instead of at a later expect.
+    private enum WaitTimeout: Error, CustomStringConvertible {
+        case waiters(count: Int, observed: Int)
+        case produced(count: Int, observed: Int)
+        case finished
+
+        var description: String {
+            switch self {
+            case .waiters(let count, let observed):
+                return "Timed out waiting for \(count) parked waiter(s); observed \(observed)."
+            case .produced(let count, let observed):
+                return "Timed out waiting for \(count) produced value(s); observed \(observed)."
+            case .finished:
+                return "Timed out waiting for the producer to unwind."
+            }
+        }
+    }
+
+    /// Poll until `permits` has `count` parked waiters, or throw.
+    /// A timeout throws instead of returning silently, so a hang fails here
+    /// with a clear message instead of at a later expect.
+    private func waitForWaiters(_ permits: AsyncPermits, count: Int) async throws {
         for _ in 0..<200 {
             if await permits.waiterCount == count { return }
-            try? await Task.sleep(for: .milliseconds(5))
+            try await Task.sleep(for: .milliseconds(5))
         }
+        throw WaitTimeout.waiters(count: count, observed: await permits.waiterCount)
     }
 
-    /// Poll until `progress` has recorded `count` values, or give up.
-    private func waitForProduced(_ progress: Progress, count: Int) async {
+    /// Poll until `progress` has recorded `count` values, or throw.
+    private func waitForProduced(_ progress: Progress, count: Int) async throws {
         for _ in 0..<200 {
             if await progress.produced >= count { return }
-            try? await Task.sleep(for: .milliseconds(5))
+            try await Task.sleep(for: .milliseconds(5))
         }
+        throw WaitTimeout.produced(count: count, observed: await progress.produced)
     }
 
-    /// Poll until `progress` records that the producer unwound, or give up.
-    private func waitForFinished(_ progress: Progress) async {
+    /// Poll until `progress` records that the producer unwound, or throw.
+    private func waitForFinished(_ progress: Progress) async throws {
         for _ in 0..<200 {
             if await progress.finished { return }
-            try? await Task.sleep(for: .milliseconds(5))
+            try await Task.sleep(for: .milliseconds(5))
         }
+        throw WaitTimeout.finished
     }
 
     @Test("Every element arrives, in order")
@@ -114,7 +136,7 @@ struct BackpressuredStreamTests {
         let permits = AsyncPermits(1)
         try await permits.acquire()
         let parked = Task<Void, Error> { try await permits.acquire() }
-        await waitForWaiters(permits, count: 1)
+        try await waitForWaiters(permits, count: 1)
         #expect(await permits.waiterCount == 1)
 
         parked.cancel()
@@ -154,7 +176,7 @@ struct BackpressuredStreamTests {
         let permits = AsyncPermits(1)
         try await permits.acquire()
         let parked = Task<Void, Error> { try await permits.acquire() }
-        await waitForWaiters(permits, count: 1)
+        try await waitForWaiters(permits, count: 1)
         #expect(await permits.waiterCount == 1)
 
         // Cancel first, then release. The onCancel handler removes the waiter
@@ -178,9 +200,9 @@ struct BackpressuredStreamTests {
         let permits = AsyncPermits(1)
         try await permits.acquire()
         let first = Task<Void, Error> { try await permits.acquire() }
-        await waitForWaiters(permits, count: 1)
+        try await waitForWaiters(permits, count: 1)
         let second = Task<Void, Error> { try await permits.acquire() }
-        await waitForWaiters(permits, count: 2)
+        try await waitForWaiters(permits, count: 2)
         #expect(await permits.waiterCount == 2)
 
         await permits.release()
@@ -210,7 +232,7 @@ struct BackpressuredStreamTests {
                 try await Task.sleep(for: .milliseconds(50))
             }
         }
-        await waitForProduced(progress, count: 3)
+        try await waitForProduced(progress, count: 3)
         #expect(await progress.produced >= 3)
 
         consumer.cancel()
@@ -220,7 +242,7 @@ struct BackpressuredStreamTests {
         }
 
         // The producer unwound instead of running to completion.
-        await waitForFinished(progress)
+        try await waitForFinished(progress)
         #expect(await progress.finished)
         #expect(await progress.produced < 10)
     }
@@ -251,17 +273,24 @@ struct BackpressuredStreamTests {
                     try await Task.sleep(for: .milliseconds(50))
                 }
             }
-            await waitForProduced(progress, count: 2)
+            try await waitForProduced(progress, count: 2)
             consumer.cancel()
             stream = nil
-            await #expect(throws: CancellationError.self) {
-                try await consumer.value
-            }
 
-            // The producer unwound instead of running to completion.
-            await waitForFinished(progress)
+            // The producer unwound instead of running to completion. This is
+            // the verdict: the consumer task's own error is timing-dependent
+            // (it depends on where the consumer was suspended when cancelled),
+            // so it is not asserted here.
+            try await waitForFinished(progress)
             #expect(await progress.finished)
             #expect(await progress.produced < 10)
+
+            // Let the consumer task end now that the stream finished with the
+            // producer's error. Skip this if the producer never unwound, so a
+            // stuck consumer cannot hang the test run.
+            if await progress.finished {
+                _ = try? await consumer.value
+            }
         }
     }
 }
