@@ -18,7 +18,7 @@ struct StreamingTextDecoderTests {
     /// Feeds `text` one byte-token at a time and joins the deltas.
     private func streamed(_ text: String) -> String {
         var decoder = StreamingTextDecoder(tokenizer: tokenizer)
-        return tokenizer.encode(text: text).compactMap { decoder.append(Int32($0)) }.joined()
+        return tokenizer.encode(text: text).compactMap { decoder.append(Int32($0)) }.joined() + decoder.flush()
     }
 
     @Test(
@@ -55,6 +55,29 @@ struct StreamingTextDecoderTests {
     @Test("A generated U+FFFD does not stop the stream")
     func generatedReplacementCharacter() {
         #expect(streamed("a \u{FFFD} b \u{1F600} c") == "a \u{FFFD} b \u{1F600} c")
+    }
+
+    @Test("A reply that ends in U+FFFD is streamed by flush")
+    func flushesTrailingReplacementCharacter() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let deltas = tokenizer.encode(text: "end \u{FFFD}").compactMap { decoder.append(Int32($0)) }
+        #expect(deltas.joined() == "end ")
+        #expect(decoder.flush() == "\u{FFFD}")
+    }
+
+    @Test("Flush returns nothing when no text is held back")
+    func flushAfterCompleteText() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        _ = tokenizer.encode(text: "a \u{1F600}").compactMap { decoder.append(Int32($0)) }
+        #expect(decoder.flush() == "")
+    }
+
+    @Test("A sequence cut off at the token limit is flushed as the full decode renders it")
+    func flushesCutOffSequence() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let tokens = Array("hi ".utf8) + Array("\u{1F600}".utf8).prefix(2)
+        let deltas = tokens.compactMap { decoder.append(Int32($0)) }
+        #expect(deltas.joined() + decoder.flush() == tokenizer.decode(tokens: tokens.map(Int.init)))
     }
 
     @Test("Text after a stray continuation byte keeps streaming")
