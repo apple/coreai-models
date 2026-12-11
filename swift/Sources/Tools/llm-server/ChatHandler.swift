@@ -975,19 +975,31 @@ func streamErrorFrame(_ error: any Error) -> String {
 }
 
 private func buildStopSequences(from request: ChatCompletionRequest, state: ServerState) -> StopSequences {
+    buildStopSequences(
+        stop: request.stop,
+        tokenizer: state.tokenizer,
+        additionalEosTokenIds: state.config.additionalEosTokenIds
+    )
+}
+
+/// Encodes the request's `stop` strings without special tokens, as llm-runner does: with them,
+/// a tokenizer that adds a BOS puts it in front of every stop sequence, and the stop never matches.
+func buildStopSequences(
+    stop: [String]?,
+    tokenizer: any Tokenizer,
+    additionalEosTokenIds: Set<Int32>
+) -> StopSequences {
     var additionalSequences: [[Int32]] = []
-    if let stop = request.stop {
-        for s in stop {
-            let tokens = state.tokenizer.encode(text: s).map { Int32($0) }
-            if !tokens.isEmpty {
-                additionalSequences.append(tokens)
-            }
+    for s in stop ?? [] {
+        let tokens = tokenizer.encode(text: s, addSpecialTokens: false).map { Int32($0) }
+        if !tokens.isEmpty {
+            additionalSequences.append(tokens)
         }
     }
     return StopSequences(
-        for: state.tokenizer,
+        for: tokenizer,
         additionalSequences: additionalSequences,
-        additionalEosTokenIds: state.config.additionalEosTokenIds
+        additionalEosTokenIds: additionalEosTokenIds
     )
 }
 
