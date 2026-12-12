@@ -376,6 +376,43 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct"
         ),
     ),
+    "PaddlePaddle/PaddleOCR-VL-1.6": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PaddleOCR-VL-1.6 is a 0.9B-parameter vision-language model that recognizes "
+            "text, tables, formulas and charts in document regions. "
+            "Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6"
+        ),
+    ),
+    "PaddlePaddle/PaddleOCR-VL-1.8": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PaddleOCR-VL-1.8 is a 0.9B-parameter vision-language model that recognizes "
+            "text, tables, formulas and charts in document regions, with the 1.6 "
+            "architecture and updated weights. "
+            "Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8"
+        ),
+    ),
+    # ---- Document layout ----
+    "PaddlePaddle/PP-DocLayoutV3_safetensors": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PP-DocLayoutV3 detects document layout regions and their reading order. "
+            "Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors"
+        ),
+    ),
+    "PaddlePaddle/PP-DocLayoutV4_safetensors": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PP-DocLayoutV4 detects document layout regions as quadrilaterals, with "
+            "their reading order. "
+            "Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors"
+        ),
+    ),
     # ---- Diffusion ----
     "black-forest-labs/FLUX.2-klein-4B": AIModelMetadataFields(
         author="Black Forest Labs",

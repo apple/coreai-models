@@ -822,6 +822,25 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "detection",
         "models/yolo/export.py",
     ),
+    UtilityModel(
+        "pp-doclayout-v3",
+        "PaddlePaddle/PP-DocLayoutV3_safetensors",
+        "pp-doclayout",
+        "detection",
+        "models/pp_doclayout_v3/export.py",
+        notes="Document layout regions and reading order for PaddleOCR-VL 1.6.",
+    ),
+    UtilityModel(
+        "pp-doclayout-v4",
+        "PaddlePaddle/PP-DocLayoutV4_safetensors",
+        "pp-doclayout",
+        "detection",
+        "models/pp_doclayout_v4/export.py",
+        notes=(
+            "Quadrilateral layout regions and reading order for PaddleOCR-VL 1.8. "
+            "Pins transformers 5.27.0 in its script; pass --cpu-only for CPU inference."
+        ),
+    ),
     # --- Segmentation ---
     UtilityModel(
         "efficient-sam-vitt",
