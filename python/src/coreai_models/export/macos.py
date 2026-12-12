@@ -17,9 +17,14 @@ set, so the one trace is staged twice instead, the second time with its non-stat
 outputs trimmed off, which leaves the LM head dead.
 """
 
+import contextlib
 import copy
 import dataclasses
+import hashlib
+import json
 import logging
+from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
 import coreai_torch
@@ -41,6 +46,7 @@ from coreai_models.export.mlir_ops import (
     register_custom_torch_lowering,
     remove_functionalization,
 )
+from coreai_models.export.phases import log_export_phase
 from coreai_models.models.base import BaseForCausalLM, TraceSpec
 
 logger = logging.getLogger(__name__)
@@ -68,10 +74,12 @@ def _build_reference_inputs(
     """
     # Trace at the minimum valid batch for a dynamic batch dim; else single-batch.
     trace_batch = _DYNAMIC_BATCH_TRACE_SIZE if dynamic_max_batch_size is not None else 1
-    # The trace cache length only bounds peak memory, so cap it at the context it serves.
+    # The trace cache length bounds peak memory and is the caches' smallest exported length; cap
+    # it at the context it serves.
+    trace_seq_len = getattr(model, "trace_kv_cache_seq_len", TRACE_KV_CACHE_SEQ_LEN)
     spec = TraceSpec(
         max_context_length=max_context_length,
-        cache_seq_len=min(TRACE_KV_CACHE_SEQ_LEN, max_context_length),
+        cache_seq_len=min(trace_seq_len, max_context_length),
         batch_size=trace_batch,
         max_batch_size=dynamic_max_batch_size,
     )
@@ -208,6 +216,183 @@ def _rename_for_second_entrypoint(externalized_programs: list, graph: torch.fx.G
     ]
 
 
+#: Sentinel for "this class had no own ``from_unpacked`` before the memo patched it".
+_ABSENT = object()
+
+#: coreai_torch versions the packing memo was checked against. Other versions run unpatched.
+_PACKING_MEMO_TESTED_VERSIONS = frozenset({"0.4.3"})
+
+#: Names the weight digest's scheme, so a reader of the JSON knows what it covers.
+WEIGHT_DIGEST_SCHEME = (
+    "sha256 of state_dict then constants per entrypoint; packed .elem for sub-byte"
+)
+
+
+@contextlib.contextmanager
+def packed_constant_memo(required: bool = False) -> Iterator[dict]:
+    """Pack each sub-byte constant once per export, however many entrypoints use it.
+
+    ``coreai_torch`` packs a sub-byte constant (a palette index, a quantized weight or a mask)
+    each time an entrypoint is staged. With a ``prefill`` entrypoint beside ``main`` that is two
+    packed copies of every weight: about 0.8 times the asset's size more at the conversion's peak,
+    as measured on a synthetic weight. Within this context, ``UintxTensor.from_unpacked`` and
+    ``IntxTensor.from_unpacked`` return the packed tensor they made for the same unpacked buffer
+    (same storage, offset, shape, stride, dtype and bit width) the first time, so both
+    entrypoints share one. The serializer already merged equal blobs, so the file is unchanged.
+
+    The memo holds a reference to each unpacked buffer, so its address cannot be reused while
+    the memo lives. On exit the patch is removed and the memo is cleared.
+
+    A tensor that is already sub-byte (a second pass over a state dict that the first pass
+    packed) is packed as before, without the memo: it has no storage to key on.
+
+    Only ``coreai_torch`` versions in ``_PACKING_MEMO_TESTED_VERSIONS`` are patched. Any other
+    version, or one whose classes lack ``from_unpacked``, runs unpatched and logs why. With
+    ``required``, that raises instead: the caller relies on the memo, and an unmemoized export
+    would hold two packed copies of every weight.
+
+    Args:
+        required: Raise ``RuntimeError`` rather than run unmemoized.
+
+    Yields:
+        The memo, ``{key: (packed, unpacked)}``. It is empty again after the context exits.
+    """
+    memo: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+    classes = _subbyte_classes()
+    if classes is None:
+        if required:
+            raise RuntimeError(
+                "The packing memo is required (stream-weights export), but this coreai_torch "
+                f"({_coreai_torch_version()}) is not one it is tested with: "
+                f"{sorted(_PACKING_MEMO_TESTED_VERSIONS)}. Install a tested version."
+            )
+        logger.info("Packing memo off: coreai_torch's sub-byte classes are not available.")
+        yield memo
+        return
+
+    saved: dict[type, Any] = {}
+    try:
+        for cls in classes:
+            saved[cls] = vars(cls).get("from_unpacked", _ABSENT)
+            cls.from_unpacked = _memoized_from_unpacked(cls, memo)  # type: ignore[method-assign]
+        yield memo
+    finally:
+        for cls, original in saved.items():
+            if original is _ABSENT:
+                delattr(cls, "from_unpacked")
+            else:
+                cls.from_unpacked = original  # type: ignore[method-assign]
+        memo.clear()
+
+
+def _coreai_torch_version() -> str:
+    """The installed coreai_torch version, or ``"not installed"``."""
+    try:
+        from coreai_torch import __version__
+    except ImportError:
+        return "not installed"
+    return __version__
+
+
+def _subbyte_classes() -> tuple[type, ...] | None:
+    """The sub-byte tensor classes to memoize, or None if this coreai_torch is not one we tested."""
+    try:
+        from coreai_torch._compression.utils import IntxTensor, UintxTensor
+    except ImportError:
+        return None
+    version = _coreai_torch_version()
+    if version not in _PACKING_MEMO_TESTED_VERSIONS:
+        logger.info(f"Packing memo off: coreai_torch {version} is not a tested version.")
+        return None
+    classes = (UintxTensor, IntxTensor)
+    if not all(callable(getattr(cls, "from_unpacked", None)) for cls in classes):
+        return None
+    return classes
+
+
+def _memoized_from_unpacked(cls: type, memo: dict) -> classmethod:
+    """A ``from_unpacked`` for ``cls`` that consults ``memo`` before packing."""
+    from coreai_torch._compression._intx import SubbyteTensor
+
+    inner = cls.from_unpacked.__func__
+
+    def from_unpacked(klass: type, unpacked: torch.Tensor, nbits: int) -> torch.Tensor:
+        # A sub-byte input is a packed tensor from an earlier pass (a flattened graph's prefill
+        # reuses the state dict of its decode graph), and an int is a scalar: neither has a
+        # storage to key on, so they are packed as coreai_torch packs them.
+        if not isinstance(unpacked, torch.Tensor) or isinstance(unpacked, SubbyteTensor):
+            return inner(klass, unpacked, nbits)
+        key = (
+            klass,
+            unpacked.untyped_storage().data_ptr(),
+            unpacked.storage_offset(),
+            tuple(unpacked.shape),
+            tuple(unpacked.stride()),
+            unpacked.dtype,
+            nbits,
+        )
+        hit = memo.get(key)
+        if hit is None:
+            hit = memo[key] = (inner(klass, unpacked, nbits), unpacked)
+        return hit[0]
+
+    return classmethod(from_unpacked)
+
+
+def weight_digest(programs: Mapping[str, torch.export.ExportedProgram]) -> dict[str, Any]:
+    """sha256 of the constants the converter is handed, per entrypoint.
+
+    For each entrypoint, in the order given, the digest covers every entry of the program's
+    ``state_dict`` and then of its ``constants``: the name, dtype, shape and element count, then
+    the bytes. A sub-byte tensor contributes its packed ``.elem`` bytes, as the converter stores
+    them. The digest is a function of the constants alone, so two exports of the same weights
+    through the same code agree on it, whatever the loader did to get them into memory.
+
+    Args:
+        programs: ``{entrypoint name: ExportedProgram}``, read after conversion, once the
+            sub-byte constants are packed.
+
+    Returns:
+        ``{"scheme", "weight_digest", "entrypoints": {name: {"tensors", "bytes"}}}``.
+    """
+    from coreai_torch._compression.utils import IntxTensor, UintxTensor
+
+    digest = hashlib.sha256()
+    entrypoints: dict[str, dict[str, int]] = {}
+    for entrypoint, program in programs.items():
+        digest.update(f"entrypoint {entrypoint}\n".encode())
+        tensors = 0
+        nbytes = 0
+        for source in (program.state_dict, program.constants):
+            for name, tensor in source.items():
+                payload = tensor.elem if isinstance(tensor, IntxTensor | UintxTensor) else tensor
+                flat = payload.detach().contiguous().reshape(-1).view(torch.uint8)
+                digest.update(
+                    f"{name} {payload.dtype} {tuple(tensor.shape)} {flat.numel()}\n".encode()
+                )
+                digest.update(memoryview(flat.numpy()))
+                tensors += 1
+                nbytes += flat.numel()
+        entrypoints[entrypoint] = {"tensors": tensors, "bytes": nbytes}
+    return {
+        "scheme": WEIGHT_DIGEST_SCHEME,
+        "weight_digest": digest.hexdigest(),
+        "entrypoints": entrypoints,
+    }
+
+
+def write_weight_digest(
+    programs: Mapping[str, torch.export.ExportedProgram], path: str
+) -> dict[str, Any]:
+    """Write :func:`weight_digest` of ``programs`` to ``path`` as JSON and return it."""
+    result = weight_digest(programs)
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2) + "\n")
+    logger.info(f"Wrote weight digest {result['weight_digest']} to {out}")
+    return result
+
+
 def export_to_coreai(
     model: torch.nn.Module,
     reference_inputs: dict[str, Any],
@@ -219,6 +404,8 @@ def export_to_coreai(
     include_debug_info: bool = DEFAULT_INCLUDE_DEBUG_INFO,
     export_prefill_graph: bool = False,
     prefill_input_names: tuple[str, ...] | None = None,
+    digest_path: str | None = None,
+    pack_once: bool = False,
 ) -> AIProgram:
     """Export a stateful macOS model to a AIProgram.
 
@@ -263,10 +450,20 @@ def export_to_coreai(
             ``input_names`` (default: all of them). The eager prefill trace omits the
             rest from ``reference_inputs``, so their ``forward`` parameters must have
             defaults. A flattened ``model`` can only take ``input_names`` as is.
+        digest_path: If set, write :func:`weight_digest` of the converted constants there as
+            JSON. The bundle is unchanged.
+        pack_once: Pack each sub-byte constant once across the entrypoints (see
+            :func:`packed_constant_memo`), and raise if that is not possible. Off by default:
+            the default export packs as coreai_torch does, and the stream-weights export sets it.
 
     Returns:
         A AIProgram ready for optimization and compilation.
     """
+    if not isinstance(model, torch.nn.Module):
+        raise TypeError(
+            "model must be a torch.nn.Module (eager-mode) or torch.fx.GraphModule "
+            f"(graph-mode), got {type(model).__name__}."
+        )
     # If the caller didn't pass input_names explicitly, derive them from
     # ``reference_inputs.keys()`` while excluding any name the caller declared
     # as state. This keeps the call to ``add_pytorch_module`` predictable
@@ -289,6 +486,12 @@ def export_to_coreai(
         if dynamic_shapes is None
         else {k: v for k, v in dynamic_shapes.items() if k not in dropped_from_prefill}
     )
+
+    # The last program each entrypoint was traced to, kept only for the weight digest: with
+    # ``digest_path`` unset nothing reads it, and holding it would keep the packed constants of
+    # every entrypoint alive until the export returns. The converter emits the last trace; for an
+    # eager model, externalization re-traces the module during ``to_coreai``.
+    traced: dict[str, torch.export.ExportedProgram] = {}
 
     def make_export_fn(prefill: bool):
         trace_inputs = prefill_reference_inputs if prefill else reference_inputs
@@ -318,6 +521,10 @@ def export_to_coreai(
                 coreai_decomp_table
             )
             remove_functionalization(coreaten_exported_program)
+            if digest_path is not None:
+                traced[PREFILL_GRAPH_NAME if prefill else MAIN_GRAPH_NAME] = (
+                    coreaten_exported_program
+                )
             return coreaten_exported_program
 
         return export_fn
@@ -329,90 +536,101 @@ def export_to_coreai(
     )
     converter = coreai_torch.TorchConverter(mode=mode)
 
-    # GraphModule subclasses nn.Module, so this specific check has to come first
-    if isinstance(model, torch.fx.GraphModule):
-        if externalized_model is None:
-            raise ValueError(
-                "A flattened torch.fx.GraphModule needs an externalized_model handle. "
-                "Call patch_model_for_externalization on the model before quantization."
-            )
-        if export_prefill_graph and dropped_from_prefill:
-            raise ValueError(
-                "A flattened torch.fx.GraphModule cannot drop inputs "
-                f"{sorted(dropped_from_prefill)} from its prefill entrypoint; "
-                "export it eagerly."
-            )
-        exported_program = make_export_fn(prefill=False)(model, pass_inputs_as_kwargs=False)
-        externalized_programs = subexport_and_restore(externalized_model, exported_program)
+    # With ``pack_once``, one memo spans staging and conversion: the prefill entrypoint reuses
+    # the packed constants that the main entrypoint made.
+    with packed_constant_memo(required=True) if pack_once else contextlib.nullcontext():
+        try:
+            # GraphModule subclasses nn.Module, so this specific check has to come first
+            if isinstance(model, torch.fx.GraphModule):
+                if externalized_model is None:
+                    raise ValueError(
+                        "A flattened torch.fx.GraphModule needs an externalized_model handle. "
+                        "Call patch_model_for_externalization on the model before quantization."
+                    )
+                if export_prefill_graph and dropped_from_prefill:
+                    raise ValueError(
+                        "A flattened torch.fx.GraphModule cannot drop inputs "
+                        f"{sorted(dropped_from_prefill)} from its prefill entrypoint; "
+                        "export it eagerly."
+                    )
+                log_export_phase("stage_main")
+                exported_program = make_export_fn(prefill=False)(model, pass_inputs_as_kwargs=False)
+                externalized_programs = subexport_and_restore(externalized_model, exported_program)
 
-        converter.add_exported_program(
-            exported_program,
-            input_names=input_names,
-            output_names=output_names,
-            state_names=state_names,
-            entrypoint_name=MAIN_GRAPH_NAME,
-            _externalized_exported_programs=externalized_programs,  # type: ignore[call-arg]
-        )
-        if export_prefill_graph:
-            # The flattened graph resolved `prefill_mode` when it was captured, so there is
-            # no flag left to flip and no second trace to take. Stage the same program with
-            # its non-state outputs trimmed instead: the KV cache writes survive as state,
-            # and the LM head that only fed `logits` -- an output the runner rejects on a
-            # prefill graph -- goes dead with it.
-            logger.info(
-                f"Exporting prefill entrypoint {PREFILL_GRAPH_NAME!r} from the flattened "
-                "decode graph with its non-state outputs trimmed."
-            )
-            prefill_program = _drop_user_outputs(exported_program)
-            converter.add_exported_program(
-                prefill_program,
-                input_names=input_names,
-                output_names=(),
-                state_names=state_names,
-                entrypoint_name=PREFILL_GRAPH_NAME,
-                _externalized_exported_programs=_rename_for_second_entrypoint(  # type: ignore[call-arg]
-                    externalized_programs, prefill_program.graph
-                ),
-            )
-    elif isinstance(model, torch.nn.Module):
-        model.eval()
-        converter.add_pytorch_module(
-            model,
-            export_fn=make_export_fn(prefill=False),
-            externalize_modules=EXTERNALIZE_SPECS,
-            input_names=input_names,
-            output_names=output_names,
-            state_names=state_names,
-            entrypoint_name=MAIN_GRAPH_NAME,
-        )
-        if export_prefill_graph:
-            logger.info(
-                f"Exporting prefill entrypoint {PREFILL_GRAPH_NAME!r} (its trace ends at the "
-                "last cache write, so 'skipping unused submodule' warnings for the tail of "
-                "the model are expected)..."
-            )
-            converter.add_pytorch_module(
-                model,
-                export_fn=make_export_fn(prefill=True),
-                externalize_modules=EXTERNALIZE_SPECS,
-                input_names=prefill_input_names,
-                output_names=(),
-                state_names=state_names,
-                entrypoint_name=PREFILL_GRAPH_NAME,
-            )
-    else:
-        raise TypeError(
-            "model must be a torch.nn.Module (eager-mode) or torch.fx.GraphModule "
-            f"(graph-mode), got {type(model).__name__}."
-        )
+                converter.add_exported_program(
+                    exported_program,
+                    input_names=input_names,
+                    output_names=output_names,
+                    state_names=state_names,
+                    entrypoint_name=MAIN_GRAPH_NAME,
+                    _externalized_exported_programs=externalized_programs,  # type: ignore[call-arg]
+                )
+                if export_prefill_graph:
+                    # The flattened graph resolved `prefill_mode` when it was captured, so there is
+                    # no flag left to flip and no second trace to take. Stage the same program with
+                    # its non-state outputs trimmed instead: the KV cache writes survive as state,
+                    # and the LM head that only fed `logits` -- an output the runner rejects on a
+                    # prefill graph -- goes dead with it.
+                    logger.info(
+                        f"Exporting prefill entrypoint {PREFILL_GRAPH_NAME!r} from the flattened "
+                        "decode graph with its non-state outputs trimmed."
+                    )
+                    log_export_phase("stage_prefill")
+                    prefill_program = _drop_user_outputs(exported_program)
+                    if digest_path is not None:
+                        traced[PREFILL_GRAPH_NAME] = prefill_program
+                    converter.add_exported_program(
+                        prefill_program,
+                        input_names=input_names,
+                        output_names=(),
+                        state_names=state_names,
+                        entrypoint_name=PREFILL_GRAPH_NAME,
+                        _externalized_exported_programs=_rename_for_second_entrypoint(  # type: ignore[call-arg]
+                            externalized_programs, prefill_program.graph
+                        ),
+                    )
+            else:
+                model.eval()
+                log_export_phase("stage_main")
+                converter.add_pytorch_module(
+                    model,
+                    export_fn=make_export_fn(prefill=False),
+                    externalize_modules=EXTERNALIZE_SPECS,
+                    input_names=input_names,
+                    output_names=output_names,
+                    state_names=state_names,
+                    entrypoint_name=MAIN_GRAPH_NAME,
+                )
+                if export_prefill_graph:
+                    logger.info(
+                        f"Exporting prefill entrypoint {PREFILL_GRAPH_NAME!r} (its trace ends "
+                        "at the last cache write, so "
+                        "'skipping unused submodule' warnings for the tail of "
+                        "the model are expected)..."
+                    )
+                    log_export_phase("stage_prefill")
+                    converter.add_pytorch_module(
+                        model,
+                        export_fn=make_export_fn(prefill=True),
+                        externalize_modules=EXTERNALIZE_SPECS,
+                        input_names=prefill_input_names,
+                        output_names=(),
+                        state_names=state_names,
+                        entrypoint_name=PREFILL_GRAPH_NAME,
+                    )
 
-    register_custom_torch_lowering(converter)
-    try:
-        return converter.to_coreai()
-    finally:
-        # Don't leave a shared model in prefill mode for whatever runs next, including
-        # when a trace raises -- callers reuse one model across quantize and export.
-        _set_prefill_mode(model, False)
+            register_custom_torch_lowering(converter)
+            log_export_phase("to_coreai")
+            coreai_program = converter.to_coreai()
+        finally:
+            # Don't leave a shared model in prefill mode for whatever runs next, including
+            # when a trace raises -- callers reuse one model across quantize and export.
+            _set_prefill_mode(model, False)
+
+    if digest_path is not None:
+        # Read after conversion, so every sub-byte constant is packed.
+        write_weight_digest(traced, digest_path)
+    return coreai_program
 
 
 def export_macos_model(
@@ -490,6 +708,8 @@ def export_macos_model(
             if contract_model.exports_prefill_graph
             else None
         ),
+        digest_path=getattr(export_config, "export_digest", None),
+        pack_once=getattr(export_config, "stream_weights", False),
     )
 
     return coreai_program

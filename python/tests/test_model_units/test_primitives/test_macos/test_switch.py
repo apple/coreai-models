@@ -155,6 +155,40 @@ class TestSwitchGLU:
         out = switch_glu(x, indices)
         assert out.shape == (batch_size, query_length, num_active, hidden_size)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("bias", [False, True])
+    @pytest.mark.parametrize("chunk_size", [None, 3])
+    def test_fuse_gate_up_matches_separate(self, dtype, bias, chunk_size):
+        """gate_up_proj = [gate; up] along the output dim gives the separate projections."""
+        from coreai_models.primitives.macos.switch import SwitchGLU
+
+        torch.manual_seed(0)
+        hidden_size, moe_intermediate_size, num_experts = 32, 48, 6
+        separate = SwitchGLU(hidden_size, moe_intermediate_size, num_experts, bias=bias)
+        fused = SwitchGLU(
+            hidden_size, moe_intermediate_size, num_experts, bias=bias, fuse_gate_up=True
+        )
+        assert not hasattr(fused, "gate_proj") and not hasattr(fused, "up_proj")
+        expected_shape = (1, num_experts, 2 * moe_intermediate_size, hidden_size)
+        assert fused.gate_up_proj.weight.shape == expected_shape
+
+        state = separate.state_dict()
+        for suffix, out_dim in (("weight", -2), ("bias", -1)):
+            if f"gate_proj.{suffix}" in state:
+                gate, up = state.pop(f"gate_proj.{suffix}"), state.pop(f"up_proj.{suffix}")
+                state[f"gate_up_proj.{suffix}"] = torch.cat([gate, up], dim=out_dim)
+        fused.load_state_dict(state)
+        separate, fused = separate.to(dtype), fused.to(dtype)
+        separate.eager_chunk_size = fused.eager_chunk_size = chunk_size
+
+        x = torch.randn(2, 5, hidden_size, dtype=dtype)  # 10 tokens: 4 chunks of 3 when set
+        indices = torch.randint(0, num_experts, (2, 5, 2), dtype=torch.int32)
+        expected = separate(x, indices)
+        torch.testing.assert_close(fused(x, indices), expected)
+        if chunk_size is not None:
+            fused.eager_chunk_size = None
+            torch.testing.assert_close(fused(x, indices), expected)
+
 
 # =============================================================================
 # Functional-parity tests

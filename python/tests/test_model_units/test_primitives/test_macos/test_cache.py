@@ -5,11 +5,13 @@
 
 """Tests for macOS KVCache primitive."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 import coreai_models.primitives.macos.cache as cache_module
-from coreai_models.primitives.macos.cache import DeltaNetCache, KVCache, SSMState
+from coreai_models.primitives.macos.cache import DeltaNetCache, KVCache, PerLayerKVCache, SSMState
 from tests._runner_infra.testing_utils import (
     MACOS_27_KNOWN_ISSUE,
     assert_close,
@@ -445,3 +447,42 @@ class TestDeltaNetCache:
             cache.update_recurrent_state(i, new_state)
             for j in range(i + 1):
                 assert_close(cache.recurrent_states[j], expected[j])
+
+
+class TestPerLayerKVCache:
+    @pytest.mark.parametrize(("head_dim", "expected"), [(8, 8), (None, 16)])
+    def test_names_and_shapes(self, head_dim, expected) -> None:
+        # hidden_size // num_attention_heads is 16 here, so the explicit head_dim (8) and the
+        # fallback (16) give different shapes.
+        config = SimpleNamespace(
+            num_key_value_heads=2, head_dim=head_dim, hidden_size=64, num_attention_heads=4
+        )
+        states = PerLayerKVCache.create_cache_tensors(config, n_layers=3, seq_len=10)
+        assert len(states) == 6
+        assert all(t.shape == (1, 1, 2, 10, expected) for t in states)
+        assert PerLayerKVCache.state_names(2) == (
+            "keyCache0",
+            "valueCache0",
+            "keyCache1",
+            "valueCache1",
+        )
+        assert len(PerLayerKVCache(states)) == 3
+
+    def test_each_layer_updates_its_own_pair_as_kv_cache_does(self) -> None:
+        config = SimpleNamespace(num_key_value_heads=2, head_dim=8)
+        states = PerLayerKVCache.create_cache_tensors(config, n_layers=2, seq_len=16)
+        cache = PerLayerKVCache(states)
+        k_ref, v_ref = (torch.zeros(1, 1, 2, 16, 8) for _ in range(2))
+        reference = KVCache(k_ref, v_ref)
+        k, v = torch.randn(1, 2, 5, 8), torch.randn(1, 2, 5, 8)
+        got = cache.update_and_fetch(1, 3, k, v)
+        want = reference.update_and_fetch(0, 3, k, v)
+        for a, b in zip(got, want, strict=True):
+            assert_close(a, b)
+        assert not states[0].any() and not states[1].any()  # layer 0 is untouched
+        assert_close(states[2], k_ref)
+        assert_close(states[3], v_ref)
+
+    def test_odd_state_count_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="pair"):
+            PerLayerKVCache([torch.zeros(1)] * 3)

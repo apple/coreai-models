@@ -34,6 +34,7 @@ _TORCH_MODULE_EXCLUSIONS = {
     "coreai_models.primitives.macos.rms_norm.RMSNorm": None,
     "coreai_models.primitives.macos.rms_norm.RMSNormPlusOne": None,
     "coreai_models.primitives.macos.rms_norm.RMSNormGated": None,
+    "coreai_models.primitives.macos.rms_norm.GroupedRMSNorm": None,
 }
 
 # Embedding modules excluded from iOS palettization.
