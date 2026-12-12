@@ -1,487 +1,326 @@
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
+"""PaddleOCR-VL text decoder for the Neural Engine.
+
+The iOS LLM contract of ``BaseForCausalLMForiOS`` (``load_embeddings``,
+``gather_embeddings``, ``extend``, ``prompt_opt``), with 1x1 Conv2d projections in the
+channels-first layout of ``models/ios/mistral.py``. One difference: M-RoPE needs three
+positions per token, which the graph cannot gather from ``position_ids`` (see
+``primitives/ios/rope.py``), so ``extend`` takes the selected ``rope_cos``/``rope_sin``
+``[1, Q, head_dim]`` in place of ``position_ids``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
-from safetensors import safe_open
+from typing_extensions import override
 
-from coreai_models.models.paddleocr_vl import DTYPE, apply_selected_mrope, copy_tensor_
-from coreai_models.primitives.ios.cache import KVCacheHandler
+from coreai_models._constants import (
+    CAUSAL_MASK_INPUT_NAME,
+    EMBEDDING_TABLE_INPUT_NAME,
+    EXTEND_FUNCTION_NAME,
+    IN_STEP_INPUT_NAME,
+    POSITION_IDS_INPUT_NAME,
+    TRANSFORMER_INPUT_NAME,
+)
+from coreai_models._hf import resolve_rope_theta
+from coreai_models.models.base import BaseForCausalLMForiOS, TraceSpec, read_checkpoint_tensors
+from coreai_models.models.paddleocr_vl import TEXT_PREFIXES, mrope_cos_sin
+from coreai_models.primitives.ios.cache import KVCacheHandler, causal_mask
+from coreai_models.primitives.ios.mlp import MLP
+from coreai_models.primitives.ios.quantization import dequantize_per_tensor, quantize_per_tensor
 from coreai_models.primitives.ios.rms_norm import RMSNorm
+from coreai_models.primitives.ios.rope import apply_rope
 from coreai_models.primitives.ios.sdpa import SDPA
-from coreai_models.primitives.macos.mlp import MLP
+
+ROPE_COS_INPUT_NAME = "rope_cos"
+ROPE_SIN_INPUT_NAME = "rope_sin"
 
 
-class DecoderAttentionCoreAI(nn.Module):
-    def __init__(
-        self,
-        layer_idx: int,
-        *,
-        hidden_size: int,
-        num_attention_heads: int,
-        num_key_value_heads: int,
-        head_dim: int,
-        use_bias: bool,
-    ):
+class Attention(nn.Module):
+    def __init__(self, config, layer_idx: int) -> None:
         super().__init__()
-
-        self.layer_idx = int(layer_idx)
-
-        self.hidden_size = int(hidden_size)
-
-        self.num_attention_heads = int(num_attention_heads)
-
-        self.num_key_value_heads = int(num_key_value_heads)
-
-        self.head_dim = int(head_dim)
-
-        self.q_dim = self.num_attention_heads * self.head_dim
-
-        self.kv_dim = self.num_key_value_heads * self.head_dim
-
-        self.q_proj = nn.Linear(
-            self.hidden_size,
-            self.q_dim,
-            bias=use_bias,
-            dtype=DTYPE,
-        )
-
-        self.k_proj = nn.Linear(
-            self.hidden_size,
-            self.kv_dim,
-            bias=use_bias,
-            dtype=DTYPE,
-        )
-
-        self.v_proj = nn.Linear(
-            self.hidden_size,
-            self.kv_dim,
-            bias=use_bias,
-            dtype=DTYPE,
-        )
-
-        self.o_proj = nn.Linear(
-            self.q_dim,
-            self.hidden_size,
-            bias=use_bias,
-            dtype=DTYPE,
-        )
-
+        self.layer_idx = layer_idx
+        self.n_heads = config.num_attention_heads
+        self.n_kv_heads = config.num_key_value_heads
+        self.head_dim = config.head_dim
+        dim, bias = config.hidden_size, bool(config.use_bias)
+        self.q_proj = nn.Conv2d(dim, self.n_heads * self.head_dim, kernel_size=1, bias=bias)
+        self.k_proj = nn.Conv2d(dim, self.n_kv_heads * self.head_dim, kernel_size=1, bias=bias)
+        self.v_proj = nn.Conv2d(dim, self.n_kv_heads * self.head_dim, kernel_size=1, bias=bias)
+        self.o_proj = nn.Conv2d(self.n_heads * self.head_dim, dim, kernel_size=1, bias=bias)
         self.sdpa = SDPA(head_dim=self.head_dim)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        rope_cos: torch.Tensor,
-        rope_sin: torch.Tensor,
-        in_step: torch.Tensor,
-        causal_mask: torch.Tensor,
-        cache: KVCacheHandler,
-    ) -> torch.Tensor:
-        batch_size = x.shape[0]
+    def _rotate(self, x: torch.Tensor, heads: int, cos, sin) -> torch.Tensor:
+        # (B, heads*hd, 1, Q) -> (B, heads, Q, hd), rotate, -> (B, heads*hd, 1, Q)
+        batch, _, _, query_len = x.shape
+        x = x.transpose(-3, -1).reshape(batch, query_len, heads, self.head_dim).transpose(1, 2)
+        x = apply_rope(x, cos, sin)
+        return x.transpose(1, 2).reshape(batch, query_len, 1, -1).transpose(-3, -1)
+
+    def forward(self, x, rope_cos, rope_sin, in_step, causal_mask, cache: KVCacheHandler):
         query_len = x.shape[1]
-
-        query = (
-            self.q_proj(x)
-            .reshape(batch_size, query_len, self.num_attention_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        key = (
-            self.k_proj(x)
-            .reshape(batch_size, query_len, self.num_key_value_heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        value = self.v_proj(x).transpose(1, 3)
-
-        (
-            query,
-            key,
-        ) = apply_selected_mrope(
-            query,
-            key,
-            rope_cos,
-            rope_sin,
-        )
-
-        query = (
-            query.transpose(
-                -2,
-                -3,
-            )
-            .reshape(
-                batch_size,
-                query_len,
-                1,
-                self.q_dim,
-            )
-            .transpose(
-                -3,
-                -1,
-            )
-        )
-
-        key = (
-            key.transpose(
-                -3,
-                -2,
-            )
-            .reshape(
-                batch_size,
-                query_len,
-                1,
-                self.kv_dim,
-            )
-            .transpose(
-                -3,
-                -1,
-            )
-        )
-
-        (
-            key,
-            value,
-        ) = cache.update_and_fetch(
-            self.layer_idx,
-            in_step,
-            key,
-            value,
-            query_len,
-        )
-
-        output = self.sdpa(
-            query,
-            key,
-            value,
-            causal_mask,
-        )
-
-        return self.o_proj(output.transpose(1, 3))
+        torch._check_is_size(query_len)
+        x = x.transpose(-3, -1)  # (B, Q, 1, D) -> (B, D, 1, Q)
+        query = self._rotate(self.q_proj(x), self.n_heads, rope_cos, rope_sin)
+        key = self._rotate(self.k_proj(x), self.n_kv_heads, rope_cos, rope_sin)
+        key, value = cache.update_and_fetch(self.layer_idx, in_step, key, self.v_proj(x), query_len)
+        output = self.o_proj(self.sdpa(query, key, value, causal_mask))
+        return output.transpose(-3, -1)
 
 
-class DecoderLayerCoreAI(nn.Module):
-    def __init__(
-        self,
-        layer_idx: int,
-        *,
-        hidden_size: int,
-        intermediate_size: int,
-        num_attention_heads: int,
-        num_key_value_heads: int,
-        head_dim: int,
-        rms_norm_eps: float,
-        use_bias: bool,
-    ):
+class DecoderLayer(nn.Module):
+    def __init__(self, config, layer_idx: int) -> None:
         super().__init__()
+        self.self_attn = Attention(config, layer_idx)
+        self.mlp = MLP(config.hidden_size, config.intermediate_size, bias=bool(config.use_bias))
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        self.self_attn = DecoderAttentionCoreAI(
-            layer_idx,
-            hidden_size=hidden_size,
-            num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads,
-            head_dim=head_dim,
-            use_bias=use_bias,
-        )
-
-        self.input_layernorm = RMSNorm(
-            hidden_size,
-            eps=rms_norm_eps,
-        ).half()
-
-        self.post_attention_layernorm = RMSNorm(
-            hidden_size,
-            eps=rms_norm_eps,
-        ).half()
-
-        self.mlp = MLP(
-            dim=hidden_size,
-            hidden_dim=intermediate_size,
-            bias=use_bias,
-        ).half()
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        rope_cos: torch.Tensor,
-        rope_sin: torch.Tensor,
-        in_step: torch.Tensor,
-        causal_mask: torch.Tensor,
-        cache: KVCacheHandler,
-    ) -> torch.Tensor:
-        residual = hidden_states
-
-        x = self.input_layernorm(hidden_states)
-
-        x = self.self_attn(
-            x,
-            rope_cos,
-            rope_sin,
-            in_step,
-            causal_mask,
-            cache,
-        )
-
-        hidden_states = residual + x
-
-        residual = hidden_states
-
-        x = self.post_attention_layernorm(hidden_states)
-
-        x = self.mlp(x)
-
-        return residual + x
+    def forward(self, x, rope_cos, rope_sin, in_step, causal_mask, cache) -> torch.Tensor:
+        r = self.self_attn(self.input_layernorm(x), rope_cos, rope_sin, in_step, causal_mask, cache)
+        x = x + r
+        return x + self.mlp(self.post_attention_layernorm(x))
 
 
-class PaddleOCRDecoderCoreAI(nn.Module):
-    def __init__(
-        self,
-        config,
-    ):
+class PaddleOCRTextModel(nn.Module):
+    def __init__(self, config) -> None:
         super().__init__()
-
-        self.hidden_size = int(config.hidden_size)
-
-        self.intermediate_size = int(config.intermediate_size)
-
-        self.num_layers = int(config.num_hidden_layers)
-
-        self.num_attention_heads = int(config.num_attention_heads)
-
-        self.num_key_value_heads = int(config.num_key_value_heads)
-
-        self.head_dim = int(config.head_dim)
-
-        self.vocab_size = int(config.vocab_size)
-
-        self.rms_norm_eps = float(config.rms_norm_eps)
-
-        self.use_bias = bool(config.use_bias)
-
         self.layers = nn.ModuleList(
-            [
-                DecoderLayerCoreAI(
-                    layer_idx,
-                    hidden_size=self.hidden_size,
-                    intermediate_size=self.intermediate_size,
-                    num_attention_heads=self.num_attention_heads,
-                    num_key_value_heads=self.num_key_value_heads,
-                    head_dim=self.head_dim,
-                    rms_norm_eps=self.rms_norm_eps,
-                    use_bias=self.use_bias,
-                )
-                for layer_idx in range(self.num_layers)
-            ]
+            [DecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        self.norm = RMSNorm(
-            self.hidden_size,
-            eps=self.rms_norm_eps,
-        ).half()
+    def forward(self, x, rope_cos, rope_sin, in_step, causal_mask, cache) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x, rope_cos, rope_sin, in_step, causal_mask, cache)
+        return self.norm(x)
 
-        self.lm_head = nn.Linear(
-            self.hidden_size,
-            self.vocab_size,
-            bias=False,
-            dtype=DTYPE,
+
+class PaddleOCRVLExtend(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        self.model = PaddleOCRTextModel(config)
+        self.emb_zero_point = nn.Parameter(torch.zeros([], dtype=torch.int8), requires_grad=False)
+        self.emb_scale = nn.Parameter(torch.ones([], dtype=torch.float16), requires_grad=False)
+        self.lm_head = (
+            None
+            if config.tie_word_embeddings
+            else nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         )
-
-        self.kv_cache = KVCacheHandler(
-            self.num_layers,
-            self.hidden_size,
-        )
-
+        self.kv_cache = KVCacheHandler(config.num_hidden_layers, config.hidden_size)
         self.prefill_mode = False
-
-    def set_prefill_mode(
-        self,
-        enabled: bool,
-    ):
-        self.prefill_mode = bool(enabled)
 
     def forward(
         self,
         transformer_input: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
-        in_step: torch.Tensor,
+        in_step: torch.IntTensor,
+        causal_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        embedding_table: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self.kv_cache.register_kv_cache(key_cache, value_cache)
+        out = self.model(transformer_input, rope_cos, rope_sin, in_step, causal_mask, self.kv_cache)
+        if self.prefill_mode:
+            return self.kv_cache.k_cache[0, 0, 0, 0, 0] + self.kv_cache.v_cache[0, 0, 0, 0, 0]
+        if self.lm_head is not None:
+            return self.lm_head(out.transpose(-2, -3))
+
+        batch_size, query_len, _, hidden_dim = out.shape
+        if embedding_table.dtype == torch.int8:
+            embedding_table = dequantize_per_tensor(
+                embedding_table, self.emb_scale, self.emb_zero_point, out.dtype
+            )
+        embedding_table = embedding_table.reshape(
+            embedding_table.shape[1], embedding_table.shape[0], embedding_table.shape[2]
+        )
+        out = out.transpose(-3, -1).reshape(batch_size, 1, hidden_dim, query_len)
+        return (embedding_table @ out).permute(0, 3, 1, 2)
+
+
+class PaddleOCRVLForCausalLMForiOS(BaseForCausalLMForiOS):
+    """The PaddleOCR-VL text decoder in the iOS LLM contract, with M-RoPE inputs."""
+
+    def _init_model(self, config) -> None:
+        self.extend = PaddleOCRVLExtend(config)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        model_dir: str | Path,
+        config,
+        *,
+        max_context_length: int,
+        dtype: torch.dtype = torch.float16,
+        disable_embedding_quantization: bool = False,
+    ) -> PaddleOCRVLForCausalLMForiOS:
+        """Build from the checkpoint's text tensors. ``config`` is the ``text_config``.
+
+        Whether the LM head is tied is read from the checkpoint: the released checkpoints
+        ship ``lm_head.weight`` and set ``tie_word_embeddings: false``, but Transformers
+        parses their flat config into a ``text_config`` with the default ``True``.
+        """
+        tensors = read_checkpoint_tensors(model_dir, TEXT_PREFIXES, dtype)
+        config.tie_word_embeddings = "lm_head.weight" not in tensors
+        config.max_position_embeddings = max_context_length
+        model = cls(
+            config,
+            model_device="meta",
+            disable_embedding_quantization=disable_embedding_quantization,
+        )
+        model.to(dtype)
+        return model.load_checkpoint(tensors)
+
+    def load_checkpoint(self, tensors: dict[str, torch.Tensor]) -> PaddleOCRVLForCausalLMForiOS:
+        """Load checkpoint-named text tensors (see ``TEXT_PREFIXES``)."""
+        state = dict(tensors)
+        self._mutate_state_dict(state)
+        self.load_state_dict(state, strict=True, assign=True)
+        return self.eval()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        in_step: torch.IntTensor,
         causal_mask: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
     ) -> torch.Tensor:
-        self.kv_cache.register_kv_cache(
+        table = self.load_embeddings.embedding_table
+        return self.extend(
+            self.gather_embeddings(input_ids, table),
+            rope_cos,
+            rope_sin,
+            in_step,
+            causal_mask,
             key_cache,
             value_cache,
+            table,
         )
 
-        hidden_states = transformer_input
+    def _mutate_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
+        # Linear weights of the attention and MLP projections -> 1x1 Conv2d weights.
+        for name in list(state_dict):
+            projection = ".self_attn." in name or ".mlp." in name
+            if name.startswith("model.layers.") and name.endswith(".weight") and projection:
+                state_dict[name] = state_dict[name][:, :, None, None]
 
-        for layer in self.layers:
-            hidden_states = layer(
-                hidden_states,
-                rope_cos,
-                rope_sin,
-                in_step,
-                causal_mask,
-                self.kv_cache,
+        embedding_table = state_dict.pop("model.embed_tokens.weight").unsqueeze(1)
+        if self.disable_embedding_quantization:
+            scale = torch.tensor(1.0, dtype=torch.float16)
+            zero_point = torch.tensor(0, dtype=torch.int8)
+        else:
+            embedding_table, scale, zero_point = quantize_per_tensor(
+                embedding_table, nbits=8, symmetric=True
             )
+        state_dict["load_embeddings.embedding_table"] = embedding_table
+        for owner in ("gather_embeddings", "extend"):
+            prefix = "" if owner == "gather_embeddings" else "emb_"
+            state_dict[f"{owner}.{prefix}scale"] = scale
+            state_dict[f"{owner}.{prefix}zero_point"] = zero_point
 
-        hidden_states = self.norm(hidden_states)
+        for name in [n for n in state_dict if n.startswith("model.")]:
+            state_dict[f"extend.{name}"] = state_dict.pop(name)
+        lm_head = state_dict.pop("lm_head.weight", None)
+        if self.extend.lm_head is not None:
+            state_dict["extend.lm_head.weight"] = lm_head
 
-        if self.prefill_mode:
-            return (
-                self.kv_cache.k_cache[
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]
-                + self.kv_cache.v_cache[
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]
-            )
+    # ------------------------------------------------------------------
+    # Export contract: the base contract with rope_cos/rope_sin for position_ids.
+    # ------------------------------------------------------------------
 
-        # Keep logits for every physical Q row.
-        #
-        # The runtime selects row:
-        #
-        #     tokensInBatch - 1
-        #
-        # after padded/overlapping static execution.
-        hidden_states = hidden_states[
-            :,
-            :,
-            0,
-            :,
-        ]
+    @classmethod
+    def _with_rope(cls, entries: dict[str, Any], rope: Any) -> dict[str, Any]:
+        replaced = {}
+        for name, value in entries.items():
+            if name == POSITION_IDS_INPUT_NAME:
+                replaced[ROPE_COS_INPUT_NAME] = rope
+                replaced[ROPE_SIN_INPUT_NAME] = rope
+            else:
+                replaced[name] = value
+        return replaced
 
-        return self.lm_head(hidden_states)
-
-
-def load_decoder_weights(
-    decoder: PaddleOCRDecoderCoreAI,
-    weights_path: Path,
-):
-    print("LOAD DECODER WEIGHTS")
-
-    with safe_open(
-        str(weights_path),
-        framework="pt",
-        device="cpu",
-    ) as f:
-        keys = set(f.keys())
-
-        def get(
-            name: str,
-        ):
-            if name not in keys:
-                raise RuntimeError(f"Missing tensor: {name}")
-
-            return f.get_tensor(name)
-
-        for i, layer in enumerate(decoder.layers):
-            prefix = f"model.layers.{i}"
-
-            attn = layer.self_attn
-
-            copy_tensor_(
-                attn.q_proj.weight,
-                get(f"{prefix}.self_attn.q_proj.weight"),
-            )
-
-            copy_tensor_(
-                attn.k_proj.weight,
-                get(f"{prefix}.self_attn.k_proj.weight"),
-            )
-
-            copy_tensor_(
-                attn.v_proj.weight,
-                get(f"{prefix}.self_attn.v_proj.weight"),
-            )
-
-            copy_tensor_(
-                attn.o_proj.weight,
-                get(f"{prefix}.self_attn.o_proj.weight"),
-            )
-
-            mlp = layer.mlp
-
-            copy_tensor_(
-                mlp.gate_proj.weight,
-                get(f"{prefix}.mlp.gate_proj.weight"),
-            )
-
-            copy_tensor_(
-                mlp.up_proj.weight,
-                get(f"{prefix}.mlp.up_proj.weight"),
-            )
-
-            copy_tensor_(
-                mlp.down_proj.weight,
-                get(f"{prefix}.mlp.down_proj.weight"),
-            )
-
-            copy_tensor_(
-                layer.input_layernorm.weight,
-                get(f"{prefix}.input_layernorm.weight"),
-            )
-
-            copy_tensor_(
-                layer.post_attention_layernorm.weight,
-                get(f"{prefix}.post_attention_layernorm.weight"),
-            )
-
-            if decoder.use_bias:
-                copy_tensor_(
-                    attn.q_proj.bias,
-                    get(f"{prefix}.self_attn.q_proj.bias"),
-                )
-
-                copy_tensor_(
-                    attn.k_proj.bias,
-                    get(f"{prefix}.self_attn.k_proj.bias"),
-                )
-
-                copy_tensor_(
-                    attn.v_proj.bias,
-                    get(f"{prefix}.self_attn.v_proj.bias"),
-                )
-
-                copy_tensor_(
-                    attn.o_proj.bias,
-                    get(f"{prefix}.self_attn.o_proj.bias"),
-                )
-
-                copy_tensor_(
-                    mlp.gate_proj.bias,
-                    get(f"{prefix}.mlp.gate_proj.bias"),
-                )
-
-                copy_tensor_(
-                    mlp.up_proj.bias,
-                    get(f"{prefix}.mlp.up_proj.bias"),
-                )
-
-                copy_tensor_(
-                    mlp.down_proj.bias,
-                    get(f"{prefix}.mlp.down_proj.bias"),
-                )
-
-            print(f"decoder layer {i:02d} loaded")
-
-        copy_tensor_(
-            decoder.norm.weight,
-            get("model.norm.weight"),
+    @classmethod
+    @override
+    def export_input_names(cls) -> dict[str, tuple[str, ...]]:
+        names = super().export_input_names()
+        names[EXTEND_FUNCTION_NAME] = (
+            TRANSFORMER_INPUT_NAME,
+            ROPE_COS_INPUT_NAME,
+            ROPE_SIN_INPUT_NAME,
+            IN_STEP_INPUT_NAME,
+            CAUSAL_MASK_INPUT_NAME,
+            EMBEDDING_TABLE_INPUT_NAME,
         )
+        return names
 
-        copy_tensor_(
-            decoder.lm_head.weight,
-            get("lm_head.weight"),
+    @override
+    def build_reference_inputs(
+        self, config, target_dtype: torch.dtype, spec: TraceSpec
+    ) -> dict[str, dict[str, Any]]:
+        inputs = super().build_reference_inputs(config, target_dtype, spec)
+        extend = inputs[EXTEND_FUNCTION_NAME]
+        query_len = extend[TRANSFORMER_INPUT_NAME].shape[1]
+        cos, sin = mrope_cos_sin(
+            torch.arange(query_len).unsqueeze(-1).expand(-1, 3),
+            head_dim=self._head_dim(config),
+            rope_theta=float(resolve_rope_theta(config)),
+            mrope_section=config.rope_parameters["mrope_section"],
         )
+        extend = self._with_rope(extend, None)
+        extend[ROPE_COS_INPUT_NAME], extend[ROPE_SIN_INPUT_NAME] = cos, sin
+        inputs[EXTEND_FUNCTION_NAME] = extend
+        return inputs
 
-    print("decoder final norm loaded")
-    print("lm_head loaded")
+    @override
+    def build_dynamic_shapes(self, config, spec: TraceSpec) -> dict[str, Any]:
+        shapes = super().build_dynamic_shapes(config, spec)
+        extend = shapes[EXTEND_FUNCTION_NAME]
+        shapes[EXTEND_FUNCTION_NAME] = self._with_rope(extend, extend[TRANSFORMER_INPUT_NAME])
+        return shapes
+
+    @classmethod
+    @override
+    def export_static_shape_configs(
+        cls, config, max_context_length: int
+    ) -> dict[str, dict[str, dict[str, tuple[int, ...]]]]:
+        configs = super().export_static_shape_configs(config, max_context_length)
+        head_dim = cls._head_dim(config)
+        for label, shapes in configs[EXTEND_FUNCTION_NAME].items():
+            query_len = shapes[TRANSFORMER_INPUT_NAME][1]
+            configs[EXTEND_FUNCTION_NAME][label] = cls._with_rope(shapes, (1, query_len, head_dim))
+        return configs
+
+    @override
+    def eager_forward_args(self, input_ids: torch.Tensor, state) -> tuple[Any, ...]:
+        """Text-only eager step: every axis of a text token's M-RoPE position is its index."""
+        query_len, device = input_ids.shape[1], input_ids.device
+        positions = torch.arange(state.offset, state.offset + query_len)
+        cos, sin = mrope_cos_sin(
+            positions.unsqueeze(-1).expand(-1, 3),
+            head_dim=self._head_dim(self.config),
+            rope_theta=float(resolve_rope_theta(self.config)),
+            mrope_section=self.config.rope_parameters["mrope_section"],
+            dtype=state.tensors[0].dtype,
+        )
+        in_step = torch.tensor([state.offset], dtype=torch.int32, device=device)
+        mask = causal_mask(
+            self.config.max_position_embeddings,
+            query_len,
+            state.offset,
+            dtype=state.tensors[0].dtype,
+            device=device,
+        )
+        return (input_ids, cos.to(device), sin.to(device), in_step, mask, *state.tensors)

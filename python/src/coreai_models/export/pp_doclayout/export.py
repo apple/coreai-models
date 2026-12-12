@@ -1,3 +1,8 @@
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
 """Export the detector as three FP16 Core AI assets."""
 
 from __future__ import annotations
@@ -8,6 +13,8 @@ from pathlib import Path
 import coreai_torch
 import torch
 import torch.nn as nn
+
+from coreai_models.export.metadata import build_aimodel_metadata
 
 from . import query, stages, transformer
 
@@ -160,7 +167,7 @@ def export_frontend(output_dir: Path, *, mode: coreai_torch.TorchConverter.Mode)
         output_names=["layout_logits", "layout_boxes", "layout_order_logits"],
     )
     program = converter.to_coreai()
-    program.save_asset(output)
+    program.save_asset(output, build_aimodel_metadata(transformer.MODEL_ID))
     return output
 
 
@@ -186,7 +193,7 @@ def export_query(output_dir: Path, *, mode: coreai_torch.TorchConverter.Mode) ->
         output_names=["hidden_states", "raw_reference_points"],
     )
     program = converter.to_coreai()
-    program.save_asset(output)
+    program.save_asset(output, build_aimodel_metadata(transformer.MODEL_ID))
     return output
 
 
@@ -235,5 +242,5 @@ def export_decoder(output_dir: Path, *, mode: coreai_torch.TorchConverter.Mode) 
             output_names=["hidden_states", "predicted_corners"],
         )
     program = converter.to_coreai()
-    program.save_asset(output)
+    program.save_asset(output, build_aimodel_metadata(transformer.MODEL_ID))
     return output

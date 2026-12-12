@@ -6,6 +6,8 @@
 
 Install `uv` and follow the [repository requirements](../../README.md#requirements). Run the export from the repository root.
 
+The repository pins Transformers 5.12.1, which has no PP-DocLayoutV4 model. The export script declares `transformers==5.27.0` in its inline script metadata, so `uv run` builds an environment with that version, as the SAM 3 and Parakeet scripts do.
+
 ## Export
 
 ```bash

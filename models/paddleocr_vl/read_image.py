@@ -1,3 +1,8 @@
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
@@ -11,22 +16,33 @@
 # ]
 # ///
 
-"""Recognize text in one image with a macOS PaddleOCR-VL Core AI export."""
+"""Recognize text in one image with a macOS PaddleOCR-VL Core AI export.
+
+The bundle follows the Core AI VLM layout: ``vision.aimodel`` has one
+``encode_image_<size>`` function per square canvas in ``vision.image_sizes``, ``embed.aimodel``
+looks up tokens, and the decoder takes M-RoPE cos/sin (``language.mrope``).
+"""
 
 import argparse
 import asyncio
 import json
 import math
-import re
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from coreai import runtime as rt
 from coreai.authoring import AIModelAsset
 from PIL import Image, ImageOps
+from transformers import AutoTokenizer
+
+# PaddleOCR-VL image processor defaults: the pixel budget of the resized image.
+MIN_PIXELS = 112896
+MAX_PIXELS = 1003520
+# Swift's causalMaskSentinel, the value of a masked attention key.
+MASKED = -40000.0
+PROMPT = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "OCR:"}]}]
 
 
 def array(value):
@@ -37,126 +53,108 @@ async def call(model, name, **inputs):
     return await model.load_function(name)(inputs)
 
 
-def patch_grid(image, config):
-    patch = config["patch_size"]
-    factor = patch * config["spatial_merge_size"]
-    w, h = image.size
-    if h < factor:
-        w, h = round(w * factor / h), factor
-    if w < factor:
-        h, w = round(h * factor / w), factor
-    rw, rh = round(w / factor) * factor, round(h / factor) * factor
-    for key, rounding, outside in [
-        ("min_pixels", math.ceil, rh * rw < config["min_pixels"]),
-        ("max_pixels", math.floor, rh * rw > config["max_pixels"]),
-    ]:
-        if outside:
-            scale = math.sqrt(config[key] / (h * w))
-            rw, rh = [max(factor, rounding(x * scale / factor) * factor) for x in (w, h)]
-    # A very narrow crop can hit the one-cell minimum on its short side.
-    if rw * rh > config["max_pixels"]:
-        if rw >= rh:
-            rw = config["max_pixels"] // (rh * factor) * factor
-        else:
-            rh = config["max_pixels"] // (rw * factor) * factor
-    gw, gh = rw // patch, rh // patch
-    rgb = np.asarray(image.resize((rw, rh), Image.Resampling.BICUBIC), dtype=np.float32) / 127.5 - 1
-    patches = rgb.reshape(gh, patch, gw, patch, 3).transpose(0, 2, 4, 1, 3)
-    return patches.reshape(1, gh * gw, 3, patch, patch).astype(np.float16), gh, gw
+def ocr_size(width, height, block, largest):
+    """The processor's resize: sides in whole ``block``s within the pixel budget, then scaled
+    down, if needed, to fit the largest canvas."""
+    if height < block:
+        width, height = round(width * block / height), block
+    if width < block:
+        height, width = round(height * block / width), block
+    w, h = round(width / block) * block, round(height / block) * block
+    if h * w < MIN_PIXELS or h * w > MAX_PIXELS:
+        budget, rounding = (
+            (MIN_PIXELS, math.ceil) if h * w < MIN_PIXELS else (MAX_PIXELS, math.floor)
+        )
+        scale = math.sqrt(budget / (height * width))
+        w, h = (max(block, rounding(x * scale / block) * block) for x in (width, height))
+    if max(w, h) > largest:
+        scale = largest / max(w, h)
+        w, h = (max(block, math.floor(x * scale / block) * block) for x in (w, h))
+    return w, h
 
 
-async def image_embeddings(models, base, config, image):
-    pixels, h, w = patch_grid(image, config)
-    n = h * w
-    capacity = next((b for b in config["buckets"] if b >= n), None)
-    if capacity is None:
-        raise ValueError(f"Image grid {h} x {w} exceeds the exported projector capacity")
-    pos = F.interpolate(base, size=(h, w), mode="bilinear", align_corners=False)
-    y, x = np.indices((h, w)).reshape(2, n)
-    freq = 10000.0 ** (-np.arange(18) / 18)
-    phase = np.tile(np.concatenate([y[:, None] * freq, x[:, None] * freq], axis=1), (1, 2))[None]
-    vision = await call(
+def letterbox(image, vision):
+    """``pixel_values [1, 3, S, S]`` in [0, 1] with the image at the top left, the matching
+    ``attn_mask [1, N, 1, N]``, the canvas size and the merged-token grid ``(rows, cols)``."""
+    patch, merge = vision["patch_size"], vision["pooling_kernel_size"]
+    block = patch * merge
+    sizes = vision["image_sizes"]
+    w, h = ocr_size(image.width, image.height, block, sizes[-1])
+    canvas = next(size for size in sizes if size >= max(w, h))
+    pixels = np.zeros((1, 3, canvas, canvas), np.float16)
+    resized = image.resize((w, h), Image.Resampling.BICUBIC)
+    pixels[0, :, :h, :w] = (np.asarray(resized, np.float32) / 255).transpose(2, 0, 1)
+    grid = canvas // patch
+    real = np.zeros((grid, grid), bool)
+    real[: h // patch, : w // patch] = True
+    keys = np.where(real.reshape(-1), 0.0, MASKED).astype(np.float16)
+    mask = np.broadcast_to(keys.reshape(1, -1, 1, 1), (1, grid * grid, 1, grid * grid))
+    return pixels, mask, canvas, (h // block, w // block)
+
+
+async def image_embeddings(models, vision, image):
+    pixels, mask, canvas, (rows, cols) = letterbox(image, vision)
+    out = await call(
         models["vision"],
-        "vision",
+        f"encode_image_{canvas}",
         pixel_values=array(pixels),
-        pos_embed=array(pos.permute(0, 2, 3, 1).reshape(1, n, 1152).half().numpy()),
-        rope_cos=array(np.cos(phase).astype(np.float16)),
-        rope_sin=array(np.sin(phase).astype(np.float16)),
-        vision_key_bias=array(np.zeros((1, n, 1, 1), np.float16)),
+        attn_mask=array(mask),
     )
-    padded = np.zeros((1, capacity, 1152), np.float16)
-    padded[:, :n] = vision["vision_hidden_states"].numpy().reshape(1, n, 1152)
-    norm = await call(models["norm"], f"n{capacity}", vision_hidden_states=array(padded))
-    patches = norm["normalized_vision_hidden_states"].numpy()[0, :n]
-    groups = (
-        patches.reshape(h // 2, 2, w // 2, 2, 1152).transpose(0, 2, 1, 3, 4).reshape(n // 4, 4608)
-    )
-    packed = np.zeros((1, 4608, 1, capacity // 4), np.float16)
-    packed[0, :, 0, : n // 4] = groups.T
-    projected = await call(models["mlp"], f"n{capacity}", projector_mlp_input=array(packed))
-    return (
-        projected["image_embeddings_bc1s"].numpy()[0, :, 0, : n // 4].T.copy(),
-        h // 2,
-        w // 2,
-    )
+    features = next(iter(out.values())).numpy()[0]  # [T, hidden] over the canvas
+    side = canvas // (vision["patch_size"] * vision["pooling_kernel_size"])
+    real = features.reshape(side, side, -1)[:rows, :cols]
+    return real.reshape(rows * cols, -1), rows, cols
 
 
-def decode(ids, runtime):
-    data = bytearray()
-    for token in ids:
-        if token in runtime["special_token_ids"]:
-            continue
-        piece = runtime["token_pieces"][token]
-        if re.fullmatch(r"<0x[\da-fA-F]{2}>", piece):
-            data.append(int(piece[3:5], 16))
-        else:
-            data.extend(piece.replace("▁", " ").encode())
-    return data.decode(errors="replace").removeprefix(" ")
+def mrope_angles(positions, mrope):
+    """``[L, 3]`` (time, row, column) positions -> ``[1, L, head_dim]`` angles."""
+    head_dim = mrope["head_dim"]
+    freq = mrope["rope_theta"] ** (-np.arange(0, head_dim, 2) / head_dim)
+    axes = np.repeat(np.arange(3), mrope["mrope_section"])
+    angles = positions[:, axes] * freq
+    return np.concatenate([angles, angles], axis=-1)[None]
 
 
-async def recognize(models, runtime, base, image):
-    template = runtime["template_ids"]
-    cfg = runtime["decoder"]
-    capacity = max(cfg["cache_lengths"])
-    vision = runtime["vision"]
-    # Each merged patch occupies one KV slot. Leave room for generated text.
-    cell_size = vision["patch_size"] * vision["spatial_merge_size"]
-    max_pixels = (capacity - (len(template) - 1) - 128) * cell_size**2
-    vision = dict(vision, max_pixels=min(vision["max_pixels"], max_pixels))
-    visual, h, w = await image_embeddings(models, base, vision, image)
-    start = template.index(runtime["image_token_id"])
-    ids = template[:start] + [runtime["image_token_id"]] * len(visual) + template[start + 1 :]
+async def recognize(models, metadata, image, tokenizer):
+    vision, language = metadata["vision"], metadata["language"]
+    image_token = vision["image_token_id"]
+    template = tokenizer.apply_chat_template(PROMPT, add_generation_prompt=True, tokenize=False)
+    template = tokenizer(template, add_special_tokens=False)["input_ids"]
+    visual, rows, cols = await image_embeddings(models, vision, image)
+    start = template.index(image_token)
+    ids = template[:start] + [image_token] * len(visual) + template[start + 1 :]
+    capacity = language["max_context_length"]
+    if len(ids) >= capacity:
+        raise ValueError(f"OCR prompt has {len(ids)} tokens, exceeding the context of {capacity}")
 
     async def embed(ids):
-        result = await call(models["embed"], "main", token_ids=array(np.array([ids], np.int32)))
-        return result["token_embeddings"].numpy().copy().reshape(1, len(ids), 1, 1024)
+        out = await call(models["embed"], "main", input_ids=array(np.array([ids], np.int32)))
+        return out["embeddings"].numpy().copy()
 
     inputs = await embed(ids)
-    inputs[0, start : start + len(visual), 0] = visual
-    y, x = np.indices((h, w)).reshape(2, -1)
+    inputs[0, start : start + len(visual)] = visual
+    y, x = np.indices((rows, cols)).reshape(2, -1)
+    after = len(template) - start - 1
     positions = np.vstack(
         [
             np.repeat(np.arange(start)[:, None], 3, axis=1),
             start + np.stack([np.zeros_like(x), y, x], axis=1),
-            start + max(h, w) + np.repeat(np.arange(len(template) - start - 1)[:, None], 3, axis=1),
+            start + max(rows, cols) + np.repeat(np.arange(after)[:, None], 3, axis=1),
         ]
     )
-    freq = cfg["rope_theta"] ** (-np.arange(64) / 64)
-    axes = np.repeat(np.arange(3), cfg["mrope_section"])
+    mrope = language["mrope"]
+    decoder = models["decoder"].load_function("main")
+    # The KV cache shapes come from the decoder's state descriptors.
     state = {
-        k: array(np.zeros((18, 1, 2, capacity, 128), np.float16))
-        for k in ("key_cache", "value_cache")
+        name: array(np.zeros(tuple(decoder.desc.state_descriptor(name).shape), np.float16))
+        for name in decoder.desc.state_names
     }
-    fn = models["decoder"].load_function("main")
-    generated = []
-    length = len(ids)
-    if length > capacity:
-        raise ValueError(f"OCR prompt has {length} tokens, exceeding cache length {capacity}")
-    while length <= capacity:
-        angles = np.tile(positions[:, axes] * freq, (1, 2))[None, None]
-        result = await fn(
+    generated, length = [], len(ids)
+    while length < capacity:
+        angles = mrope_angles(positions, mrope)
+        result = await decoder(
             dict(
-                transformer_input=array(inputs),
+                inputs_embeds=array(inputs),
                 rope_cos=array(np.cos(angles).astype(np.float16)),
                 rope_sin=array(np.sin(angles).astype(np.float16)),
                 position_ids=array(np.arange(length, dtype=np.int32)[None]),
@@ -164,8 +162,8 @@ async def recognize(models, runtime, base, image):
             state=state,
         )
         token = int(result["logits"].numpy().argmax())
-        if token == runtime["eos_token_id"]:
-            return decode(generated, runtime)
+        if token == tokenizer.eos_token_id:
+            return tokenizer.decode(generated, skip_special_tokens=True)
         generated.append(token)
         inputs = await embed([token])
         positions = np.full((1, 3), positions.max() + 1)
@@ -208,34 +206,26 @@ async def detect_regions(image, layout_path):
 
 
 async def read_image(image_path, ocr_dir, layout=None):
-    runtime = json.loads((ocr_dir / "paddleocr_runtime.json").read_text())
-    table = np.fromfile(ocr_dir / "vision_pos_base.f32", dtype="<f4").reshape(27, 27, 1152)
-    base = torch.from_numpy(table).permute(2, 0, 1)[None]
+    metadata = json.loads((ocr_dir / "metadata.json").read_text())
+    tokenizer = AutoTokenizer.from_pretrained(ocr_dir / "tokenizer", local_files_only=True)
+    # The decoder's input length grows by one each token. Python's SpecializationOptions has no
+    # `expectFrequentReshapes` (Swift sets it), so on the GPU each new length respecializes the
+    # graph, Neural Engine compile included, and leaves files in the MPSGraph temp folder.
     options = rt.SpecializationOptions.cpu_only()
-
-    async def load(stack, folder, pattern, options):
-        matches = list(folder.glob(pattern))
-        if len(matches) != 1:
-            raise ValueError(f"Expected one {pattern} in {folder}, found {len(matches)}")
-        return await stack.enter_async_context(AIModelAsset.load(matches[0]).executable(options))
 
     with Image.open(image_path) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
     async with AsyncExitStack() as stack:
         models = {
-            key: await load(stack, ocr_dir, pattern, options)
-            for key, pattern in [
-                ("vision", "vision.aimodel"),
-                ("norm", "projector_norm_fp16.aimodel"),
-                ("mlp", "projector_mlp_*.aimodel"),
-                ("embed", "embed_*.aimodel"),
-                ("decoder", "decoder_macos_*.aimodel"),
-            ]
+            role: await stack.enter_async_context(
+                AIModelAsset.load(ocr_dir / metadata["assets"][key]).executable(options)
+            )
+            for role, key in (("vision", "vision"), ("embed", "embedding"), ("decoder", "main"))
         }
         if layout is None:
-            return await recognize(models, runtime, base, image)
+            return await recognize(models, metadata, image, tokenizer)
         texts = [
-            await recognize(models, runtime, base, region)
+            await recognize(models, metadata, region, tokenizer)
             async for region in detect_regions(image, layout)
         ]
         return "\n".join(texts)

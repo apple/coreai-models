@@ -30,9 +30,7 @@ Options:
 
 ## Bundle layout
 
-PaddleOCR uses a [region recognition bundle](../paddleocr_vl/README.md). Qwen3-VL and Muse Glimmer use the following standard bundle.
-
-The standard export produces a `<name>/` directory (`metadata.json` `kind=vlm`)
+The export produces a `<name>/` directory (`metadata.json` `kind=vlm`)
 with asset roles consumed by the Swift runner's `ModelBundle`:
 
 | Asset       | File             | Role                                            |
@@ -41,6 +39,11 @@ with asset roles consumed by the Swift runner's `ModelBundle`:
 | `embedding` | `embed.aimodel`  | Token-embedding lookup (`input_ids → embeds`)   |
 | `vision`    | `vision.aimodel` | Vision encoder (`pixel_values → image_features`)|
 | —           | `tokenizer/`     | Embedded HuggingFace tokenizer                  |
+
+PaddleOCR-VL [differs in two ways](../paddleocr_vl/README.md#bundle-layout): its vision asset
+has one `encode_image_<size>` function per canvas size (`vision.image_sizes`, as Gemma 4), and
+its decoder takes multimodal RoPE cos/sin in place of `position_ids`. On iOS the decoder embeds
+its own tokens, so there is no `embedding` asset.
 
 ## Adding a model
 

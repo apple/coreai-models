@@ -21,3 +21,17 @@ kmeans_palettization_config:
         n_bits: 8
         granularity:
           type: per_tensor
+
+# The iOS Neural Engine decoder: 8-bit k-means palettization, one lookup table per tensor,
+# as the Sana Sprint Neural Engine transformer. The Neural Engine runs palettized weights;
+# per-block linear quantization (above, for the macOS GPU decoder) falls off it.
+neural_engine_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 8
+        granularity:
+          type: per_tensor
+  module_type_configs:
+    # The token table is quantized per tensor to int8 by the decoder itself.
+    torch.nn.modules.sparse.Embedding: null
