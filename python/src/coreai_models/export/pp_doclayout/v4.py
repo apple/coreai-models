@@ -1,7 +1,15 @@
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
 """Export PP-DocLayoutV4 at its native 800 × 800 processor resolution."""
 
 import coreai_torch
 import torch
+from transformers import AutoModelForObjectDetection
+
+from coreai_models.export.metadata import build_aimodel_metadata
 
 from .transformer import grid_sampler_bilinear_zeros_align_false_height_tiled
 
@@ -72,10 +80,8 @@ def export_v4_cpu(output, *, mode):
 
 
 def export_v4(output, *, mode, cpu_only=False):
-    from transformers import PPDocLayoutV4ForObjectDetection
-
     detector = (
-        PPDocLayoutV4ForObjectDetection.from_pretrained(
+        AutoModelForObjectDetection.from_pretrained(
             MODEL_ID, revision=REVISION, attn_implementation="eager", use_kernels=False
         )
         .eval()
@@ -102,5 +108,6 @@ def export_v4(output, *, mode, cpu_only=False):
         program.run_decompositions(table), input_names=["pixel_values"], output_names=OUTPUT_NAMES
     )
     converter.to_coreai().save_asset(
-        output / ("layout_cpu_fp16.aimodel" if cpu_only else "layout_fp16.aimodel")
+        output / ("layout_cpu_fp16.aimodel" if cpu_only else "layout_fp16.aimodel"),
+        build_aimodel_metadata(MODEL_ID),
     )

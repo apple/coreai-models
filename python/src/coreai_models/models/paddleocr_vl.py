@@ -1,258 +1,101 @@
-from pathlib import Path
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
+"""Checkpoint names and multimodal RoPE shared by the macOS and iOS PaddleOCR-VL models.
+
+PaddleOCR-VL's text decoder uses three-axis multimodal RoPE (M-RoPE): an image token's
+position is (time, row, column) and a text token's is the same index on all three axes.
+The Core AI graphs take the selected cos/sin as ``rope_cos``/``rope_sin`` inputs rather
+than gathering them from ``position_ids`` in the graph, as ``primitives/ios/rope.py``
+describes for multi-position models.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
 
 import torch
-import torch.nn.functional as F
-from safetensors import safe_open
-from torch import nn
 
-DTYPE = torch.float16
+#: Prefixes of the text decoder and the vision tower in the original checkpoint.
+TEXT_PREFIXES = ("model.layers.", "model.norm.", "model.embed_tokens.", "lm_head.")
+VISION_PREFIXES = ("visual.vision_model.", "mlp_AR.")
 
-
-def copy_tensor_(
-    target: torch.Tensor,
-    source: torch.Tensor,
-):
-    with torch.no_grad():
-        target.copy_(
-            source.to(
-                device=target.device,
-                dtype=target.dtype,
-            )
-        )
+# Transformers module names -> original checkpoint names, for state dicts taken from
+# ``PaddleOCRVLForConditionalGeneration`` rather than read from the safetensors files.
+_HF_MODULE_PREFIXES = (
+    ("model.visual.", "visual."),
+    ("model.projector.", "mlp_AR."),
+    ("model.language_model.", "model."),
+)
 
 
-def rotate_half(
-    x: torch.Tensor,
+def to_checkpoint_names(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Rename a Transformers ``PaddleOCRVLForConditionalGeneration`` state dict to the
+    checkpoint's own tensor names. Names already in checkpoint form pass through."""
+    renamed = {}
+    for name, tensor in state_dict.items():
+        for module_prefix, checkpoint_prefix in _HF_MODULE_PREFIXES:
+            if name.startswith(module_prefix):
+                name = checkpoint_prefix + name.removeprefix(module_prefix)
+                break
+        renamed[name] = tensor
+    return renamed
+
+
+def mrope_position_ids(
+    prompt_ids: Sequence[int], image_token_id: int, grid: tuple[int, int] | None
 ) -> torch.Tensor:
-    half = x.shape[-1] // 2
+    """``[L, 3]`` (time, row, column) positions of a prompt with at most one image.
 
+    ``grid`` is the image's merged-token grid ``(rows, columns)``; the prompt must hold
+    ``rows * columns`` consecutive ``image_token_id`` placeholders. Text after the image
+    continues from ``max(rows, columns)`` past the image's first position, as in
+    ``PaddleOCRVLModel.get_rope_index``.
+    """
+    ids = list(prompt_ids)
+    count = ids.count(image_token_id)
+    if grid is None:
+        if count:
+            raise ValueError(f"prompt has {count} image tokens but no image grid")
+        return torch.arange(len(ids)).unsqueeze(-1).expand(-1, 3)
+    rows, columns = grid
+    if count != rows * columns:
+        raise ValueError(f"prompt has {count} image tokens, expected {rows} x {columns}")
+    start = ids.index(image_token_id)
+    if ids[start : start + count] != [image_token_id] * count:
+        raise ValueError("image tokens must be consecutive")
+    row, column = torch.meshgrid(torch.arange(rows), torch.arange(columns), indexing="ij")
+    image = torch.stack((torch.zeros(count, dtype=torch.long), row.flatten(), column.flatten()), -1)
+    after = torch.arange(len(ids) - start - count) + start + max(rows, columns)
     return torch.cat(
         (
-            -x[..., half:],
-            x[..., :half],
-        ),
-        dim=-1,
+            torch.arange(start).unsqueeze(-1).expand(-1, 3),
+            image + start,
+            after.unsqueeze(-1).expand(-1, 3),
+        )
     )
 
 
-def apply_selected_mrope(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    rope_cos: torch.Tensor,
-    rope_sin: torch.Tensor,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-]:
-    q = q * rope_cos + rotate_half(q) * rope_sin
+def mrope_cos_sin(
+    positions: torch.Tensor,
+    *,
+    head_dim: int,
+    rope_theta: float,
+    mrope_section: Sequence[int],
+    dtype: torch.dtype = torch.float16,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``rope_cos``/``rope_sin`` ``[1, L, head_dim]`` for ``[L, 3]`` M-RoPE positions.
 
-    k = k * rope_cos + rotate_half(k) * rope_sin
-
-    return (
-        q,
-        k,
-    )
-
-
-class ProjectorNormCoreAI(nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        self.pre_norm = nn.LayerNorm(
-            1152,
-            eps=1e-5,
-            dtype=DTYPE,
-        )
-
-    def forward(
-        self,
-        vision_hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.pre_norm(vision_hidden_states)
-
-
-class ProjectorMLPCoreAI(nn.Module):
-    def __init__(self):
-        super().__init__()
-
-        self.linear_1 = nn.Conv2d(
-            in_channels=4608,
-            out_channels=4608,
-            kernel_size=1,
-            stride=1,
-            padding=0,
-            bias=True,
-            dtype=DTYPE,
-        )
-
-        self.linear_2 = nn.Conv2d(
-            in_channels=4608,
-            out_channels=1024,
-            kernel_size=1,
-            stride=1,
-            padding=0,
-            bias=True,
-            dtype=DTYPE,
-        )
-
-    def forward(
-        self,
-        projector_mlp_input: torch.Tensor,
-    ) -> torch.Tensor:
-        x = self.linear_1(projector_mlp_input)
-
-        # Keep the same GELU semantics that passed
-        # the standalone h17p AOT probe.
-        x = F.gelu(x)
-
-        x = self.linear_2(x)
-
-        return x
-
-
-def load_projector_norm_weights(
-    model: ProjectorNormCoreAI,
-    weights_path: Path,
-):
-    print("LOAD PROJECTOR NORM WEIGHTS")
-
-    with safe_open(
-        str(weights_path),
-        framework="pt",
-        device="cpu",
-    ) as f:
-        keys = set(f.keys())
-
-        required = [
-            "mlp_AR.pre_norm.weight",
-            "mlp_AR.pre_norm.bias",
-        ]
-
-        for key in required:
-            if key not in keys:
-                raise RuntimeError(f"Missing projector tensor: {key}")
-
-        copy_tensor_(
-            model.pre_norm.weight,
-            f.get_tensor("mlp_AR.pre_norm.weight"),
-        )
-
-        copy_tensor_(
-            model.pre_norm.bias,
-            f.get_tensor("mlp_AR.pre_norm.bias"),
-        )
-
-    print(
-        "pre_norm.weight:",
-        tuple(model.pre_norm.weight.shape),
-    )
-
-    print(
-        "pre_norm.bias:",
-        tuple(model.pre_norm.bias.shape),
-    )
-
-
-def load_projector_mlp_weights(
-    model: ProjectorMLPCoreAI,
-    weights_path: Path,
-):
-    print("LOAD PROJECTOR MLP WEIGHTS")
-
-    with safe_open(
-        str(weights_path),
-        framework="pt",
-        device="cpu",
-    ) as f:
-        keys = set(f.keys())
-
-        required = [
-            "mlp_AR.linear_1.weight",
-            "mlp_AR.linear_1.bias",
-            "mlp_AR.linear_2.weight",
-            "mlp_AR.linear_2.bias",
-        ]
-
-        for key in required:
-            if key not in keys:
-                raise RuntimeError(f"Missing projector tensor: {key}")
-
-        copy_tensor_(
-            model.linear_1.weight,
-            f.get_tensor("mlp_AR.linear_1.weight").unsqueeze(-1).unsqueeze(-1),
-        )
-
-        copy_tensor_(
-            model.linear_1.bias,
-            f.get_tensor("mlp_AR.linear_1.bias"),
-        )
-
-        copy_tensor_(
-            model.linear_2.weight,
-            f.get_tensor("mlp_AR.linear_2.weight").unsqueeze(-1).unsqueeze(-1),
-        )
-
-        copy_tensor_(
-            model.linear_2.bias,
-            f.get_tensor("mlp_AR.linear_2.bias"),
-        )
-
-    print(
-        "linear_1 Conv2d:",
-        tuple(model.linear_1.weight.shape),
-    )
-
-    print(
-        "linear_2 Conv2d:",
-        tuple(model.linear_2.weight.shape),
-    )
-
-
-class TextEmbeddingCoreAI(nn.Module):
-    def __init__(
-        self,
-        vocab_size: int,
-        hidden_size: int,
-        padding_idx: int | None,
-    ):
-        super().__init__()
-
-        self.embed_tokens = nn.Embedding(
-            vocab_size,
-            hidden_size,
-            padding_idx=padding_idx,
-            dtype=DTYPE,
-        )
-
-    def forward(
-        self,
-        token_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.embed_tokens(token_ids)
-
-
-def load_embedding_weights(
-    model: TextEmbeddingCoreAI,
-    weights_path: Path,
-):
-    print("LOAD EMBEDDING WEIGHTS")
-
-    key = "model.embed_tokens.weight"
-
-    with safe_open(
-        str(weights_path),
-        framework="pt",
-        device="cpu",
-    ) as f:
-        if key not in set(f.keys()):
-            raise RuntimeError(f"Missing tensor: {key}")
-
-        copy_tensor_(
-            model.embed_tokens.weight,
-            f.get_tensor(key),
-        )
-
-    print(
-        key,
-        tuple(model.embed_tokens.weight.shape),
-    )
+    Frequency band ``i`` takes its angle from axis ``axes[i]``, where the bands are split
+    by ``mrope_section`` (time, row, column), and the half-dim table is doubled for
+    rotate-half, matching ``apply_multimodal_rotary_pos_emb``.
+    """
+    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    if sum(mrope_section) != inv_freq.numel():
+        raise ValueError(f"mrope_section {list(mrope_section)} does not cover head_dim {head_dim}")
+    axes = torch.repeat_interleave(torch.arange(3), torch.tensor(list(mrope_section)))
+    angles = positions.float()[:, axes] * inv_freq  # [L, head_dim / 2]
+    angles = torch.cat((angles, angles), -1).unsqueeze(0)
+    return angles.cos().to(dtype), angles.sin().to(dtype)

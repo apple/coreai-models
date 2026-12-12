@@ -1,98 +1,53 @@
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
+"""Pinned checkpoints and the static shapes of the PaddleOCR-VL export."""
+
 CHECKPOINT_REVISIONS = {
     "PaddlePaddle/PaddleOCR-VL-1.6": "cdc88f5feff0e4079e75863205053a68358e52f7",
     "PaddlePaddle/PaddleOCR-VL-1.8": "104b2c073daf3dd0fa96d2f1eca46c5002f0e6f5",
 }
 
-ROPE_GROUP_HEADS = 8
-
+#: Decoder context. The iOS graphs are specialized over cache lengths 256..MAX_CONTEXT.
 MAX_CONTEXT = 2048
 
-BUCKETS = [
-    576,
-    640,
-    1024,
-    1536,
-    2048,
-    3072,
-    4096,
-    4608,
-    5120,
-]
+#: Square canvas sizes of the vision encoder, one ``encode_image_<size>`` function each.
+#: Multiples of patch_size * spatial_merge_size (28). The largest holds 4096 patches,
+#: and an image larger than it is scaled down to fit.
+IMAGE_SIZES = (448, 672, 896)
 
-BUCKET_GRIDS = {
-    576: (32, 18),
-    640: (32, 20),
-    1024: (32, 32),
-    1536: (48, 32),
-    2048: (64, 32),
-    3072: (64, 48),
-    4096: (64, 64),
-    4608: (72, 64),
-    5120: (80, 64),
+#: Compression preset -> weight bits of the decoder and the projector MLP palette.
+COMPRESSION_BITS = {"none": 0, "int8": 8, "int4": 4}
+
+_TEXT = {
+    "hidden_size": 1024,
+    "intermediate_size": 3072,
+    "num_hidden_layers": 18,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 128,
+    "vocab_size": 103424,
+}
+_VISION = {
+    "hidden_size": 1152,
+    "intermediate_size": 4304,
+    "num_hidden_layers": 27,
+    "num_attention_heads": 16,
+    "patch_size": 14,
+    "spatial_merge_size": 2,
 }
 
-DEFAULT_BUCKET = 640
 
-PATCH_SIZE = 14
-
-SPATIAL_MERGE_SIZE = 2
-
-MIN_PIXELS = 112896
-
-MAX_PIXELS = 1003520
-
-DECODER_QUERY_LENGTHS = (
-    8,
-    16,
-    64,
-)
-
-DECODER_CACHE_LENGTHS = (1024,)
-
-DECODER_REFERENCE_Q = 8
-
-DECODER_REFERENCE_CACHE = MAX_CONTEXT
-
-DECODER_Q8_TRACE_LEN = 2
-
-PROJECTOR_NORM_BUCKETS = list(BUCKETS)
-
-
-def require_model_config(config):
-    expected = {
-        "hidden_size": 1024,
-        "intermediate_size": 3072,
-        "num_hidden_layers": 18,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 2,
-        "head_dim": 128,
-        "vocab_size": 103424,
-    }
-
-    for name, value in expected.items():
-        actual = int(getattr(config, name))
-
-        if actual != value:
-            raise RuntimeError(f"Unexpected config.{name}: {actual}, expected {value}")
-
-    vision = config.vision_config
-
-    vision_expected = {
-        "hidden_size": 1152,
-        "intermediate_size": 4304,
-        "num_hidden_layers": 27,
-        "num_attention_heads": 16,
-        "patch_size": 14,
-        "spatial_merge_size": 2,
-    }
-
-    for name, value in vision_expected.items():
-        actual = int(getattr(vision, name))
-
-        if actual != value:
-            raise RuntimeError(f"Unexpected vision_config.{name}: {actual}, expected {value}")
-
-    sections = list(config.rope_scaling["mrope_section"])
-
+def require_model_config(config) -> None:
+    """Refuse a checkpoint whose architecture differs from the released 1.6 and 1.8 ones,
+    which these static shapes and recipes were validated on."""
+    for section, expected in ((config.text_config, _TEXT), (config.vision_config, _VISION)):
+        for name, value in expected.items():
+            actual = int(getattr(section, name))
+            if actual != value:
+                raise ValueError(f"Unexpected {name}: {actual}, expected {value}")
+    sections = list(config.text_config.rope_parameters["mrope_section"])
     if sections != [16, 24, 24]:
-        raise RuntimeError(f"Unexpected mrope_section: {sections}")
+        raise ValueError(f"Unexpected mrope_section: {sections}")
