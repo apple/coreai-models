@@ -107,13 +107,17 @@ package final class LatentReasoningPipelinedEngine: LatentReasoningPipeline {
         }
         guard maxSteps > 0 else { return LatentPipelineTiming(steps: 0, seconds: 0) }
 
-        // The GPU is idle: every run drains before it returns.
+        // Every earlier run drains before it returns. The chunks below write the state the first
+        // unit reads, so wait for them before that unit is encoded.
         var remaining = tokens[...]
+        var encodedChunk = false
         while remaining.count > 1 {
             let chunk = remaining.prefix(min(model.chunkSize, remaining.count - 1))
             try model.encodePrefill(chunk)
+            encodedChunk = true
             remaining = remaining.dropFirst(chunk.count)
         }
+        if encodedChunk { await model.stream.currentWorkCompleted() }
         let firstPosition = model.position
         var window = LatentPipelineWindow(
             first: nextUnit, firstPosition: firstPosition, maxSteps: maxSteps,

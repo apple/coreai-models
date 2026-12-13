@@ -1449,7 +1449,11 @@ struct EngineImpl: ~Copyable {
         // Prefill the prompt, then sample from the tokens prefill left behind.
         // Skip it entirely if the prompt is empty (prefix-cached continuation).
         if !prompt.isEmpty {
+            let prefillStart = processedTokenCount
             let prefillTokens = try await prefill(prompt: prompt)
+            // The next step reads the KV and recurrent state these chunks wrote. Wait for them
+            // first, or the step can read state the prefill has not finished writing.
+            await awaitPrefillWrites(since: prefillStart)
 
             // Process the remaining prompt tokens with sampling
             try await _encodeNextStepGPU(
@@ -1531,7 +1535,10 @@ struct EngineImpl: ~Copyable {
         try kvCache.ensureCapacity(forContextLength: totalNeeded, queue: pipelineQueue)
 
         // The grammar starts after the prompt, so the prompt prefills as it does in runCompletion.
+        let prefillStart = processedTokenCount
         let prefillTokens = Array(try await prefill(prompt: prompt))
+        // The sampling step below reads the state those chunks wrote (see runCompletion).
+        await awaitPrefillWrites(since: prefillStart)
 
         // Fill initial bitmask — the first generated token must also be constrained
         // (e.g. JSON schema requires '{' as first character, not '<think>')
@@ -1604,7 +1611,9 @@ struct EngineImpl: ~Copyable {
                     StateHandlerFactory.writeFirstStepEvicts(
                         offset: processedTokenCount, queryLength: jumpStep.count, ringCapacity: ring)
                 {
+                    let prefillStart = processedTokenCount
                     jumpStep = Array(try await prefill(prompt: jumpStep))
+                    await awaitPrefillWrites(since: prefillStart)
                 }
 
                 lastToken = try await withCheckedThrowingContinuation { cont in
@@ -1927,6 +1936,13 @@ struct EngineImpl: ~Copyable {
             )
         }
         return prompt
+    }
+
+    /// Waits for the prefill chunks encoded since `start`, if any, before a step that reads their state.
+    /// A prefill that encoded nothing (one token, or the sampled tail alone) leaves the count unchanged.
+    private func awaitPrefillWrites(since start: Int) async {
+        guard processedTokenCount != start else { return }
+        await computeStream.currentWorkCompleted()
     }
 
     /// Chunk size for prefill through `function`.
