@@ -285,6 +285,34 @@ struct ToolCallDialectTests {
         #expect(tok.capturedAdditionalContext == nil)
     }
 
+    // FM path: a past call and its result reach a template that drops them as the server writes them.
+    @Test("FM makeTokens writes a past call and its result as the server does")
+    func fmToolHistoryMatchesServer() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let detection = ToolHistoryTemplates.detection
+        let toolHistory = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: detection)
+        let call = Transcript.ToolCall(
+            id: "c1", toolName: "get_weather", arguments: try GeneratedContent(json: #"{"city":"Paris"}"#))
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "get_weather", segments: [.text(Transcript.TextSegment(content: "18C, sunny"))])
+        let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [
+                .prompt(makePrompt("What's the weather in Paris?")), .toolCalls(Transcript.ToolCalls([call])),
+                .toolOutput(output),
+            ],
+            using: tokenizer,
+            toolCallDetection: detection,
+            toolHistory: toolHistory)
+        #expect(
+            tokenizer.decode(tokens: tokens) == """
+                <|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n\
+                <|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>\
+                <|im_end|>\n<|im_start|>user\n<tool_response>\n18C, sunny\n</tool_response><|im_end|>\n
+                """)
+    }
+
     private func makePrompt(_ text: String) -> Transcript.Prompt {
         Transcript.Prompt(segments: [.text(Transcript.TextSegment(content: text))])
     }

@@ -383,4 +383,62 @@ struct ChatTemplateRenderingTests {
         let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
         #expect(qwen.templateCallId("call_ab12cd34") == "call_ab12cd34")
     }
+
+    /// Drops `tool_calls` and renders role `tool` as a user turn, as SmolLM3's template does. One line, so its
+    /// newlines are the `\n` escapes.
+    private static let dropsCalls =
+        "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
+        + "{% if m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
+        + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// A weather call and its result, as an agent sends them back.
+    private static let weatherHistory = #"""
+        {"model": "m",
+         "messages": [
+           {"role": "user", "content": "What's the weather in Paris?"},
+           {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+             "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+           {"role": "tool", "tool_call_id": "c1", "content": "18C, sunny"}]}
+        """#
+
+    @Test("A past call and its result reach a template that drops them, as the model writes them")
+    func pastCallWrittenInMarkers() async throws {
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(Self.weatherHistory.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: Self.dropsCalls,
+            additionalSpecialTokens: [
+                "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        let toolHistory = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: detection)
+
+        let prompt = tokenizer.decode(
+            tokens: try tokenizeMessages(
+                request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection,
+                toolHistory: toolHistory))
+        #expect(
+            prompt == """
+                <|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n\
+                <|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>\
+                <|im_end|>\n<|im_start|>user\n<tool_response>\n18C, sunny\n</tool_response><|im_end|>\n
+                """)
+    }
+
+    @Test("The template mode gives the same tokens as a request without the parameter")
+    func templateModeIsUnchanged() async throws {
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(Self.weatherHistory.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: Self.dropsCalls)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+
+        let withoutParameter = try tokenizeMessages(
+            request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection)
+        let withTemplate = try tokenizeMessages(
+            request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection,
+            toolHistory: .template)
+        #expect(withTemplate == withoutParameter)
+    }
 }

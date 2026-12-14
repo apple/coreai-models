@@ -1,0 +1,263 @@
+// Copyright 2026 Apple Inc.
+//
+// Use of this source code is governed by a BSD-3-clause license that can
+// be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
+import Foundation
+import TestUtilities
+import Testing
+import Tokenizers
+
+@testable import CoreAILanguageModels
+
+/// Chat templates for the tool-history tests, written on one line so their newlines are the `\n` escapes.
+enum ToolHistoryTemplates {
+    /// Drops `tool_calls` and renders role `tool` as a user turn, as SmolLM3's template does.
+    static let dropsCalls =
+        "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
+        + "{% if m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
+        + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// Renders each past call and wraps each tool result, as Qwen's template does.
+    static let rendersHistory =
+        "{% for m in messages %}{% if m.role == 'assistant' and m.tool_calls %}<|im_start|>assistant\n"
+        + "{% for tc in m.tool_calls %}<tool_call>\n{{ tc.function | tojson }}\n</tool_call>{% endfor %}<|im_end|>\n"
+        + "{% elif m.role == 'tool' %}<|im_start|>user\n<tool_response>\n{{ m.content }}\n</tool_response><|im_end|>\n"
+        + "{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// Fails on a tool result, so the probe cannot render.
+    static let throwsOnToolResult =
+        "{% for m in messages %}{% if m.role == 'tool' %}{{ raise_exception('no tools') }}{% endif %}"
+        + "{{ m.content }}{% endfor %}"
+
+    static let callMarkers = ["<tool_call>", "</tool_call>"]
+    static let responseMarkers = ["<tool_response>", "</tool_response>"]
+    static let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+
+    /// The tokenizer for `template`, with `tokens` as one-token vocabulary entries.
+    static func tokenizer(_ template: String, tokens: [String]) async throws -> any Tokenizer {
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template, additionalSpecialTokens: tokens)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        return try await AutoTokenizer.from(modelFolder: directory)
+    }
+}
+
+@Suite("Tool history rendering")
+struct ToolHistoryRenderingTests {
+    private let callPair = MarkerPair(open: "<tool_call>", close: "</tool_call>")
+    private let responsePair = MarkerPair(open: "<tool_response>", close: "</tool_response>")
+
+    private var rendering: ToolHistoryRendering {
+        ToolHistoryRendering(callMarkers: callPair, responseMarkers: responsePair, summary: "test")
+    }
+
+    // MARK: - pythonStyleJSON
+
+    @Test("pythonStyleJSON re-spaces like json.dumps and keeps key order and string bytes")
+    func pythonStyleJSONSpacing() {
+        #expect(ToolHistoryRendering.pythonStyleJSON(#"{"path":"a.py"}"#) == #"{"path": "a.py"}"#)
+        #expect(
+            ToolHistoryRendering.pythonStyleJSON(#"{"a":{"b":[1,2]},"c":"x, y: z"}"#)
+                == #"{"a": {"b": [1, 2]}, "c": "x, y: z"}"#)
+        #expect(ToolHistoryRendering.pythonStyleJSON(#"{"q":"say \"hi\", ok"}"#) == #"{"q": "say \"hi\", ok"}"#)
+        #expect(ToolHistoryRendering.pythonStyleJSON(#"{ "a" : 1 }"#) == #"{"a": 1}"#)
+        #expect(ToolHistoryRendering.pythonStyleJSON("{}") == "{}")
+    }
+
+    // MARK: - callText
+
+    @Test("callText writes a call between the markers, arguments in Python's spacing")
+    func callTextFormat() {
+        #expect(
+            rendering.callText(name: "read", arguments: #"{"path":"a.py"}"#)
+                == "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"a.py\"}}\n</tool_call>")
+        #expect(
+            rendering.callText(name: "read", arguments: "")
+                == "<tool_call>\n{\"name\": \"read\", \"arguments\": {}}\n</tool_call>")
+        #expect(
+            rendering.callText(name: "read", arguments: "not json")
+                == "<tool_call>\n{\"name\": \"read\", \"arguments\": \"not json\"}\n</tool_call>")
+        #expect(ToolHistoryRendering.template.callText(name: "read", arguments: "{}") == nil)
+    }
+
+    // MARK: - apply
+
+    private func call(_ name: String, _ arguments: String) -> [(name: String, arguments: String)] {
+        [(name: name, arguments: arguments)]
+    }
+
+    @Test("apply moves a past call into empty assistant content and drops tool_calls")
+    func applyMovesCall() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "user", "content": "hi"],
+            ["role": "assistant", "content": "", "tool_calls": ["stands in for a template value"]],
+            ["role": "tool", "tool_call_id": "c1", "content": "18C, sunny"],
+        ]
+        let out = rendering.apply(messages, calls: [1: call("read", #"{"path":"a.py"}"#)])
+        #expect(out[1]["tool_calls"] == nil)
+        #expect(
+            out[1]["content"] as? String
+                == "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"a.py\"}}\n</tool_call>")
+    }
+
+    @Test("apply keeps assistant text and puts the call on the next line")
+    func applyKeepsText() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "assistant", "content": "I'll read it.", "tool_calls": ["x"]]
+        ]
+        let out = rendering.apply(messages, calls: [0: call("read", "{}")])
+        #expect(
+            out[0]["content"] as? String
+                == "I'll read it.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {}}\n</tool_call>")
+    }
+
+    @Test("apply joins two calls in one assistant turn with a newline")
+    func applyTwoCalls() {
+        let messages: [[String: any Sendable]] = [["role": "assistant", "content": "", "tool_calls": ["x"]]]
+        let out = rendering.apply(
+            messages, calls: [0: [(name: "a", arguments: "{}"), (name: "b", arguments: #"{"x":1}"#)]])
+        #expect(
+            out[0]["content"] as? String
+                == "<tool_call>\n{\"name\": \"a\", \"arguments\": {}}\n</tool_call>\n"
+                + "<tool_call>\n{\"name\": \"b\", \"arguments\": {\"x\": 1}}\n</tool_call>")
+    }
+
+    @Test("apply appends the call as a text part when the assistant content is a parts array")
+    func applyPartsContent() {
+        let parts: [[String: any Sendable]] = [["type": "text", "text": "I'll read it."]]
+        let messages: [[String: any Sendable]] = [["role": "assistant", "content": parts, "tool_calls": ["x"]]]
+        let out = rendering.apply(messages, calls: [0: call("read", "{}")])
+        let content = out[0]["content"] as? [[String: any Sendable]]
+        #expect(content?.count == 2)
+        #expect(content?.last?["type"] as? String == "text")
+        #expect(
+            content?.last?["text"] as? String
+                == "<tool_call>\n{\"name\": \"read\", \"arguments\": {}}\n</tool_call>")
+    }
+
+    @Test("apply wraps a tool result in the response markers")
+    func applyWrapsResult() {
+        let messages: [[String: any Sendable]] = [["role": "tool", "tool_call_id": "c1", "content": "18C, sunny"]]
+        let out = rendering.apply(messages, calls: [:])
+        #expect(out[0]["content"] as? String == "<tool_response>\n18C, sunny\n</tool_response>")
+        #expect(out[0]["tool_call_id"] as? String == "c1")
+    }
+
+    @Test("apply keeps consecutive tool results as separate turns, each wrapped")
+    func applyKeepsConsecutiveResults() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "assistant", "content": "", "tool_calls": ["x"]],
+            ["role": "tool", "tool_call_id": "c1", "content": "a.txt"],
+            ["role": "tool", "tool_call_id": "c2", "content": "b.txt"],
+        ]
+        let out = rendering.apply(messages, calls: [0: [(name: "ls", arguments: "{}"), (name: "ls", arguments: "{}")]])
+        #expect(out.count == 3)
+        #expect(out[1]["tool_call_id"] as? String == "c1")
+        #expect(out[1]["content"] as? String == "<tool_response>\na.txt\n</tool_response>")
+        #expect(out[2]["tool_call_id"] as? String == "c2")
+        #expect(out[2]["content"] as? String == "<tool_response>\nb.txt\n</tool_response>")
+    }
+
+    @Test("The template rendering leaves messages untouched")
+    func templateIsIdentity() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "assistant", "content": "", "tool_calls": ["x"]],
+            ["role": "tool", "tool_call_id": "c1", "content": "18C, sunny"],
+        ]
+        let out = ToolHistoryRendering.template.apply(messages, calls: [0: call("read", "{}")])
+        #expect(out.count == 2)
+        #expect(out[0]["tool_calls"] != nil)
+        #expect(out[0]["content"] as? String == "")
+        #expect(out[1]["content"] as? String == "18C, sunny")
+    }
+
+    // MARK: - resolve
+
+    @Test("auto on a template that drops calls, with the one-token pair, is markers plus response")
+    func autoSmolWithPair() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(resolved.callMarkers == callPair)
+        #expect(resolved.responseMarkers == responsePair)
+        #expect(
+            resolved.summary
+                == "auto -> markers+response (template drops tool_calls; role tool renders as user; "
+                + "<tool_response> is one token)")
+    }
+
+    @Test("auto on a template that drops calls, without the response pair, is markers only")
+    func autoSmolWithoutPair() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls, tokens: ToolHistoryTemplates.callMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(resolved.callMarkers == callPair)
+        #expect(resolved.responseMarkers == nil)
+        #expect(resolved.summary.hasPrefix("auto -> markers ("))
+    }
+
+    @Test("auto on a template that renders history itself (Qwen style) is the template")
+    func autoQwenIsTemplate() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.rendersHistory,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(!resolved.rewritesAnything)
+        #expect(resolved.summary.hasPrefix("auto -> template ("))
+    }
+
+    @Test("auto on a template that fails to render is the template, with the failure in the summary")
+    func autoProbeFailure() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.throwsOnToolResult,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(resolved.summary.hasPrefix("auto -> template (probe failed"))
+        #expect(!resolved.rewritesAnything)
+    }
+
+    @Test("auto with no tool-call detection is the template")
+    func autoWithoutDetection() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: nil)
+        #expect(!resolved.rewritesAnything)
+    }
+
+    @Test("Explicit modes write what they name, whatever the template does")
+    func explicitModes() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let detection = ToolHistoryTemplates.detection
+        let template = ToolHistoryRendering.resolve(mode: .template, tokenizer: tokenizer, detection: detection)
+        #expect(template.callMarkers == nil && template.responseMarkers == nil)
+        #expect(template.summary.hasPrefix("template -> template ("))
+
+        let markers = ToolHistoryRendering.resolve(mode: .markers, tokenizer: tokenizer, detection: detection)
+        #expect(markers.callMarkers == callPair && markers.responseMarkers == nil)
+
+        let response = ToolHistoryRendering.resolve(mode: .response, tokenizer: tokenizer, detection: detection)
+        #expect(response.callMarkers == nil && response.responseMarkers == responsePair)
+
+        let both = ToolHistoryRendering.resolve(mode: .markersAndResponse, tokenizer: tokenizer, detection: detection)
+        #expect(both.callMarkers == callPair && both.responseMarkers == responsePair)
+    }
+
+    @Test("An explicit markers mode warns when the template already renders the calls")
+    func explicitMarkersWarnsOnQwen() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.rendersHistory,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .markers, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(resolved.callMarkers == callPair)
+        #expect(resolved.summary.contains("warning: the template also renders tool_calls"))
+    }
+}

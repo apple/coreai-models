@@ -32,6 +32,8 @@ struct ServerConfig: Sendable {
     var requestTimeout: Duration? = nil
     /// Whether a slow non-streamed reply pads with spaces so a hang-up cancels it (`--pad-slow-replies`).
     var padsSlowReplies = false
+    /// How past tool calls and results reach the chat template (`--tool-history`).
+    var toolHistory: ToolHistoryMode = .auto
 }
 
 // MARK: - Server Stats
@@ -130,6 +132,8 @@ final class ServerState: @unchecked Sendable {
     /// The tool-call open marker's token ID, banned for `tool_choice` "none"; nil when the model has no
     /// single-token marker.
     let toolCallOpenMarkerTokenId: Int32?
+    /// How past tool calls and results reach the chat template, resolved once from the template and vocabulary.
+    let toolHistory: ToolHistoryRendering
     let thinkingFormat: ThinkTagParser.Format
     /// Whether the chat template handles the `developer` role itself (its source mentions it), so a
     /// `developer` message reaches it as `developer` instead of `system`.
@@ -191,10 +195,15 @@ final class ServerState: @unchecked Sendable {
         let toolCallDetection = detectToolCallFormat(using: tokenizer)
         self.toolCallDetection = toolCallDetection
         self.toolCallOpenMarkerTokenId = toolCallDetection?.openMarkerTokenId(in: tokenizer)
+        let toolHistory = ToolHistoryRendering.resolve(
+            mode: config.toolHistory, tokenizer: tokenizer, detection: toolCallDetection)
+        self.toolHistory = toolHistory
+        print("tool history: \(toolHistory.summary)")
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.templateKnowsDeveloperRole = templateKnowsDeveloperRole
         self.systemFingerprint = Self.makeSystemFingerprint(
-            config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1)
+            config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1,
+            toolHistory: toolHistory)
         self.batchServing = batchServing
     }
 
@@ -290,9 +299,9 @@ final class ServerState: @unchecked Sendable {
     /// Swift's per-process-seeded `Hasher`) so two identical launches produce the same
     /// fingerprint and a config change produces a different one.
     private static func makeSystemFingerprint(
-        config: ServerConfig, engine: any InferenceEngine, batchSize: Int
+        config: ServerConfig, engine: any InferenceEngine, batchSize: Int, toolHistory: ToolHistoryRendering
     ) -> String {
-        let descriptor = [
+        var parts = [
             config.modelName,
             String(describing: type(of: engine)),
             "batch=\(batchSize)",
@@ -301,7 +310,10 @@ final class ServerState: @unchecked Sendable {
             "k=\(config.defaultTopK.map { "\($0)" } ?? "nil")",
             "p=\(config.defaultTopP.map { "\($0)" } ?? "nil")",
             "mp=\(config.defaultMinP.map { "\($0)" } ?? "nil")",
-        ].joined(separator: "|")
+        ]
+        // Only when the prompts change: a model whose template renders tool history keeps its fingerprint.
+        if toolHistory.rewritesAnything { parts.append("th=\(toolHistory.summary)") }
+        let descriptor = parts.joined(separator: "|")
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for byte in descriptor.utf8 {
             hash ^= UInt64(byte)

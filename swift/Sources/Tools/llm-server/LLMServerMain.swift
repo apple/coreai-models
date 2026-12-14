@@ -38,7 +38,7 @@ struct LLMServer: AsyncParsableCommand {
             /health and /ready report modalities.vision when the model accepts images.
 
             Endpoints:
-              POST /v1/chat/completions  chat generation: streaming (stream_options.include_usage), tools (tool_choice, parallel_tool_calls), reasoning_effort, image input, return_token_ids
+              POST /v1/chat/completions  chat generation: streaming (stream_options.include_usage), tools (tool_choice, parallel_tool_calls), tool history (--tool-history), reasoning_effort, image input, return_token_ids
               POST /v1/completions       prompt scoring: echo, logprobs
               GET  /v1/models            the served model and its capabilities (completion, vision)
               GET  /ready                readiness, modalities, KV-cache memory estimates and batch occupancy
@@ -102,6 +102,14 @@ struct LLMServer: AsyncParsableCommand {
             "Load the 'prefill' graph: 'auto' (default, only if it fits the GPU working set), 'on' or 'off'."
     )
     var prefillGraphPolicy: PrefillGraphPolicy = .auto
+
+    @Option(
+        name: .customLong("tool-history"),
+        help: ArgumentHelp(
+            "How past tool calls and results reach the chat template: auto (default: write calls between the model's "
+                + "tool-call markers when the template drops them, and wrap results in <tool_response> when the "
+                + "vocabulary has it), template, markers, response, markers+response."))
+    var toolHistory: ToolHistoryMode = .auto
 
     @Option(name: .customLong("kv-cache-initial-capacity"), help: "Initial KV cache capacity in tokens")
     var kvCacheInitialCapacity: Int?
@@ -303,7 +311,8 @@ struct LLMServer: AsyncParsableCommand {
             additionalEosTokenIds: additionalEosTokenIds,
             maxQueueDepth: maxQueueDepth,
             requestTimeout: requestTimeout.map { .seconds($0) },
-            padsSlowReplies: padSlowReplies
+            padsSlowReplies: padSlowReplies,
+            toolHistory: toolHistory
         )
 
         // The scheduler holds up to --concurrent-requests plus --max-queue-depth requests, then rejects.

@@ -36,3 +36,5 @@ extension KVCacheStrategy: ExpressibleByArgument {
 }
 
 extension PrefillGraphPolicy: ExpressibleByArgument {}
+
+extension ToolHistoryMode: ExpressibleByArgument {}
