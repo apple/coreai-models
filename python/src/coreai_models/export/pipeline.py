@@ -12,6 +12,8 @@ MLIR quantization, and compilation into a single ``export_model`` call.
 
 import asyncio
 import contextlib
+import dataclasses
+import inspect
 import logging
 import os
 import re
@@ -43,6 +45,7 @@ from coreai_models.export.externalize import patch_model_for_externalization
 from coreai_models.export.ios import export_ios_model
 from coreai_models.export.macos import export_macos_model
 from coreai_models.export.metadata import build_aimodel_metadata
+from coreai_models.export.phases import log_export_phase
 from coreai_models.export.presets import (
     DEFAULT_MACOS_COMPRESSION_PRESET,
     get_preset,
@@ -103,6 +106,16 @@ class ExportConfig:
     # download behavior; "modelscope" routes downloads through the
     # ModelScope hub (see coreai_models.hub).
     backend: BackendName = "huggingface"
+    # macOS only. Stream the load and the export so that no tensor is held in RAM twice (see
+    # ``BaseForCausalLM.from_hf_memory_efficient``). The bundle has the same IR and weight
+    # digests as without it. Off by default; the ``coreai.llm.export`` CLI flag is
+    # ``--stream-weights``.
+    stream_weights: bool = False
+    # macOS only, Python only (no CLI flag). Write the sha256 of the converted constants (see
+    # ``weight_digest``) to this JSON path. The bundle is unchanged. It keeps the traced programs
+    # alive until the export returns, so it raises peak memory: run memory comparisons either all
+    # with it or all without it.
+    export_digest: str | None = None
 
     @property
     def emits_attn_mask(self) -> bool:
@@ -110,6 +123,10 @@ class ExportConfig:
         return self.attention_mask_mode is not AttentionMaskMode.DEFAULT
 
     def __post_init__(self) -> None:
+        if self.stream_weights and self.variant != "macOS":
+            raise ValueError(f"stream_weights is macOS only (got variant '{self.variant}').")
+        if self.export_digest is not None and self.variant != "macOS":
+            raise ValueError(f"export_digest is macOS only (got variant '{self.variant}').")
         if self.attention_mask_mode is AttentionMaskMode.PAGED:
             raise NotImplementedError(
                 "The 'paged' attention-mask option is not available: it is reserved for the "
@@ -348,6 +365,26 @@ def warn_on_oversized_gather_tables(model: torch.nn.Module) -> None:
                 )
 
 
+def _stream_weights_kwargs(config: ExportConfig, model_class: Any) -> dict[str, bool]:
+    """The ``stream_weights`` keyword for ``from_hf_memory_efficient``, or none when it is off.
+
+    Only the base loader takes the keyword, so a model class that overrides it is refused rather
+    than loaded without the streaming it was asked for.
+
+    Raises:
+        ValueError: if ``config.stream_weights`` is set and ``model_class`` does not take it.
+    """
+    if not config.stream_weights:
+        return {}
+    loader = model_class.from_hf_memory_efficient
+    if "stream_weights" not in inspect.signature(loader).parameters:
+        raise ValueError(
+            f"--stream-weights is not supported for {model_class.__name__} yet: its loader "
+            "does not take stream_weights."
+        )
+    return {"stream_weights": True}
+
+
 def build_model(
     resolved: ResolvedModel,
     temp_dir: str | None = None,
@@ -380,6 +417,8 @@ def build_model(
         if temp_dir is not None:
             layer_mmap_dir = os.path.join(temp_dir, "layers")
             os.makedirs(layer_mmap_dir, exist_ok=True)
+        stream_weights_kw = _stream_weights_kwargs(config, model_class)
+        log_export_phase("load_start")
         model = model_class.from_hf_memory_efficient(
             config.hf_model_id,
             max_context_length=max_context_length,
@@ -390,7 +429,9 @@ def build_model(
             hf_state_dict_prefix=entry.hf_state_dict_prefix,
             backend=config.backend,
             **attn_mask_kw,
+            **stream_weights_kw,
         )
+        log_export_phase("load_end")
     else:
         model = model_class.from_hf(
             config.hf_model_id,
@@ -623,6 +664,7 @@ async def _async_export_model(config: ExportConfig) -> str:
         # ``AIProgram.save_asset`` is synchronous and does blocking disk I/O,
         # so offload it to a worker thread to keep the event loop responsive.
         metadata = build_aimodel_metadata(config.hf_model_id)
+        log_export_phase("save_asset")
         await asyncio.to_thread(coreai_program.save_asset, aimodel_path, metadata)
         del coreai_program
 
@@ -649,7 +691,12 @@ async def _async_export_model(config: ExportConfig) -> str:
             drafter_model = drafter_model.eval()
 
             drafter_hf_config = drafter_model.config
-            drafter_program = export_macos_model(drafter_model, drafter_hf_config, config)
+            # The weight digest is the target's; the drafter must not overwrite it.
+            drafter_program = export_macos_model(
+                drafter_model,
+                drafter_hf_config,
+                dataclasses.replace(config, export_digest=None),
+            )
             del drafter_model
 
             drafter_aimodel_path = bundle_path / f"{drafter_name}.aimodel"
@@ -670,6 +717,7 @@ async def _async_export_model(config: ExportConfig) -> str:
             )
             del drafter_program
 
+        log_export_phase("bundle")
         bundle_llm_asset(
             bundle_path=bundle_path,
             hf_model_id=config.hf_model_id,
@@ -677,6 +725,7 @@ async def _async_export_model(config: ExportConfig) -> str:
             compression=config.compression,
             name=output_name,
             tokenizer_model_id=entry.tokenizer_model_id,
+            tokenizer_subfolder=entry.tokenizer_subfolder,
             drafter_name=drafter_name,
             speculative_config=entry.drafter_config if drafter_name else None,
             max_batch_size=config.dynamic_max_batch_size or 1,

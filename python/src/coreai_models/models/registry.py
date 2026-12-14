@@ -80,6 +80,34 @@ def _register_novel_configs() -> None:
             AutoConfig.register("muse_glimmer", _MuseGlimmerConfig)
             AutoConfig.register("muse_glimmer_text", _MuseGlimmerTextConfig)
             AutoConfig.register("muse_glimmer_assistant", _MuseGlimmerAssistantConfig)
+
+        if "qwen4_moe" not in CONFIG_MAPPING_NAMES:
+            # Qwen4-MoE needs transformers >= 5.26. Only the text config is read; its fields
+            # become attributes as they are, so a checkpoint's config.json must set them all.
+            class _Qwen4MoeTextConfig(PretrainedConfig):
+                model_type = "qwen4_moe_text"
+
+                def __init__(self, **kwargs):
+                    # Checkpoints saved by transformers >= 5.26 name the attention layers
+                    # `indexed_attention`, which this transformers' validator rejects.
+                    if "layer_types" in kwargs:
+                        kwargs["layer_types"] = [
+                            "full_attention" if t == "indexed_attention" else t
+                            for t in kwargs["layer_types"]
+                        ]
+                    super().__init__(**kwargs)
+
+            class _Qwen4MoeConfig(PretrainedConfig):
+                model_type = "qwen4_moe"
+
+                def __init__(self, text_config=None, **kwargs):
+                    super().__init__(**kwargs)
+                    if text_config is None or isinstance(text_config, dict):
+                        text_config = _Qwen4MoeTextConfig(**(text_config or {}))
+                    self.text_config = text_config
+
+            AutoConfig.register("qwen4_moe", _Qwen4MoeConfig)
+            AutoConfig.register("qwen4_moe_text", _Qwen4MoeTextConfig)
     except Exception:
         pass
 
@@ -105,6 +133,10 @@ class ModelEntry:
     # tokenizer (e.g. a drafter that shares one with its target model), set
     # this to the HF model ID that carries the tokenizer.
     tokenizer_model_id: str | None = None
+    # Subfolder of the checkpoint to load the tokenizer from, when the top-level one needs
+    # `trust_remote_code` (Qwen4 ships a tiktoken tokenizer there and a plain
+    # `tokenizer.json` + chat template in `tokenizer-compat/`).
+    tokenizer_subfolder: str | None = None
     # iOS models that export through their own script rather than `coreai.llm.export` (the
     # `ios_class` then serves evaluation only). `coreai.llm.export --variant iOS` refuses
     # them up front and points at the script.
@@ -150,6 +182,7 @@ def _get_registry() -> dict[str, ModelEntry]:
     from coreai_models.models.macos.qwen3_vl import (
         Qwen3VLForCausalLM,
     )
+    from coreai_models.models.macos.qwen4 import Qwen4ForCausalLM, qwen4_language_metadata
 
     return {
         "diffusion_gemma_text": ModelEntry(
@@ -229,6 +262,16 @@ def _get_registry() -> dict[str, ModelEntry]:
             macos_class=Qwen3_5ForCausalLM,
             hf_config_attr="text_config",
             hf_state_dict_prefix="model.language_model.",
+        ),
+        # Qwen4-MoE: the Qwen3.5-MoE stack plus hyper-connections and an n-gram PLE layer, with
+        # dense attention (see qwen4.py).
+        "qwen4_moe": ModelEntry(
+            macos_class=Qwen4ForCausalLM,
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="model.language_model.",
+            tokenizer_subfolder="tokenizer-compat",
+            # The prefill chunk defaults and the n-gram hash constants for `ngram_ids`.
+            language_metadata=qwen4_language_metadata,
         ),
         # Qwen3-VL: vision-language model.
         # macos_class = standard text decoder (input_ids, for text-only use).

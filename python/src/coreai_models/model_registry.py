@@ -463,6 +463,23 @@ LLM_PRESETS: list[ModelPreset] = [
         262144,
         compression_config="models/qwen3_5/qwen3_5_cfg.yaml",
     ),
+    # Qwen4-35B-A3B (post-trained), with dense attention: past 2,051 tokens it can differ from
+    # the reference's sparse attention. --max-context-length goes up to the checkpoint's 1M.
+    ModelPreset(
+        "qwen4-35b-a3b",
+        "Qwen/Qwen4-35B-A3B",
+        "qwen4",
+        "llm",
+        "macOS",
+        "none",
+        "bfloat16",
+        32768,
+        notes=(
+            "Export only: bundles use metadata 0.4, which the runtime does not read yet. "
+            "Dense attention: past 2,051 tokens the outputs can differ from the reference."
+        ),
+        compression_config="models/qwen4/qwen4_cfg.yaml",
+    ),
     ModelPreset(
         "qwen3.5-122b-a10b",
         "Qwen/Qwen3.5-122B-A10B",

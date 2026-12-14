@@ -1,0 +1,69 @@
+quantization_config:
+  execution_mode: eager
+
+  # By default, 4-bit quantize all weights
+  global_config: null
+
+  module_type_configs:
+    "torch.nn.modules.linear.Linear":
+      op_state_spec:
+        weight:
+          dtype: uint4
+          qscheme: asymmetric
+          granularity:
+            type: per_block
+            block_size: 32
+            axis: 1
+          qformulation: minval
+
+      op_input_spec: null
+      op_output_spec: null
+
+    "torch.nn.modules.sparse.Embedding":
+      op_state_spec:
+        weight:
+          dtype: uint4
+          qscheme: asymmetric
+          granularity:
+            type: per_block
+            block_size: 32
+            axis: 1
+          qformulation: minval
+
+      op_input_spec: null
+      op_output_spec: null
+
+    # SwitchLinear weight is 4-D [1, num_experts, out, in]; block_size must be a
+    # matching 4-element list so quantization blocks are sliced along the input dim.
+    "coreai_models.primitives.macos.switch.SwitchLinear":
+      module_state_spec:
+        weight:
+          dtype: uint4
+          qscheme: asymmetric
+          granularity:
+            type: per_block
+            block_size: [1, 1, 1, 64]
+          qformulation: minval
+      op_input_spec: null
+      op_output_spec: null
+
+  # Leave the MoE routing gates and the hyper-connection gates (small, and every one
+  # feeds a sigmoid that scales a whole residual copy) unquantized. The n-gram PLE tables
+  # (16 nn.Embedding heads, ~1.3B parameters each) take the 4-bit embedding spec above.
+  module_name_configs:
+    # lm_head at INT8: at INT4 the 4-bit bundle scored +31% wikitext PPL against the bf16
+    # reference; at INT8, +4.4%. An INT4 lm_head measurably degrades perplexity.
+    'lm_head':
+      op_state_spec:
+        weight:
+          dtype: int8
+          qscheme: symmetric_with_clipping
+          granularity:
+            type: per_block
+            block_size: 32
+            axis: 1
+      op_input_spec: null
+      op_output_spec: null
+    'model\.layers\.[0-9]+\.mlp\.(gate|shared_expert_gate)': null
+    'model\.layers\.[0-9]+\.(attn|mlp)_hyper_connection\..*': null
+    'model\.hyper_connection_mixer\..*': null

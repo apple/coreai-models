@@ -331,6 +331,7 @@ uv run models/<name>/export.py --include-debug-info   # embed debug information 
 - [Qwen3](qwen3)
 - [Qwen3 MoE](qwen3_moe)
 - [Qwen3.5](qwen3_5)
+- [Qwen4](qwen4)
 - [SmolLM2](smollm2)
 - [SmolLM3](smollm3)
 

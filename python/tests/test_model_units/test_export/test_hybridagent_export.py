@@ -425,7 +425,7 @@ def _stub_weights_and_conversion(monkeypatch: pytest.MonkeyPatch) -> Iterator[No
             path.mkdir(parents=True)
 
     monkeypatch.setattr(export_pipeline, "export_macos_model", lambda *_a, **_k: _Program())
-    monkeypatch.setattr(export_bundle, "_write_tokenizer", lambda _dest, _id, **_kwargs: None)
+    monkeypatch.setattr(export_bundle, "write_tokenizer", lambda _dest, _id, **_kwargs: None)
     monkeypatch.setattr(
         latent_reasoning,
         "AutoTokenizer",

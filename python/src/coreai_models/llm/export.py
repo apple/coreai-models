@@ -7,6 +7,8 @@
 
 import argparse
 import logging
+import os
+import sys
 from pathlib import Path
 from typing import get_args
 
@@ -196,6 +198,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Model download backend. 'huggingface' (default) keeps the exact "
             "original download behavior; 'modelscope' downloads from modelscope.cn "
             "(requires the optional 'modelscope' extra: uv run --extra modelscope)."
+        ),
+    )
+    parser.add_argument(
+        "--stream-weights",
+        action="store_true",
+        help=(
+            "macOS only. Lets a 48 GB Mac export Qwen4: the load and the export stream the "
+            "weights, and the bundle is the same as without the flag. The export re-runs once "
+            "with MallocLargeCache=0 (see COREAI_EXPORT_REEXEC). Default: off."
         ),
     )
     return parser
@@ -439,6 +450,7 @@ def _resolve_export_config(args: argparse.Namespace) -> ExportConfig:
         attention_mask_mode=attention_mask_mode,
         dynamic_max_batch_size=args.dynamic_batch_size,
         backend=args.backend or "huggingface",
+        stream_weights=args.stream_weights,
     )
 
 
@@ -470,6 +482,33 @@ def _print_dry_run(config: ExportConfig) -> None:
         print(f"  dynamic_batch_size: {config.dynamic_max_batch_size}")
     if config.variant == "iOS":
         print(f"  disable_embedding_quantization: {config.disable_embedding_quantization}")
+    if config.stream_weights:
+        print("  stream_weights:     True")
+
+
+#: Set in the environment of the re-executed export, so it runs once and never loops.
+REEXEC_GUARD_ENV = "COREAI_EXPORT_REEXEC"
+
+
+def _reexec_with_small_malloc_cache() -> None:
+    """Run this export again, once, with the allocator's large-block cache off.
+
+    libmalloc keeps freed large allocations, so a tensor freed in one phase still counts toward
+    the footprint of the next, and the cache's size is not released to other allocations. With
+    ``MallocLargeCache=0`` a freed block is returned at once. The values do not change.
+
+    Does nothing off macOS (the allocator is libmalloc only), if ``MallocLargeCache`` is already
+    set so the user's choice wins, or if this process is the re-executed one. An export from
+    Python does not re-run: set ``MallocLargeCache=0`` in the environment for that.
+    """
+    if sys.platform != "darwin":
+        return
+    if "MallocLargeCache" in os.environ or os.environ.get(REEXEC_GUARD_ENV) == "1":
+        return
+    logging.getLogger(__name__).info("Re-running the export with MallocLargeCache=0.")
+    env = {**os.environ, "MallocLargeCache": "0", REEXEC_GUARD_ENV: "1"}
+    module = "coreai_models.llm.export"
+    os.execve(sys.executable, [sys.executable, "-m", module, *sys.argv[1:]], env)
 
 
 def main() -> None:
@@ -529,6 +568,9 @@ def main() -> None:
     if args.dry_run:
         _print_dry_run(config)
         return
+
+    if config.stream_weights:
+        _reexec_with_small_malloc_cache()
 
     result = export_model(config)
     print(f"Export complete: {result}")

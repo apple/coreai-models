@@ -207,6 +207,20 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/Qwen/Qwen3.8-27B"
         ),
     ),
+    "Qwen/Qwen4-35B-A3B": AIModelMetadataFields(
+        author="Qwen Team",
+        license="Apache-2.0",
+        model_description=(
+            "Qwen4-35B-A3B is a 35B-parameter mixture-of-experts causal language "
+            "model from the Qwen4 family with 3B active parameters per token, "
+            "using a hybrid decoder that interleaves full attention with gated "
+            "delta-net layers, plus hyper-connections and an n-gram per-layer "
+            "embedding. "
+            "This export replaces the reference's sparse attention with dense attention, so "
+            "its outputs can differ from the reference past 2,051 tokens. "
+            "Source: https://huggingface.co/Qwen/Qwen4-35B-A3B"
+        ),
+    ),
     "google/gemma-3-4b-it": AIModelMetadataFields(
         author="Gemma Team",
         license="Gemma Terms of Use",

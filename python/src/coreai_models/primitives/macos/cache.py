@@ -3,10 +3,26 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+from collections.abc import Sequence
+
 import torch
 from typing_extensions import Self
 
+from coreai_models._constants import KEY_CACHE_NAME, VALUE_CACHE_NAME
 from coreai_models.primitives._ops import mutable_cache_update_and_fetch, mutable_slice_update
+
+
+def _kv_cache_dims(config, seq_len: int | None) -> tuple[int, int, int]:
+    """``(n_kv_heads, max_seq_len, head_dim)`` of a KV cache built from ``config``: the cache
+    length is ``seq_len`` (default: the config's context) and the head dim the config's, or
+    ``hidden_size // num_attention_heads`` when the config has none."""
+    n_kv_heads = config.num_key_value_heads
+    max_seq_len = config.max_position_embeddings if seq_len is None else seq_len
+    if getattr(config, "head_dim", None) is not None:
+        head_dim = config.head_dim
+    else:
+        head_dim = config.hidden_size // config.num_attention_heads
+    return n_kv_heads, max_seq_len, head_dim
 
 
 class KVCache:
@@ -51,15 +67,10 @@ class KVCache:
         Returns:
             (k_cache, v_cache) of shape (n_layers, batch_size, n_kv_heads, max_seq_len, head_dim).
         """
-        n_kv_heads = config.num_key_value_heads
-        n_layers = config.num_hidden_layers
-        max_seq_len = config.max_position_embeddings if seq_len is None else seq_len
-        if hasattr(config, "head_dim") and config.head_dim is not None:
-            head_dim = config.head_dim
-        else:
-            head_dim = config.hidden_size // config.num_attention_heads
-        k_cache = torch.zeros(n_layers, batch_size, n_kv_heads, max_seq_len, head_dim, dtype=dtype)
-        v_cache = torch.zeros(n_layers, batch_size, n_kv_heads, max_seq_len, head_dim, dtype=dtype)
+        n_kv_heads, max_seq_len, head_dim = _kv_cache_dims(config, seq_len)
+        shape = (config.num_hidden_layers, batch_size, n_kv_heads, max_seq_len, head_dim)
+        k_cache = torch.zeros(shape, dtype=dtype)
+        v_cache = torch.zeros(shape, dtype=dtype)
         return k_cache, v_cache
 
     @classmethod
@@ -485,6 +496,65 @@ class RingKVCache:
         k_out = self._k_cache.narrow(0, layer_idx, 1).squeeze(0)
         v_out = self._v_cache.narrow(0, layer_idx, 1).squeeze(0)
         return k_out, v_out
+
+
+class PerLayerKVCache:
+    """One KV cache per layer, each ``(1, batch, n_kv_heads, max_seq, head_dim)``: a model whose
+    stacked cache would pass 2**31 elements at its longest context keeps every state below it
+    (GPU slices and gathers compute 32-bit offsets). Same ``update_and_fetch`` as KVCache; the
+    layer index picks the state pair."""
+
+    def __init__(self: Self, states: Sequence[torch.Tensor]) -> None:
+        """``states`` is the interleaved ``(k_0, v_0, k_1, v_1, ...)`` pairs."""
+        if len(states) % 2:
+            raise ValueError(f"A KV state is a (key, value) pair; got {len(states)} tensors.")
+        self._layers = [KVCache(states[2 * i], states[2 * i + 1]) for i in range(len(states) // 2)]
+
+    @classmethod
+    def seq_len_dim(cls) -> int:
+        """The dimension index of the token rows, as for KVCache."""
+        return KVCache.seq_len_dim()
+
+    @classmethod
+    def state_names(cls, n_layers: int) -> tuple[str, ...]:
+        """``keyCache0, valueCache0, keyCache1, ...``: the names of the ``n_layers`` pairs."""
+        return tuple(
+            name
+            for i in range(n_layers)
+            for name in (f"{KEY_CACHE_NAME}{i}", f"{VALUE_CACHE_NAME}{i}")
+        )
+
+    @classmethod
+    def create_cache_tensors(
+        cls,
+        config,
+        *,
+        n_layers: int,
+        dtype: torch.dtype = torch.float32,
+        seq_len: int | None = None,
+        batch_size: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        """``2 * n_layers`` zero tensors, ``(key, value)`` per layer, each shaped as a one-layer
+        ``KVCache``'s (``KVCache.create_cache_tensors`` reads the same config fields)."""
+        n_kv_heads, max_seq_len, head_dim = _kv_cache_dims(config, seq_len)
+        shape = (1, batch_size, n_kv_heads, max_seq_len, head_dim)
+        return tuple(torch.zeros(shape, dtype=dtype) for _ in range(2 * n_layers))
+
+    def update_and_fetch(
+        self: Self,
+        layer_idx: int,
+        offset: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        seq_len: int | None = None,
+        query_len: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._layers[layer_idx].update_and_fetch(
+            0, offset, k, v, seq_len=seq_len, query_len=query_len
+        )
+
+    def __len__(self: Self) -> int:
+        return len(self._layers)
 
 
 class DeltaNetCache:
