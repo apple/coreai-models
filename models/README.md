@@ -407,6 +407,12 @@ States the map leaves out keep their inferred kind. Only `kv_cache` states may h
 
 Models can optionally be ahead-of-time compiled. Run `xcrun coreai-build compile --help` for usage. If you compile a model, replace the corresponding asset in the bundle directory and update `metadata.json` to reference the new filename.
 
+When compiling a stateful model for macOS 27.3 with Xcode 27.3 RC, leave
+`--min-deployment-version` at its default of `27.3` if your deployment target allows it.
+In [#588](https://github.com/apple/coreai-models/issues/588), targeting `27.0` compiled
+successfully but returned the previous step’s output. Check consecutive calls against
+the uncompiled model when testing an earlier deployment target.
+
 The iOS LLM exports prefer the Neural Engine. Pass that preference when you compile them (without it, they run on the GPU, several times slower):
 
 ```bash
