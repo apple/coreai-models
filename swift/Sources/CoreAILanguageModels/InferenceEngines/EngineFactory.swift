@@ -41,6 +41,7 @@ public struct EngineFactory: Sendable {
         CLILogger.log("EngineFactory: Creating engine for \(parsedConfig.name)")
         CLILogger.log("  - variant: \(options.variant ?? "auto")")
         CLILogger.log("  - kvCacheStrategy: \(options.kvCacheStrategy.rawValue)")
+        CLILogger.log("  - prefillGraphPolicy: \(options.prefillGraphPolicy.rawValue)")
         if let size = options.kvCacheSize {
             CLILogger.log("  - kvCacheSize: \(size) (override)")
         }
@@ -202,6 +203,62 @@ public struct EngineFactory: Sendable {
             vision: CoreAISequentialEngine.VisionComponents(
                 visionModel: visionModel, embedModel: embedModel, visionConfig: vlmConfig.visionConfig)
         )
+    }
+
+    /// Build the GPU-resident `LatentReasoningEngine` for a bundle that declares
+    /// `language.latent_reasoning` with `decoder_inputs: ids_or_latent`.
+    package static func makeLatentReasoningEngine(
+        bundle: LanguageModelBundle,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> LatentReasoningEngine {
+        let (config, languageModelURL) = try latentReasoningModelConfig(bundle: bundle, options: options)
+        CLILogger.log("EngineFactory: Creating latent-reasoning engine for \(bundle.name)")
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+        return try LatentReasoningEngine(config: config, main: llmModel, options: options)
+    }
+
+    /// Build the `LatentReasoningPipelinedEngine` for a bundle that declares
+    /// `language.latent_reasoning` with `decoder_inputs: ids_or_latent`; its control graph decodes
+    /// with `reasoning` (the bundle's settings with any overrides).
+    package static func makeLatentReasoningPipelinedEngine(
+        bundle: LanguageModelBundle,
+        reasoning: LatentReasoningConfig,
+        options: EngineOptions = EngineOptions()
+    ) async throws -> LatentReasoningPipelinedEngine {
+        let (config, languageModelURL) = try latentReasoningModelConfig(bundle: bundle, options: options)
+        CLILogger.log("EngineFactory: Creating pipelined latent-reasoning engine for \(bundle.name)")
+        let llmModel = try await PreparedModel.prepare(at: languageModelURL)
+        return try LatentReasoningPipelinedEngine(
+            config: config, main: llmModel, options: options, reasoning: reasoning)
+    }
+
+    /// The engine config and `main` asset of a latent-reasoning bundle; throws unless the bundle
+    /// declares `language.latent_reasoning` with `ids_or_latent` decoder inputs. The latent engines
+    /// are not `Variant`s: an explicit variant other than auto/default throws
+    /// `unsupportedEngineVariant`.
+    static func latentReasoningModelConfig(
+        bundle: LanguageModelBundle,
+        options: EngineOptions
+    ) throws -> (ModelConfig, URL) {
+        guard let reasoning = bundle.language.latentReasoning else {
+            throw InferenceRuntimeError.invalidArgument("\(bundle.name) does not declare language.latent_reasoning")
+        }
+        try reasoning.requireSupportedDecoderInputs()
+        switch options.prefillGraphPolicy {
+        case .auto, .on: break
+        case .off: throw InferenceRuntimeError.invalidArgument("latent reasoning needs the prefill graph")
+        }
+        if let variant = options.variant, variant != "auto", variant != "default" {
+            throw InferenceRuntimeError.unsupportedEngineVariant(
+                "Variant '\(variant)' does not run latent-reasoning bundles, which run on the latent-reasoning engines")
+        }
+        try bundle.modelBundle.validateModelAssets()
+        let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        var config = ModelConfig(bundle: bundle)
+        config.applyChunkingOverrides(
+            prefillChunkSize: options.prefillChunkSize ?? bundle.language.prefillChunkSize,
+            prefillChunkThreshold: options.prefillChunkThreshold ?? bundle.language.prefillChunkThreshold)
+        return (config, languageModelURL)
     }
 
     /// Checks the variant override for a VLM. Each token-merge mode runs on one engine: a
@@ -444,6 +501,9 @@ public struct EngineOptions: Sendable {
     /// When set, takes precedence over model metadata and engine defaults.
     public var prefillChunkThreshold: Int?
 
+    /// Whether to load the asset's `prefill` function (see `PrefillGraphPolicy`).
+    public var prefillGraphPolicy: PrefillGraphPolicy
+
     /// Tensor data the bundle ships alongside the model, for weights too large to bake
     /// into the graph, keyed by the role name under `auxiliary_assets` in `metadata.json` (see
     /// ``TensorDataKey``). A role absent here is data the bundle does not ship.
@@ -510,6 +570,7 @@ public struct EngineOptions: Sendable {
     ///     Defaults to `nil`.
     ///   - prefillChunkSize: Tokens per prefill chunk, or `nil` to use model/engine default.
     ///   - prefillChunkThreshold: Minimum prompt tokens to trigger chunking, or `nil` for default.
+    ///   - prefillGraphPolicy: Whether to load the asset's `prefill` function. Defaults to `.auto`.
     ///   - tensorData: Tensor data URLs keyed by `auxiliary_assets` role. Defaults to empty.
     ///   - prefixCacheBytes: Bytes of earlier prompts' state to keep. Defaults to zero, off.
     ///   - prefixCacheDiskBytes: Bytes of disk the prefix cache may also use. Defaults to zero, off.
@@ -520,6 +581,7 @@ public struct EngineOptions: Sendable {
         kvCacheSize: Int? = nil,
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
+        prefillGraphPolicy: PrefillGraphPolicy = .auto,
         tensorData: [String: URL] = [:],
         prefixCacheBytes: Int = 0,
         prefixCacheDiskBytes: Int = 0,
@@ -530,6 +592,7 @@ public struct EngineOptions: Sendable {
         self.kvCacheSize = kvCacheSize
         self.prefillChunkSize = prefillChunkSize
         self.prefillChunkThreshold = prefillChunkThreshold
+        self.prefillGraphPolicy = prefillGraphPolicy
         self.tensorData = tensorData
         self.prefixCacheBytes = prefixCacheBytes
         self.prefixCacheDiskBytes = prefixCacheDiskBytes

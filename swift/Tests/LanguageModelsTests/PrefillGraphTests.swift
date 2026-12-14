@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAIShared
 import Foundation
 import Testing
 
@@ -251,6 +252,106 @@ struct PrefillGraphTests {
                 }
             }
         }
+    }
+
+    // MARK: - Policy
+
+    private static let gb = 1_000_000_000
+
+    @Test(
+        "auto loads the graph only if two copies of the weights fit",
+        arguments: [
+            // 35 GB of weights against a 53 GB recommendation: two copies do not fit.
+            (35 * gb, 53 * gb, false),
+            // The same weights against 154 GB.
+            (35 * gb, 154 * gb, true),
+            // 1.2 GB of weights against 10.7 GB.
+            (1_200_000_000, 10_700_000_000, true),
+            // On the line: 2 x 45 = 90% of 100 loads; a byte more doesn't.
+            (45 * gb, 100 * gb, true),
+            (45 * gb + 1, 100 * gb, false),
+        ] as [(Int, Int, Bool)])
+    func autoPolicy(case: (weights: Int, recommended: Int, load: Bool)) {
+        #expect(
+            shouldLoadPrefillGraph(
+                policy: .auto, weightBytes: `case`.weights, recommendedWorkingSet: `case`.recommended)
+                == `case`.load)
+    }
+
+    @Test("auto loads the graph when it has nothing to go on")
+    func autoLoadsWithoutFigures() {
+        #expect(shouldLoadPrefillGraph(policy: .auto, weightBytes: nil, recommendedWorkingSet: 53 * Self.gb))
+        #expect(shouldLoadPrefillGraph(policy: .auto, weightBytes: 0, recommendedWorkingSet: 53 * Self.gb))
+        #expect(shouldLoadPrefillGraph(policy: .auto, weightBytes: 35 * Self.gb, recommendedWorkingSet: 0))
+    }
+
+    @Test("on and off ignore the figures")
+    func onAndOffIgnoreFigures() {
+        for (weights, recommended) in [(35 * Self.gb, 53 * Self.gb), (Self.gb, 154 * Self.gb)] as [(Int?, Int)] {
+            #expect(shouldLoadPrefillGraph(policy: .on, weightBytes: weights, recommendedWorkingSet: recommended))
+            #expect(!shouldLoadPrefillGraph(policy: .off, weightBytes: weights, recommendedWorkingSet: recommended))
+        }
+    }
+
+    @Test("Engine options default to auto")
+    func optionsDefaultToAuto() {
+        #expect(EngineOptions().prefillGraphPolicy == .auto)
+    }
+
+    @Test("Asset size sums the files under a directory, or is a single file's size")
+    func recursiveFileSizeSumsFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "PrefillGraphTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let nested = dir.appendingPathComponent("weights", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(count: 100).write(to: dir.appendingPathComponent("main.mlirb"))
+        try Data(count: 23).write(to: nested.appendingPathComponent("blob.bin"))
+        #expect(dir.recursiveFileSizeInBytes() == 123)
+        #expect(dir.appendingPathComponent("main.mlirb").recursiveFileSizeInBytes() == 100)
+        #expect(dir.appendingPathComponent("missing").recursiveFileSizeInBytes() == nil)
+    }
+
+    @Test("Asset size follows symlinks: a linked asset, linked weight files, a linked directory, once each")
+    func recursiveFileSizeFollowsSymlinks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "PrefillGraphTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        // A Hugging Face cache layout: the blobs hold the bytes, the snapshot's asset links to them.
+        let blobs = root.appendingPathComponent("blobs", isDirectory: true)
+        let asset = root.appendingPathComponent("snapshot/model.aimodel", isDirectory: true)
+        let weights = asset.appendingPathComponent("weights", isDirectory: true)
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: weights, withIntermediateDirectories: true)
+        try Data(count: 1_000).write(to: asset.appendingPathComponent("main.mlirb"))
+        try Data(count: 1_000_000).write(to: blobs.appendingPathComponent("a"))
+        try Data(count: 20_000).write(to: blobs.appendingPathComponent("b"))
+        try fm.createSymbolicLink(
+            at: weights.appendingPathComponent("weight.bin"), withDestinationURL: blobs.appendingPathComponent("a"))
+        #expect(asset.recursiveFileSizeInBytes() == 1_001_000)
+
+        // The asset itself reached through a link.
+        let linkedAsset = root.appendingPathComponent("linked.aimodel")
+        try fm.createSymbolicLink(at: linkedAsset, withDestinationURL: asset)
+        #expect(linkedAsset.recursiveFileSizeInBytes() == 1_001_000)
+
+        // A linked directory of weights, and a second link to a blob already counted.
+        let more = root.appendingPathComponent("more", isDirectory: true)
+        try fm.createDirectory(at: more, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: more.appendingPathComponent("b.bin"), withDestinationURL: blobs.appendingPathComponent("b"))
+        try fm.createSymbolicLink(at: asset.appendingPathComponent("more"), withDestinationURL: more)
+        try fm.createSymbolicLink(
+            at: asset.appendingPathComponent("again.bin"), withDestinationURL: blobs.appendingPathComponent("a"))
+        #expect(asset.recursiveFileSizeInBytes() == 1_021_000)
+        #expect(linkedAsset.recursiveFileSizeInBytes() == 1_021_000)
+
+        // A link back up the tree is not followed round, and a dangling link counts nothing.
+        try fm.createSymbolicLink(at: more.appendingPathComponent("loop"), withDestinationURL: asset)
+        try fm.createSymbolicLink(
+            at: asset.appendingPathComponent("dangling"), withDestinationURL: root.appendingPathComponent("gone"))
+        #expect(asset.recursiveFileSizeInBytes() == 1_021_000)
     }
 
     // MARK: - Descriptor validation

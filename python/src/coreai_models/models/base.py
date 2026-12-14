@@ -534,6 +534,17 @@ class BaseForCausalLM(torch.nn.Module):
         """Graph output names per graph, in return order."""
         return {MAIN_GRAPH_NAME: ("logits",)}
 
+    def export_prefill_input_names(self) -> tuple[str, ...]:
+        """Graph inputs of the macOS ``prefill`` entrypoint (see :attr:`exports_prefill_graph`).
+
+        ``main``'s inputs by default. A model whose decode graph takes extra inputs the
+        prompt path never feeds narrows this to an in-order subsequence; the prefill trace
+        omits the rest, so their ``forward`` parameters must have defaults. Graph-mode
+        quantization flattens the model into one fixed signature and cannot drop inputs, so
+        such a model must set :attr:`supports_graph_quantization` to ``False``.
+        """
+        return self.export_input_names()[MAIN_GRAPH_NAME]
+
     def build_reference_inputs(
         self,
         config,
@@ -676,6 +687,25 @@ class BaseForCausalLM(torch.nn.Module):
                     f"{cls_name}, graph {graph!r}: dynamic_shapes keys "
                     f"{tuple(shapes)} do not match reference inputs {tuple(refs)}."
                 )
+
+        if self.exports_prefill_graph:
+            main_inputs = inputs[MAIN_GRAPH_NAME]
+            prefill_inputs = self.export_prefill_input_names()
+            remaining = iter(main_inputs)
+            if not all(name in remaining for name in prefill_inputs):
+                raise ValueError(
+                    f"{cls_name}: export_prefill_input_names {prefill_inputs} must be an "
+                    f"in-order subsequence of main's input names {main_inputs}."
+                )
+            params = inspect.signature(self.forward).parameters
+            for name in main_inputs:
+                if name in prefill_inputs:
+                    continue
+                if name not in params or params[name].default is inspect.Parameter.empty:
+                    raise ValueError(
+                        f"{cls_name}: export_prefill_input_names drops {name!r}, so it "
+                        "must be a forward parameter with a default."
+                    )
 
     def reference_inputs_as_args(self, reference_inputs: dict[str, Any]) -> tuple[Any, ...]:
         """One graph's reference inputs as positional args, validating the order.

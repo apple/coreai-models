@@ -85,6 +85,16 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "family. Source: https://huggingface.co/Qwen/Qwen3-8B"
         ),
     ),
+    "togethercomputer/HybridAgent-8B-Agentic": AIModelMetadataFields(
+        author="Together AI",
+        license="MIT",
+        model_description=(
+            "HybridAgent-8B-Agentic is a Qwen3-8B based tool-using agent that "
+            "interleaves text reasoning with latent steps fed back through a "
+            "HybridLink adapter. "
+            "Source: https://huggingface.co/togethercomputer/HybridAgent-8B-Agentic"
+        ),
+    ),
     "Qwen/Qwen3-Coder-30B-A3B-Instruct": AIModelMetadataFields(
         author="Qwen Team",
         license="Apache-2.0",
@@ -450,6 +460,15 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Qwen3-Embedding-0.6B is a multilingual text embedding model from the Qwen3 family "
             "producing 1024-d L2-normalized vectors (Matryoshka prefixes down to 32) from the "
             "last token. Source: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
+        ),
+    ),
+    "fastino/GLiNER2.5-Decide": AIModelMetadataFields(
+        author="Fastino AI",
+        license="Apache-2.0",
+        model_description=(
+            "GLiNER2.5-Decide is an English zero-shot decision model on a DeBERTa-v3-large "
+            "encoder: given a text and caller-named tasks and labels, one forward pass returns a "
+            "logit per label. Source: https://huggingface.co/fastino/GLiNER2.5-Decide"
         ),
     ),
 }

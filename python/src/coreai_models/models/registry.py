@@ -5,8 +5,10 @@
 
 """Model registry mapping HuggingFace model_type to model classes."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import torch.nn as nn
 
@@ -113,6 +115,10 @@ class ModelEntry:
     drafter_class: type[nn.Module] | None = None
     drafter_model_id: str | None = None
     drafter_config: dict | None = None
+    # Extra model-specific fields of metadata.json's ``language`` block, built at export
+    # time from ``(model_id_or_path, hf_config)`` (e.g. HybridAgent's ``latent_reasoning``);
+    # the first argument is resolved through the export backend (``hub.resolve_local``).
+    language_metadata: Callable[[str, Any], dict[str, Any]] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -127,6 +133,10 @@ def _get_registry() -> dict[str, ModelEntry]:
     from coreai_models.models.macos.gemma3_text import Gemma3ForCausalLM
     from coreai_models.models.macos.gemma3n import Gemma3nForCausalLM
     from coreai_models.models.macos.gpt_oss import GptOssForCausalLM
+    from coreai_models.models.macos.hybridagent import HybridAgentForCausalLM
+    from coreai_models.models.macos.hybridagent_latent_reasoning import (
+        latent_reasoning_language_metadata,
+    )
     from coreai_models.models.macos.mistral import MistralForCausalLM
     from coreai_models.models.macos.mixtral import MixtralForCausalLM
     from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
@@ -158,6 +168,13 @@ def _get_registry() -> dict[str, ModelEntry]:
         ),
         "gpt_oss": ModelEntry(
             macos_class=GptOssForCausalLM,
+        ),
+        # HybridAgent: Qwen3 backbone + HybridLink latent adapter. The checkpoint reports
+        # model_type "qwen3", so it is selected via `model_type_override="hybridagent"`.
+        # Its bundle declares `language.latent_reasoning` for the Swift latent runner.
+        "hybridagent": ModelEntry(
+            macos_class=HybridAgentForCausalLM,
+            language_metadata=latent_reasoning_language_metadata,
         ),
         "mistral": ModelEntry(
             macos_class=MistralForCausalLM,

@@ -4,6 +4,9 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import CoreAI
+import CoreAIShared
+import Foundation
+import Metal
 
 /// Name of the optional prefill entrypoint. Exported beside `main` (see
 /// `export/macos.py`) with the same inputs and states, but no LM head and no outputs:
@@ -129,17 +132,83 @@ func validatePrefillShape(
     }
 }
 
-/// Load the prefill graph, or nil if the asset has none.
+// MARK: - Policy
+
+/// Whether to load the asset's optional `prefill` function next to `main`. Some runtimes count the
+/// shared weights once per loaded function.
+public enum PrefillGraphPolicy: String, Codable, Sendable, CaseIterable {
+    /// Load it if two copies of the weights fit the working set (`shouldLoadPrefillGraph`).
+    case auto
+    /// Load it whenever the asset has one.
+    case on
+    /// Never load it; prefill runs on `main`.
+    case off
+}
+
+/// The fraction of the recommended working set that `.auto` lets two copies of the weights use.
+let prefillGraphWorkingSetFraction = 0.9
+
+/// Whether to load the `prefill` graph under `policy`.
+///
+/// `.auto` loads it if `2 * weightBytes` fits in `prefillGraphWorkingSetFraction` of `recommendedWorkingSet`,
+/// and also when either size is unknown.
+func shouldLoadPrefillGraph(policy: PrefillGraphPolicy, weightBytes: Int?, recommendedWorkingSet: Int) -> Bool {
+    switch policy {
+    case .on:
+        return true
+    case .off:
+        return false
+    case .auto:
+        guard let weightBytes, weightBytes > 0, recommendedWorkingSet > 0 else { return true }
+        return 2 * Double(weightBytes) <= prefillGraphWorkingSetFraction * Double(recommendedWorkingSet)
+    }
+}
+
+private func gigabytes(_ bytes: Int) -> String {
+    String(format: "%.1f GB", Double(bytes) / 1e9)
+}
+
+/// Load the prefill graph, or nil if the asset has none or `policy` leaves it out.
 ///
 /// It must take the same inputs and states as `main` and declare no outputs, because that
 /// is how callers bind it. A graph that disagrees is a stale asset, so this throws instead
-/// of falling back.
+/// of falling back. Under `.auto` it weighs two copies of `weightBytes` against the working set
+/// and logs the decision.
 func loadPrefillGraph(
     from model: AIModel,
     matching main: InferenceFunctionDescriptor,
-    mainName: String
+    mainName: String,
+    policy: PrefillGraphPolicy,
+    weightBytes: Int?
 ) throws -> InferenceFunction? {
     guard let prefill = model.functionDescriptor(for: prefillGraphFunctionName) else { return nil }
+
+    // The working-set figures matter only under `.auto`.
+    let autoFigures = policy == .auto
+    let recommended =
+        autoFigures ? MTLCreateSystemDefaultDevice().map { Int($0.recommendedMaxWorkingSetSize) } ?? 0 : 0
+    let load = shouldLoadPrefillGraph(policy: policy, weightBytes: weightBytes, recommendedWorkingSet: recommended)
+
+    var reason = ""
+    if autoFigures {
+        if let weightBytes, weightBytes > 0, recommended > 0 {
+            reason =
+                " (2 x weights \(gigabytes(2 * weightBytes)) \(load ? "<=" : ">") "
+                + "\(Int(prefillGraphWorkingSetFraction * 100))% of the \(gigabytes(recommended)) "
+                + "recommended working set)"
+        } else {
+            reason = " (weight size or recommended working set unknown)"
+            CLILogger.log(
+                "WARNING: Prefill graph auto: cannot size the weights or the recommended working set; loading "
+                    + "'\(prefillGraphFunctionName)'. Pass --prefill-graph off on a Mac short of memory.")
+        }
+    }
+    let action =
+        load
+        ? "loading '\(prefillGraphFunctionName)'"
+        : "not loading '\(prefillGraphFunctionName)'; prefill runs on '\(mainName)'"
+    CLILogger.log("Prefill graph \(policy.rawValue): \(action)\(reason)")
+    guard load else { return nil }
 
     try validatePrefillShape(
         prefillInputs: prefill.inputNames,

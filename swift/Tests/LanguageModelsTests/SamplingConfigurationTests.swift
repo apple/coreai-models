@@ -303,10 +303,12 @@ struct SamplingParameterValidationTests {
         #expect(error?.message(naming: "top_k") == "top_k must be > 0, got 0")
     }
 
+    #if os(macOS)
     @Test("The initializer still traps on an out-of-range value")
     func initializerTraps() async {
         await #expect(processExitsWith: .failure) {
             _ = SamplingConfiguration(temperature: 1, topK: 0)
         }
     }
+    #endif
 }

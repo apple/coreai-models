@@ -79,8 +79,8 @@ from coreai_models.primitives.ios.sdpa import SDPA, BlockedSDPA
 
 # The "-qat-mobile-transformers" checkpoints ship pre-quantized (Google's own QAT mixed
 # INT2/4/8 recipe): `from_pretrained` replaces `nn.Linear`/`nn.Embedding` with these wrapper
-# modules and loads packed weights + per-channel scales into them. Optional for the same
-# reason as `HFGemma4ForCausalLM` above -- only consumed when a quantized checkpoint is
+# modules and loads packed weights + per-channel scales into them. Optional because older
+# transformers releases don't ship them; only consumed when a quantized checkpoint is
 # actually loaded.
 try:
     from transformers.integrations.gemma_quant import (  # type: ignore[import-not-found]
@@ -246,8 +246,7 @@ class NativeLutQuantConv1x1(nn.Module):
         # under an explicit CPU device: `from_hf` constructs this module under
         # `model_device="meta"`, and a non-persistent buffer is never rescued by
         # `load_state_dict` afterward the way `indices`/`scale` are, so without this it
-        # would stay a meta (no real data) tensor forever -- the same fix
-        # `Gemma4CombinedRoPE` already applies to its cos/sin cache for the same reason.
+        # would stay a meta (no real data) tensor forever.
         with torch.device("cpu"):
             bias = 1 << (nbits - 1)
             levels = torch.arange(2**nbits, dtype=torch.int8) - bias

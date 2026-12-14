@@ -195,6 +195,7 @@ extension SpeculativeSafetyTests {
     @Test("A draft count outside 1...maxDraftTokens is refused at construction")
     func draftCountBounds() async {
         // The closures run in another process, so they build their own values.
+        #if os(macOS)
         await #expect(processExitsWith: .failure) {
             let model = HashModel(vocab: 10, levels: 100, salt: 1)
             _ = SpeculativeDecoder(
@@ -206,6 +207,7 @@ extension SpeculativeSafetyTests {
                 draft: HashEngine(model: model), target: HashEngine(model: model),
                 numDraftTokens: SpeculativeDefaults.maxDraftTokens + 1)
         }
+        #endif
         let model = HashModel(vocab: 10, levels: 100, salt: 1)
         // Both ends are accepted.
         for count in [1, SpeculativeDefaults.maxDraftTokens] {

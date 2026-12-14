@@ -10,12 +10,14 @@ import Testing
 
 @Suite("Draft proposal and feature size validation")
 struct DraftProposalValidationTests {
+    #if os(macOS)
     @Test("A proposal with fewer logits rows than tokens is rejected")
     func proposalRejectsMismatchedLogits() async {
         await #expect(processExitsWith: .failure) {
             _ = DraftProposal(tokens: [1, 2], logits: [[0, 1]])
         }
     }
+    #endif
 
     @Test("A consistent proposal is accepted")
     func proposalAcceptsMatchingSizes() {
@@ -24,13 +26,16 @@ struct DraftProposalValidationTests {
         #expect(DraftProposal(tokens: []).tokens.isEmpty)
     }
 
+    #if os(macOS)
     @Test("Features with fewer values than positionCount * hiddenDim are rejected")
     func featuresRejectShortValues() async {
         await #expect(processExitsWith: .failure) {
             _ = DrafterFeatures(values: [1, 2, 3], positionCount: 2, hiddenDim: 2, startPosition: 0)
         }
     }
+    #endif
 
+    #if os(macOS)
     @Test("A negative position count or width is rejected")
     func featuresRejectNegativeSizes() async {
         await #expect(processExitsWith: .failure) {
@@ -40,4 +45,5 @@ struct DraftProposalValidationTests {
             _ = DrafterFeatures(values: [], positionCount: 1, hiddenDim: -2, startPosition: 0)
         }
     }
+    #endif
 }

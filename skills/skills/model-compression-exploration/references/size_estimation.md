@@ -63,9 +63,10 @@ The number of scale/zero-point groups depends on granularity:
 
 - **Per-tensor**: 1 group
 - **Per-channel (axis=A)**: `weight.shape[A]` groups
-- **Per-block (axis=A, block_size=B)**: `ceil(weight.shape[A] / B) × product(weight.shape[other_axes])`
+- **Per-block (axis=A, block_size=B)**: `ceil(weight.shape[A] / B) × weight.shape[other channel axis]`, where the channel axes are dims 0 and 1; trailing dims such as a conv kernel stay inside each block
   - For a 2D weight `[out, in]` with `axis=0, block_size=32`: `ceil(out/32) * in` groups
   - For `axis=1, block_size=32`: `out * ceil(in/32)` groups
+  - For a conv weight `[out, in, kH, kW]` with `axis=1, block_size=32`: `out * ceil(in/32)` groups, not multiplied by `kH * kW`
 - **Per-grouped-channel (axis=A, group_size=G)**: `ceil(weight.shape[A] / G)` groups
 
 ```text

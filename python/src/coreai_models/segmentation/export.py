@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-from pathlib import Path
 
+from coreai_models.export.paths import default_export_dir
 from coreai_models.segmentation.pipeline import (
     FullExportConfig,
     SegmentationExportConfig,
@@ -42,20 +42,6 @@ _SUPPORTED = {
     "sam3": "facebook/sam3",
     "facebook/sam3": "facebook/sam3",
 }
-
-
-def _find_repo_root() -> Path | None:
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return d
-        d = d.parent
-    return None
-
-
-def _default_output_dir() -> str:
-    root = _find_repo_root()
-    return str(root / "exports") if root is not None else "exports"
 
 
 def _resolve_hf_model_id(model: str) -> str:
@@ -300,7 +286,7 @@ def main() -> None:
     image_size = _resolve_image_size(args)
     mode = _resolve_mode(args)
     _warn_unused_flags(args)
-    output_dir = args.output_dir or _default_output_dir()
+    output_dir = args.output_dir or str(default_export_dir())
 
     if mode == "video":
         video_defaults = VideoExportConfig()

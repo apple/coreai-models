@@ -218,6 +218,7 @@ def export_to_coreai(
     externalized_model: torch.nn.Module | None = None,
     include_debug_info: bool = DEFAULT_INCLUDE_DEBUG_INFO,
     export_prefill_graph: bool = False,
+    prefill_input_names: tuple[str, ...] | None = None,
 ) -> AIProgram:
     """Export a stateful macOS model to a AIProgram.
 
@@ -252,11 +253,16 @@ def export_to_coreai(
             information in the exported ``.aimodel``. Defaults to ``RELEASE`` mode,
             which embeds minimum debug information and makes the exported asset smaller.
         export_prefill_graph: When True, stage a second ``prefill`` entrypoint beside
-            ``main``. It shares ``input_names``, ``state_names``, ``reference_inputs`` and
-            ``dynamic_shapes`` with ``main`` and declares no outputs, so everything the KV
-            cache writes don't feed is dropped. An eager ``model`` is traced a second time
-            with prefill mode on; a flattened ``model``, which has no prefill mode left to
-            set, reuses the decode trace and relies on the trimmed outputs alone.
+            ``main``. It shares ``state_names``, ``reference_inputs`` and ``dynamic_shapes``
+            (less any input ``prefill_input_names`` drops) with ``main`` and declares no
+            outputs, so everything the KV cache writes don't feed is dropped. An eager
+            ``model`` is traced a second time with prefill mode on; a flattened ``model``,
+            which has no prefill mode left to set, reuses the decode trace and relies on
+            the trimmed outputs alone.
+        prefill_input_names: The ``prefill`` entrypoint's inputs, a subset of
+            ``input_names`` (default: all of them). The eager prefill trace omits the
+            rest from ``reference_inputs``, so their ``forward`` parameters must have
+            defaults. A flattened ``model`` can only take ``input_names`` as is.
 
     Returns:
         A AIProgram ready for optimization and compilation.
@@ -268,8 +274,26 @@ def export_to_coreai(
     if input_names is None:
         state_names_set = set(state_names or ())
         input_names = tuple(k for k in reference_inputs if k not in state_names_set)
+    if prefill_input_names is None:
+        prefill_input_names = input_names
+    dropped_from_prefill = set(input_names) - set(prefill_input_names)
+    if set(prefill_input_names) - set(input_names):
+        raise ValueError(
+            f"prefill_input_names {prefill_input_names} must be a subset of {input_names}."
+        )
+    prefill_reference_inputs = {
+        k: v for k, v in reference_inputs.items() if k not in dropped_from_prefill
+    }
+    prefill_dynamic_shapes = (
+        None
+        if dynamic_shapes is None
+        else {k: v for k, v in dynamic_shapes.items() if k not in dropped_from_prefill}
+    )
 
     def make_export_fn(prefill: bool):
+        trace_inputs = prefill_reference_inputs if prefill else reference_inputs
+        trace_shapes = prefill_dynamic_shapes if prefill else dynamic_shapes
+
         def export_fn(
             module: torch.nn.Module, pass_inputs_as_kwargs: bool = True
         ) -> torch.export.ExportedProgram:
@@ -280,14 +304,14 @@ def export_to_coreai(
             # A module unlifted from an ExportedProgram only accepts the calling convention
             # it was captured with, and graph-mode compression captures positionally.
             # `reference_inputs` is insertion-ordered to match the forward signature.
-            export_args = () if pass_inputs_as_kwargs else tuple(reference_inputs.values())
-            export_kwargs = reference_inputs if pass_inputs_as_kwargs else None
+            export_args = () if pass_inputs_as_kwargs else tuple(trace_inputs.values())
+            export_kwargs = trace_inputs if pass_inputs_as_kwargs else None
             with torch.no_grad():
                 aten_exported_program = torch.export.export(
                     module,
                     args=export_args,
                     kwargs=export_kwargs,
-                    dynamic_shapes=dynamic_shapes,
+                    dynamic_shapes=trace_shapes,
                 )
             coreai_decomp_table = coreai_torch.get_decomp_table()
             coreaten_exported_program = aten_exported_program.run_decompositions(
@@ -311,6 +335,12 @@ def export_to_coreai(
             raise ValueError(
                 "A flattened torch.fx.GraphModule needs an externalized_model handle. "
                 "Call patch_model_for_externalization on the model before quantization."
+            )
+        if export_prefill_graph and dropped_from_prefill:
+            raise ValueError(
+                "A flattened torch.fx.GraphModule cannot drop inputs "
+                f"{sorted(dropped_from_prefill)} from its prefill entrypoint; "
+                "export it eagerly."
             )
         exported_program = make_export_fn(prefill=False)(model, pass_inputs_as_kwargs=False)
         externalized_programs = subexport_and_restore(externalized_model, exported_program)
@@ -365,7 +395,7 @@ def export_to_coreai(
                 model,
                 export_fn=make_export_fn(prefill=True),
                 externalize_modules=EXTERNALIZE_SPECS,
-                input_names=input_names,
+                input_names=prefill_input_names,
                 output_names=(),
                 state_names=state_names,
                 entrypoint_name=PREFILL_GRAPH_NAME,
@@ -455,6 +485,11 @@ def export_macos_model(
         include_debug_info=getattr(export_config, "include_debug_info", DEFAULT_INCLUDE_DEBUG_INFO),
         externalized_model=externalized_model,
         export_prefill_graph=contract_model.exports_prefill_graph,
+        prefill_input_names=(
+            contract_model.export_prefill_input_names()
+            if contract_model.exports_prefill_graph
+            else None
+        ),
     )
 
     return coreai_program

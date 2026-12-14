@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -35,11 +34,14 @@ from coreai_models.embedding.contract import (
 )
 from coreai_models.embedding.embedding_gemma2 import EMBEDDINGGEMMA2_EXPORTER
 from coreai_models.embedding.export_utils import (
+    SNAPSHOT_PATTERNS,
     EmbeddingExporter,
-    resolve_snapshot,
     save_tokenizer,
 )
 from coreai_models.embedding.qwen3_embedding import QWEN3_EMBEDDING_EXPORTER
+from coreai_models.export.bundle import staged_bundle_dir
+from coreai_models.export.paths import default_export_dir
+from coreai_models.hub import resolve_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -61,20 +63,6 @@ def exporter_for_model(name: str) -> EmbeddingExporter:
         if wanted in (exporter.family.key.lower(), exporter.family.hf_model_id.lower()):
             return exporter
     raise KeyError(f"No embedding model {name!r}; known: {sorted(EXPORTERS)}")
-
-
-def _find_repo_root() -> Path | None:
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return d
-        d = d.parent
-    return None
-
-
-def _default_output_dir() -> str:
-    root = _find_repo_root()
-    return str(root / "exports") if root is not None else "exports"
 
 
 def check_options(exporter: EmbeddingExporter, *, text_only: bool, fused: bool) -> None:
@@ -99,8 +87,9 @@ def export_embedding_bundle(
 ) -> dict[str, Any]:
     """Export one bundle to ``output_dir`` and return its ``metadata.json`` content.
 
-    ``output_dir`` receives the exporter's assets, ``tokenizer/`` and ``metadata.json``. A failed
-    export removes it.
+    ``output_dir`` receives the exporter's assets, ``tokenizer/`` and ``metadata.json``. The bundle
+    is built in a sibling directory and replaces ``output_dir`` only once ``metadata.json`` is
+    written; a failed export leaves ``output_dir`` as it was.
 
     Args:
         compute_precision: Default: the family's default on ``platform``.
@@ -118,13 +107,10 @@ def export_embedding_bundle(
     precision = resolve_compute_precision(family, compute_precision, platform)
     check_options(exporter, text_only=text_only, fused=fused)
     out = Path(output_dir)
-    if out.exists():
-        if not overwrite:
-            raise FileExistsError(f"{out} exists (pass --overwrite)")
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-    try:
-        snapshot, sha = resolve_snapshot(family.hf_model_id, model_dir)
+    with staged_bundle_dir(out, overwrite=overwrite) as staged:
+        snapshot, sha = resolve_snapshot(
+            family.hf_model_id, model_dir, allow_patterns=SNAPSHOT_PATTERNS
+        )
         if not sha:
             raise ValueError(
                 f"Could not read the snapshot revision from {snapshot}; pass a Hugging Face "
@@ -132,10 +118,10 @@ def export_embedding_bundle(
                 "bundle records"
             )
         facts = exporter.read_facts(snapshot)
-        save_tokenizer(snapshot, out / "tokenizer", facts)
+        save_tokenizer(snapshot, staged / "tokenizer", facts)
         assets, block = exporter.export_programs(
             snapshot,
-            out,
+            staged,
             facts,
             platform=platform,
             text_only=text_only,
@@ -152,10 +138,7 @@ def export_embedding_bundle(
             assets=assets,
             hf_revision=sha,
         )
-        (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    except BaseException:
-        shutil.rmtree(out, ignore_errors=True)  # a failed export leaves no partial bundle
-        raise
+        (staged / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     logger.info("wrote %s", out)
     return metadata
 
@@ -245,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     name = bundle_name(family, args.platform, args.text_only, args.fused)
-    out = Path(args.output_dir or _default_output_dir()) / name
+    out = Path(args.output_dir or default_export_dir()) / name
     if args.dry_run:
         towers = ("text",) if args.text_only else family.modalities
         print(f"platform:  {args.platform}")

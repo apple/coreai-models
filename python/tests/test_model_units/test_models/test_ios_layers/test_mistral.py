@@ -22,6 +22,7 @@ from coreai_models.models.ios.mistral import (
     Attention,
     MistralForCausalLMForiOS,
     TransformerBlock,
+    _reject_sliding_window,
 )
 from coreai_models.primitives.ios.cache import KVCacheHandler
 from coreai_models.primitives.ios.rope import RoPECache as RoPE
@@ -250,6 +251,28 @@ class TestNEMistralForCausalLM:
 
         # lm_head should be prefixed with extend.
         assert "extend.lm_head.weight" in sd
+
+    def test_sliding_window_narrower_than_context_is_rejected(self):
+        """Export refuses a window the runtime's full causal mask cannot express."""
+        config = _make_ne_mistral_config(max_position_embeddings=32)
+        config.sliding_window = 4
+        model = MistralForCausalLMForiOS(
+            config, model_device="cpu", disable_embedding_quantization=True
+        )
+        with pytest.raises(ValueError, match="sliding_window=4"):
+            model.validate_export_contract({}, {})
+
+    @pytest.mark.parametrize("sliding_window", [None, 32, 64])
+    def test_sliding_window_covering_the_context_is_allowed(self, sliding_window):
+        """No window, or one at least as wide as the context, is full causal."""
+        config = _make_ne_mistral_config(max_position_embeddings=32)
+        config.sliding_window = sliding_window
+        model = MistralForCausalLMForiOS(
+            config, model_device="cpu", disable_embedding_quantization=True
+        )
+        assert model.config.sliding_window == sliding_window
+        # Must not raise: the export check accepts this config.
+        _reject_sliding_window(model.config)
 
 
 @pytest.fixture

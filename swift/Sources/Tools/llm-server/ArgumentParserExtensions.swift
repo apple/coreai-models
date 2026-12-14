@@ -34,3 +34,5 @@ extension KVCacheStrategy: ExpressibleByArgument {
         .list(allValueStrings)
     }
 }
+
+extension PrefillGraphPolicy: ExpressibleByArgument {}

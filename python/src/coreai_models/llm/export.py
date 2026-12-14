@@ -21,6 +21,7 @@ from coreai_models.diffusion.presets import (
 from coreai_models.diffusion.presets import (
     PRESETS as DIFFUSION_PRESETS,
 )
+from coreai_models.export.paths import default_export_dir, find_repo_root
 from coreai_models.export.pipeline import AttentionMaskMode, ExportConfig, export_model
 from coreai_models.export.presets import ALL_PRESET_NAMES, IOS_PRESETS, MACOS_PRESETS, list_presets
 from coreai_models.export.presets import (
@@ -34,25 +35,6 @@ from coreai_models.model_registry import (
     try_lookup_preset_by_hf_id,
 )
 from coreai_models.models.registry import list_models as list_llm_models
-
-
-def _find_repo_root() -> Path | None:
-    """Walk up from this file to find the workspace root (where pyproject.toml + python/ live).
-
-    Returns None when running from a pip-installed wheel (no enclosing repo checkout).
-    """
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return d
-        d = d.parent
-    return None
-
-
-def _default_output_dir() -> str:
-    """Resolve exports/ relative to the workspace root (where pyproject.toml lives)."""
-    root = _find_repo_root()
-    return str(root / "exports") if root is not None else "exports"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -310,7 +292,7 @@ def _resolve_registry_compression_config(relpath: str, variant: str) -> tuple[ob
     source tree and is not shipped with the wheel, so this only works when
     running from a coreai-models checkout.
     """
-    root = _find_repo_root()
+    root = find_repo_root()
     if root is None:
         raise SystemExit(
             f"Registry preset references {relpath}, but the YAML lives in "
@@ -366,7 +348,7 @@ def _resolve_export_config(args: argparse.Namespace) -> ExportConfig:
     compression = args.compression
     compute_precision = args.compute_precision
     max_context_length = args.max_context_length
-    output_dir = args.output_dir or _default_output_dir()
+    output_dir = args.output_dir or str(default_export_dir())
     registry_compression_config: str | None = None  # repo-root-relative path, e.g. models/qwen3/...
 
     preset = None

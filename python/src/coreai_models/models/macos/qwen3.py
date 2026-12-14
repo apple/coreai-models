@@ -35,13 +35,16 @@ class Attention(nn.Module):
         self.n_heads = n_heads = config.num_attention_heads
         self.n_kv_heads = n_kv_heads = config.num_key_value_heads
         self.head_dim = head_dim = getattr(config, "head_dim", dim // n_heads)
+        # HF Qwen3Attention uses bias=config.attention_bias on q, k, v, and o.
+        # The default is False, which is every registry checkpoint.
+        attention_bias = getattr(config, "attention_bias", False)
 
         self.qkv_proj = nn.Linear(
             dim,
             n_heads * head_dim + n_kv_heads * head_dim + n_kv_heads * head_dim,
-            bias=False,
+            bias=attention_bias,
         )
-        self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=attention_bias)
 
         if USE_FUSED_KV:
             self.qk_norm = RMSNorm(head_dim, eps=config.rms_norm_eps, n_heads=n_heads + n_kv_heads)
@@ -210,21 +213,39 @@ class Qwen3ForCausalLM(BaseForCausalLM):
             err = "invalid state_dict"
             raise ValueError(err)
 
+        expects_bias = getattr(self.config, "attention_bias", False)
+
         for i in range(max_layer + 1):
-            # Fuse q/k/v projections into combined qkv_proj
+            # Fuse q/k/v projections into combined qkv_proj. o_proj stays separate;
+            # its bias, when attention_bias is set, is the HF o_proj bias as-is.
             combined_weight = []
-            need_to_fuse = True
+            combined_bias = []
+            has_weights = True
+            has_bias = True
             for proj in ["q_proj", "k_proj", "v_proj"]:
                 weight_key = f"model.layers.{i}.self_attn.{proj}.weight"
+                bias_key = f"model.layers.{i}.self_attn.{proj}.bias"
                 if weight_key not in state_dict:
-                    need_to_fuse = False
+                    has_weights = False
                     continue
                 combined_weight.append(state_dict[weight_key])
                 del state_dict[weight_key]
-            if need_to_fuse:
+                if bias_key in state_dict:
+                    if expects_bias:
+                        combined_bias.append(state_dict[bias_key])
+                    del state_dict[bias_key]
+                else:
+                    has_bias = False
+            if has_weights and combined_weight:
                 state_dict[f"model.layers.{i}.self_attn.qkv_proj.weight"] = torch.concat(
                     combined_weight, axis=0
                 )
+                if expects_bias and has_bias and combined_bias:
+                    state_dict[f"model.layers.{i}.self_attn.qkv_proj.bias"] = torch.concat(
+                        combined_bias, axis=0
+                    )
+            if not expects_bias:
+                state_dict.pop(f"model.layers.{i}.self_attn.o_proj.bias", None)
 
             # Fuse q_norm/k_norm into qk_norm
             if USE_FUSED_KV:

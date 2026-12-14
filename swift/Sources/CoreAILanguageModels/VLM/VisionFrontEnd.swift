@@ -32,8 +32,8 @@ final class VisionFrontEnd {
         self.visionConfig = visionConfig
 
         // --- Vision pipeline ---
-        // Vision model may have separate "encode_image"+"project" functions (internal export)
-        // or a single fused "main" function (public export). Support both.
+        // A vision model has either separate "encode_image" and "project" functions or a
+        // single fused "main" function. Support both.
 
         let hasSeparateVision = visionModel.model.functionDescriptor(for: "encode_image") != nil
         self.visionProjectorFused = !hasSeparateVision

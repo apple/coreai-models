@@ -119,6 +119,22 @@ LLM_PRESETS: list[ModelPreset] = [
     ),
     ModelPreset("qwen3-8b", "Qwen/Qwen3-8B", "qwen3", "llm", "macOS", "4bit", "float16", 40960),
     ModelPreset(
+        "hybridagent-8b-agentic",
+        "togethercomputer/HybridAgent-8B-Agentic",
+        "hybridagent",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        32768,  # the checkpoint's max_position_embeddings (config.json)
+        notes=(
+            "Qwen3-8B + HybridLink latent adapter (input_ids-or-latent decoder with a "
+            "latent_next output); the bundle declares language.latent_reasoning."
+        ),
+        compression_config="models/hybridagent/hybridagent_8b_4bit.yaml",
+        _model_type_override="hybridagent",
+    ),
+    ModelPreset(
         "qwen3-coder-30b-a3b-instruct",
         "Qwen/Qwen3-Coder-30B-A3B-Instruct",
         "qwen3",
@@ -873,6 +889,16 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "t5",
         "encoding",
         "models/t5/export.py",
+    ),
+    # --- Decision ---
+    UtilityModel(
+        "gliner2.5-decide",
+        "fastino/GLiNER2.5-Decide",
+        "gliner2",
+        "decision",
+        "coreai.decision.export",
+        platforms=("macOS",),
+        notes="Caller-named tasks and labels; a probability per label in one forward pass.",
     ),
     # --- Classification ---
     UtilityModel(

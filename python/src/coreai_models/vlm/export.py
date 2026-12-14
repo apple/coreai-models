@@ -39,6 +39,7 @@ from transformers import AutoConfig, AutoTokenizer
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
 from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
+from coreai_models.export.paths import default_export_dir
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
 from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
 from coreai_models.models.macos.qwen3_vl import Qwen3VLForCausalLMEmbeddings
@@ -864,21 +865,6 @@ async def export_vision_encoder(
 # ---------------------------------------------------------------------------
 
 
-def _find_repo_root() -> Path | None:
-    """Walk up to the workspace root (where pyproject.toml + python/ live)."""
-    d = Path(__file__).resolve().parent
-    while d != d.parent:
-        if (d / "pyproject.toml").exists() and (d / "python").exists():
-            return d
-        d = d.parent
-    return None
-
-
-def _default_output_dir() -> Path:
-    root = _find_repo_root()
-    return (root / "exports") if root is not None else Path("exports")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coreai.vlm.export",
@@ -955,7 +941,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run(spec: VLMSpec, args: argparse.Namespace) -> Path:
-    output_dir = Path(args.output_dir) if args.output_dir else _default_output_dir()
+    output_dir = Path(args.output_dir) if args.output_dir else default_export_dir()
     bundle_path = await export_text_bundle(
         spec,
         max_ctx=args.max_context_length,

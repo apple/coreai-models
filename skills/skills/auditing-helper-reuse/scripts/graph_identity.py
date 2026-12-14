@@ -125,6 +125,18 @@ def _flatten(value, prefix="out"):
     return {}
 
 
+def _tensor_hash(tensor) -> str:
+    """SHA-256 of the tensor's raw bytes.
+
+    Read as uint8 because ``numpy()`` rejects torch-only dtypes such as bfloat16 and float8. For
+    every dtype numpy does support, the bytes and so the hash are the same as ``numpy().tobytes()``.
+    """
+    import torch
+
+    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    return hashlib.sha256(raw.numpy().tobytes()).hexdigest()
+
+
 def snapshot(spec_path: Path, src: Path, out: Path) -> int:
     src = src.resolve()
     sys.path.insert(0, str(src))
@@ -162,13 +174,7 @@ def snapshot(spec_path: Path, src: Path, out: Path) -> int:
                 module, inputs, **case.get("export_kwargs", {})
             )
         state = {
-            k: [
-                list(v.shape),
-                str(v.dtype),
-                hashlib.sha256(
-                    v.detach().cpu().contiguous().numpy().tobytes()
-                ).hexdigest(),
-            ]
+            k: [list(v.shape), str(v.dtype), _tensor_hash(v)]
             for k, v in module.state_dict().items()
         }
         record["cases"][name] = {

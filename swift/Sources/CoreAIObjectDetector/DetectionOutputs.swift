@@ -14,7 +14,7 @@ import Foundation
 /// `DetectionPostprocessor` remains independent of any particular inference framework.
 ///
 /// All tensors are flattened in C (row-major) order. This type is an intermediate
-/// representation produced by `DetectionEngine` implementations and consumed by
+/// representation produced by `ObjectDetector` and consumed by
 /// `DetectionPostprocessor.decode(output:inputSize:parameters:)`.
 struct DetectionOutput: Sendable {
     /// Flat class logits, shape `[batch, queryCount, classCount]`.

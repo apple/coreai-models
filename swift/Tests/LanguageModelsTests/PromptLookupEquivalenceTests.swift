@@ -29,6 +29,7 @@ struct PromptLookupEquivalenceTests {
         #expect(lookup.propose(context: [4, 4, 4, 4], count: 3) == [4])
     }
 
+    #if os(macOS)
     @Test("Bad parameters are refused at construction")
     func badParameters() async {
         await #expect(processExitsWith: .failure) { _ = PromptLookup(minNgram: 0) }
@@ -36,6 +37,7 @@ struct PromptLookupEquivalenceTests {
         await #expect(processExitsWith: .failure) { _ = PromptLookup(maxTokens: 0) }
         await #expect(processExitsWith: .failure) { _ = PromptLookupDrafter(maxContextLength: 0) }
     }
+    #endif
 
     /// Element-by-element reference: longest suffix first, latest earlier occurrence first.
     private func reference(_ lookup: PromptLookup, _ context: [Int32], _ count: Int) -> [Int32] {
