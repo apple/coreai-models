@@ -188,15 +188,41 @@ struct ToolHistoryRenderingTests {
                 + "<tool_response> is one token)")
     }
 
-    @Test("auto on a template that drops calls, without the response pair, is markers only")
+    // Only the measured case rewrites: a template that drops calls is not enough without the one-token pair.
+    @Test("auto on a template that drops calls, without the response pair, is the template")
     func autoSmolWithoutPair() async throws {
         let tokenizer = try await ToolHistoryTemplates.tokenizer(
             ToolHistoryTemplates.dropsCalls, tokens: ToolHistoryTemplates.callMarkers)
         let resolved = ToolHistoryRendering.resolve(
             mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
-        #expect(resolved.callMarkers == callPair)
-        #expect(resolved.responseMarkers == nil)
-        #expect(resolved.summary.hasPrefix("auto -> markers ("))
+        #expect(!resolved.rewritesAnything)
+        #expect(resolved.summary.hasPrefix("auto -> template ("))
+    }
+
+    // Phi-4-mini shape: drops calls and has `<|tool_call|>` markers, but no one-token `<tool_response>` pair.
+    // Under the earlier rule (drops calls alone) this resolved to markers, which was never measured.
+    @Test("auto on a Phi-4-mini shape (drops calls, no one-token response pair) is the template")
+    func autoPhiShapeIsTemplate() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls, tokens: ["<|tool_call|>", "<|/tool_call|>", "<|tool_response|>"])
+        let phi = ToolCallDetection(
+            openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json, toolsInSystemMessage: true)
+        let resolved = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: phi)
+        #expect(!resolved.rewritesAnything)
+        #expect(resolved.summary.hasPrefix("auto -> template ("))
+        #expect(resolved.summary.contains("no one-token <tool_response>"))
+
+        // The explicit mode still writes the Phi markers, for a measurement.
+        let markers = ToolHistoryRendering.resolve(mode: .markers, tokenizer: tokenizer, detection: phi)
+        #expect(markers.mode == .markers)
+    }
+
+    @Test("mode is the resolved mode, never auto")
+    func resolvedModeName() {
+        #expect(ToolHistoryRendering.template.mode == .template)
+        #expect(ToolHistoryRendering(callMarkers: callPair, responseMarkers: nil, summary: "").mode == .markers)
+        #expect(ToolHistoryRendering(callMarkers: nil, responseMarkers: responsePair, summary: "").mode == .response)
+        #expect(rendering.mode == .markersAndResponse)
     }
 
     @Test("auto on a template that renders history itself (Qwen style) is the template")

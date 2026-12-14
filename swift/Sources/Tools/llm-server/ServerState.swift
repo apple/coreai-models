@@ -198,7 +198,8 @@ final class ServerState: @unchecked Sendable {
         let toolHistory = ToolHistoryRendering.resolve(
             mode: config.toolHistory, tokenizer: tokenizer, detection: toolCallDetection)
         self.toolHistory = toolHistory
-        print("tool history: \(toolHistory.summary)")
+        // stderr is unbuffered, so the line shows at startup even when stdout is a pipe.
+        FileHandle.standardError.write(Data("tool history: \(toolHistory.summary)\n".utf8))
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.templateKnowsDeveloperRole = templateKnowsDeveloperRole
         self.systemFingerprint = Self.makeSystemFingerprint(
@@ -312,7 +313,8 @@ final class ServerState: @unchecked Sendable {
             "mp=\(config.defaultMinP.map { "\($0)" } ?? "nil")",
         ]
         // Only when the prompts change: a model whose template renders tool history keeps its fingerprint.
-        if toolHistory.rewritesAnything { parts.append("th=\(toolHistory.summary)") }
+        // The resolved mode's name, not the summary, which carries free text such as probe errors.
+        if toolHistory.rewritesAnything { parts.append("th=\(toolHistory.mode.rawValue)") }
         let descriptor = parts.joined(separator: "|")
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for byte in descriptor.utf8 {

@@ -8,7 +8,9 @@ import Tokenizers
 
 /// How past tool calls and tool results reach the chat template. `--tool-history` in llm-server.
 public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
-    /// Decide from the template and vocabulary (`ToolHistoryRendering.resolve`).
+    /// Decide from the template and vocabulary (`ToolHistoryRendering.resolve`). Rewrites only the measured case:
+    /// `markers+response` when the template drops `tool_calls` and the vocabulary has the one-token
+    /// `<tool_response>` pair; `template` (unchanged prompts) for every other model.
     case auto
     /// Pass `tool_calls` and role `tool` to the template unchanged (the behavior before this change).
     case template
@@ -45,16 +47,29 @@ public struct ToolHistoryRendering: Sendable, Equatable {
     public let responseMarkers: MarkerPair?
     /// One line for the startup log, e.g. "auto -> markers+response (template drops tool_calls; ...)".
     public let summary: String
+    /// The mode this rendering resolved to, never `.auto`. Its raw name is what the server fingerprint hashes.
+    public let mode: ToolHistoryMode
 
     public init(callMarkers: MarkerPair?, responseMarkers: MarkerPair?, summary: String) {
         self.callMarkers = callMarkers
         self.responseMarkers = responseMarkers
         self.summary = summary
+        self.mode = Self.resolvedMode(writesCalls: callMarkers != nil, writesResults: responseMarkers != nil)
     }
 
     public static let template = ToolHistoryRendering(callMarkers: nil, responseMarkers: nil, summary: "template")
 
     public var rewritesAnything: Bool { callMarkers != nil || responseMarkers != nil }
+
+    /// The mode that writes what the flags say.
+    private static func resolvedMode(writesCalls: Bool, writesResults: Bool) -> ToolHistoryMode {
+        switch (writesCalls, writesResults) {
+        case (false, false): .template
+        case (true, false): .markers
+        case (false, true): .response
+        case (true, true): .markersAndResponse
+        }
+    }
 
     /// Candidate markers for tool results, first match wins. Data, like `detectToolCallFormat`'s tag pairs.
     public static let responsePairs: [MarkerPair] = [
@@ -66,6 +81,15 @@ public struct ToolHistoryRendering: Sendable, Equatable {
     /// The probe renders two short conversations through the chat template, so it reads what the template
     /// does rather than grepping its source. It runs for every mode so that explicit modes can log what they
     /// override; only `.auto` takes its decision from it. A probe that throws resolves `.auto` to `.template`.
+    ///
+    /// `.auto` rewrites only the measured case: the template drops `tool_calls`, the vocabulary has the one-token
+    /// `<tool_response>` pair, and the call pair is the JSON one. The other two guards (role `tool` renders as a
+    /// user turn, and the template does not already wrap results) are true of that case and keep `.auto` from
+    /// double-wrapping a template that does it itself. Everything else resolves to `.template`, so its prompts stay
+    /// byte-identical. The rule is measured on SmolLM3-3B only. Phi-4-mini-instruct drops `tool_calls` and has
+    /// `<|tool_call|>` markers, but no one-token `<tool_response>`, so it stays `.template`. Under the earlier rule
+    /// (drops `tool_calls` alone) it would have resolved to `markers`, which was never measured. Its markers
+    /// need a measurement before it is a default. Ask for `markers` explicitly to test it.
     public static func resolve(
         mode: ToolHistoryMode, tokenizer: any Tokenizer, detection: ToolCallDetection?
     ) -> ToolHistoryRendering {
@@ -86,6 +110,20 @@ public struct ToolHistoryRendering: Sendable, Equatable {
             probeFailure = "\(error)"
         }
 
+        // Explicit modes: write what the flags say, whatever the template does.
+        func explicit(writesCalls: Bool, writesResults: Bool) -> ToolHistoryRendering {
+            let callMarkers = writesCalls ? callPair : nil
+            let responseMarkers = writesResults ? (resultPair ?? responsePairs[0]) : nil
+            var reason = "explicit"
+            if writesCalls && callPair == nil { reason += "; no JSON tool-call markers, calls stay in the template" }
+            if writesResults && resultPair == nil { reason += "; no one-token <tool_response>, written as text" }
+            if let probe, callMarkers != nil, probe.templateRendersCalls {
+                reason += "; warning: the template also renders tool_calls, they are dropped"
+            }
+            if let probeFailure { reason += "; probe failed: \(probeFailure)" }
+            return make(mode: mode, callMarkers: callMarkers, responseMarkers: responseMarkers, reason: reason)
+        }
+
         switch mode {
         case .auto:
             guard let probe else {
@@ -93,9 +131,9 @@ public struct ToolHistoryRendering: Sendable, Equatable {
                     callMarkers: nil, responseMarkers: nil,
                     summary: "auto -> template (probe failed: \(probeFailure ?? "unknown"))")
             }
-            let callMarkers = probe.templateRendersCalls ? nil : callPair
-            let responseMarkers =
-                callMarkers != nil && probe.toolRendersAsUser && !probe.templateWrapsResults ? resultPair : nil
+            let measuredCase =
+                callPair != nil && probe.templateDropsCalls && resultPair != nil
+                && probe.toolRendersAsUser && !probe.templateWrapsResults
             var facts = [
                 probe.templateRendersCalls ? "template renders tool_calls" : "template drops tool_calls",
                 probe.toolRendersAsUser ? "role tool renders as user" : "role tool renders differently",
@@ -103,38 +141,29 @@ public struct ToolHistoryRendering: Sendable, Equatable {
             if probe.templateWrapsResults { facts.append("template wraps tool results") }
             facts.append(resultPair != nil ? "<tool_response> is one token" : "no one-token <tool_response>")
             return make(
-                mode: mode, callMarkers: callMarkers, responseMarkers: responseMarkers,
+                mode: mode,
+                callMarkers: measuredCase ? callPair : nil,
+                responseMarkers: measuredCase ? resultPair : nil,
                 reason: facts.joined(separator: "; "))
 
-        case .template, .markers, .response, .markersAndResponse:
-            let wantsCalls = mode == .markers || mode == .markersAndResponse
-            let wantsResults = mode == .response || mode == .markersAndResponse
-            let callMarkers = wantsCalls ? callPair : nil
-            let responseMarkers = wantsResults ? (resultPair ?? responsePairs[0]) : nil
-            var reason = "explicit"
-            if wantsCalls && callPair == nil { reason += "; no JSON tool-call markers, calls stay in the template" }
-            if wantsResults && resultPair == nil { reason += "; no one-token <tool_response>, written as text" }
-            if let probe, callMarkers != nil, probe.templateRendersCalls {
-                reason += "; warning: the template also renders tool_calls, they are dropped"
-            }
-            if let probeFailure { reason += "; probe failed: \(probeFailure)" }
-            return make(mode: mode, callMarkers: callMarkers, responseMarkers: responseMarkers, reason: reason)
+        case .template:
+            return explicit(writesCalls: false, writesResults: false)
+        case .markers:
+            return explicit(writesCalls: true, writesResults: false)
+        case .response:
+            return explicit(writesCalls: false, writesResults: true)
+        case .markersAndResponse:
+            return explicit(writesCalls: true, writesResults: true)
         }
     }
 
     private static func make(
         mode: ToolHistoryMode, callMarkers: MarkerPair?, responseMarkers: MarkerPair?, reason: String
     ) -> ToolHistoryRendering {
-        let label: String
-        switch (callMarkers != nil, responseMarkers != nil) {
-        case (false, false): label = "template"
-        case (true, false): label = "markers"
-        case (false, true): label = "response"
-        case (true, true): label = "markers+response"
-        }
+        let resolved = Self.resolvedMode(writesCalls: callMarkers != nil, writesResults: responseMarkers != nil)
         return ToolHistoryRendering(
             callMarkers: callMarkers, responseMarkers: responseMarkers,
-            summary: "\(mode.rawValue) -> \(label) (\(reason))")
+            summary: "\(mode.rawValue) -> \(resolved.rawValue) (\(reason))")
     }
 
     /// What the chat template does with a past call and a tool result, from two renders.
@@ -143,13 +172,17 @@ public struct ToolHistoryRendering: Sendable, Equatable {
         let toolRendersAsUser: Bool
         let templateWrapsResults: Bool
 
+        /// True when the template drops `tool_calls`: the probe call's name is not in its render.
+        var templateDropsCalls: Bool { !templateRendersCalls }
+
         init(tokenizer: any Tokenizer) throws {
+            // A nine-character alphanumeric id: Mistral's template raises on anything else.
             let call = TemplateValues.toolCall(
-                id: "call_probe", name: "coreai_probe_fn", arguments: "{\"coreai_probe_arg\": 1}")
+                id: "callprobe", name: "coreai_probe_fn", arguments: "{\"coreai_probe_arg\": 1}")
             let withTool: [[String: any Sendable]] = [
                 ["role": "user", "content": "coreai_probe_user"],
                 ["role": "assistant", "content": "", "tool_calls": [call]],
-                ["role": "tool", "tool_call_id": "call_probe", "content": "coreai_probe_result"],
+                ["role": "tool", "tool_call_id": "callprobe", "content": "coreai_probe_result"],
             ]
             let withUser: [[String: any Sendable]] =
                 Array(withTool.dropLast()) + [["role": "user", "content": "coreai_probe_result"]]
@@ -178,9 +211,9 @@ public struct ToolHistoryRendering: Sendable, Equatable {
         } else if (try? JSONSerialization.jsonObject(with: Data(arguments.utf8), options: [.fragmentsAllowed])) != nil {
             args = Self.pythonStyleJSON(arguments)
         } else {
-            args = Self.jsonStringLiteral(arguments)
+            args = RawJSON.string(arguments)
         }
-        return callMarkers.open + "\n" + "{\"name\": " + Self.jsonStringLiteral(name) + ", \"arguments\": " + args
+        return callMarkers.open + "\n" + "{\"name\": " + RawJSON.string(name) + ", \"arguments\": " + args
             + "}\n" + callMarkers.close
     }
 
@@ -215,15 +248,6 @@ public struct ToolHistoryRendering: Sendable, Equatable {
             }
         }
         return out
-    }
-
-    private static func jsonStringLiteral(_ string: String) -> String {
-        // JSONSerialization writes a one-element array; the brackets are the array's, not the string's.
-        guard
-            let data = try? JSONSerialization.data(withJSONObject: [string], options: [.withoutEscapingSlashes]),
-            let encoded = String(data: data, encoding: .utf8), encoded.count >= 2
-        else { return "\"\"" }
-        return String(encoded.dropFirst().dropLast())
     }
 
     /// Rewrites the template messages the callers built, before the tools injection.

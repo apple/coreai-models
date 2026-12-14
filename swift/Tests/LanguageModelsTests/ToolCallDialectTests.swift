@@ -144,7 +144,59 @@ struct ToolCallDialectTests {
             + "<parameter=tags>[\"a\",\"b\"]</parameter>"
             + "</function></tool_call>"
         let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
-        #expect(call?.args == #"{"count":5,"enabled":true,"ratio":1.5,"tags":["a","b"]}"#)
+        // The model's order, not sorted: the parameters are encoded as they were written.
+        #expect(call?.args == #"{"count":5,"ratio":1.5,"enabled":true,"tags":["a","b"]}"#)
+    }
+
+    // XML and ATEM have no JSON of their own, so their arguments are encoded here, in the order written.
+    @Test("XML function parameters keep the order the model wrote them in")
+    func xmlFunctionParamOrder() {
+        let input =
+            "<tool_call><function=edit>"
+            + "<parameter=path>/a/b.py</parameter><parameter=old>x</parameter><parameter=new>y</parameter>"
+            + "</function></tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
+        #expect(call?.args == #"{"path":"/a/b.py","old":"x","new":"y"}"#)
+    }
+
+    @Test("ATEM parameters keep the order the model wrote them in, and slashes are not escaped")
+    func atemParamOrder() {
+        let input =
+            "<atem:function_calls><atem:invoke name=\"edit\">"
+            + "<atem:parameter name=\"path\">/a/b.py</atem:parameter>"
+            + "<atem:parameter name=\"old\">x</atem:parameter>"
+            + "<atem:parameter name=\"new\">y</atem:parameter>"
+            + "</atem:invoke></atem:function_calls>"
+        let call = firstToolCall(
+            runParser(input, open: "<atem:function_calls>", close: "</atem:function_calls>", format: .atem))
+        #expect(call?.args == #"{"path":"/a/b.py","old":"x","new":"y"}"#)
+    }
+
+    // The model's own `arguments` text is what the client gets back, so the client's history matches what was
+    // generated: key order, unescaped slashes and number spelling all survive.
+    @Test("JSON arguments keep the model's key order, unescaped slashes and number spelling")
+    func jsonArgumentsAsWritten() {
+        let input =
+            #"<tool_call>{"name": "edit", "arguments": {"path": "/a/b.py", "old": "x", "new": "y"}}</tool_call>"#
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(call?.name == "edit")
+        #expect(call?.args == #"{"path": "/a/b.py", "old": "x", "new": "y"}"#)
+
+        let floats = #"<tool_call>{"name":"read","arguments":{"path":"a.py","offset":1.0,"limit":20}}</tool_call>"#
+        let read = firstToolCall(runParser(floats, open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(read?.args == #"{"path":"a.py","offset":1.0,"limit":20}"#)
+    }
+
+    @Test("A Mistral array keeps each call's arguments as written")
+    func jsonArrayArgumentsAsWritten() {
+        let input = #"[{"name":"b","arguments":{"z":1,"a":"/x"}},{"name":"c","arguments":{"k":2.0}}]"#
+        let calls = ToolCallParser.parseJSONToolCalls(from: input).compactMap { event -> (String, String)? in
+            if case .toolCall(_, let name, let args) = event { return (name, args) }
+            return nil
+        }
+        #expect(calls.count == 2)
+        #expect(calls.first?.0 == "b" && calls.first?.1 == #"{"z":1,"a":"/x"}"#)
+        #expect(calls.last?.1 == #"{"k":2.0}"#)
     }
 
     // A decimal too large for Double used to coerce to infinity, and serializing it raised an
@@ -204,6 +256,17 @@ struct ToolCallDialectTests {
         let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
         #expect(call?.name == "add")
         #expect(call?.args == #"{"a":1}"#)
+    }
+
+    // A string `arguments` passes through decoded, as before, and a call with none gets `{}`.
+    @Test("A string arguments value passes through decoded, and missing arguments are {}")
+    func nonObjectArguments() {
+        let none = #"<tool_call>{"name":"ls"}</tool_call>"#
+        #expect(firstToolCall(runParser(none, open: "<tool_call>", close: "</tool_call>", format: .json))?.args == "{}")
+        let string = #"<tool_call>{"name":"cd","arguments":"/a/b"}</tool_call>"#
+        #expect(
+            firstToolCall(runParser(string, open: "<tool_call>", close: "</tool_call>", format: .json))?.args
+                == "/a/b")
     }
 
     // toolsJSONForSystemMessage serializes with sorted keys so server and FM paths match.
@@ -311,6 +374,29 @@ struct ToolCallDialectTests {
                 <|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>\
                 <|im_end|>\n<|im_start|>user\n<tool_response>\n18C, sunny\n</tool_response><|im_end|>\n
                 """)
+    }
+
+    // FM's off switch: `.template` leaves a past call and its result to the template, as before.
+    @Test("FM makeTokens with the template rendering leaves past calls and results to the template")
+    func fmToolHistoryOff() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let call = Transcript.ToolCall(
+            id: "c1", toolName: "get_weather", arguments: try GeneratedContent(json: #"{"city":"Paris"}"#))
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "get_weather", segments: [.text(Transcript.TextSegment(content: "18C, sunny"))])
+        let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [
+                .prompt(makePrompt("What's the weather in Paris?")), .toolCalls(Transcript.ToolCalls([call])),
+                .toolOutput(output),
+            ],
+            using: tokenizer,
+            toolCallDetection: ToolHistoryTemplates.detection,
+            toolHistory: .template)
+        let prompt = tokenizer.decode(tokens: tokens)
+        #expect(!prompt.contains("<tool_call>") && !prompt.contains("<tool_response>"))
+        #expect(prompt.contains("18C, sunny"))
     }
 
     private func makePrompt(_ text: String) -> Transcript.Prompt {

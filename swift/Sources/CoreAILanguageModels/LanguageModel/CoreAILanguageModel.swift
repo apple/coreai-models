@@ -49,7 +49,8 @@ public struct CoreAILanguageModel: LanguageModel {
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
     fileprivate let toolCallDetection: ToolCallDetection?
-    /// How past tool calls and results reach the template. Always `.auto`: the FM path has no flag.
+    /// How past tool calls and results reach the template: the requested mode, and what it resolved to.
+    fileprivate let toolHistoryMode: ToolHistoryMode
     fileprivate let toolHistory: ToolHistoryRendering
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
@@ -85,7 +86,8 @@ public struct CoreAILanguageModel: LanguageModel {
             samplingConfig: samplingConfig,
             vocabSize: bundle.vocabSize,
             prefillChunkSize: prefillChunkSizeConfig,
-            prefillChunkThreshold: prefillChunkThresholdConfig
+            prefillChunkThreshold: prefillChunkThresholdConfig,
+            toolHistory: toolHistoryMode
         )
     }
 
@@ -115,6 +117,8 @@ public struct CoreAILanguageModel: LanguageModel {
     ///   ``ConstrainedGenerationSession/defaultMaxWhitespaceCount``; `nil` for no limit. The limit
     ///   ends a model that keeps choosing whitespace after the last value, and does not change
     ///   output that stays within it.
+    /// - Parameter toolHistory: How past tool calls and results reach the chat template, as `llm-server`'s
+    ///   `--tool-history`. Defaults to `.auto`; `.template` leaves the template's own rendering.
     /// - Throws: If the asset bundle is invalid or the tokenizer fails to load.
     ///   With `.eager`, also throws on engine-creation failure.
     public init(
@@ -124,7 +128,8 @@ public struct CoreAILanguageModel: LanguageModel {
         kvCacheStrategy: KVCacheStrategy = .auto,
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
-        maxWhitespaceCount: Int? = ConstrainedGenerationSession.defaultMaxWhitespaceCount
+        maxWhitespaceCount: Int? = ConstrainedGenerationSession.defaultMaxWhitespaceCount,
+        toolHistory: ToolHistoryMode = .auto
     ) async throws {
         let bundle = try LanguageModelBundle(at: url)
         let configuration = CoreAIExecutor.Configuration(
@@ -135,7 +140,8 @@ public struct CoreAILanguageModel: LanguageModel {
             samplingConfig: .greedy,
             vocabSize: bundle.vocabSize,
             prefillChunkSize: prefillChunkSize,
-            prefillChunkThreshold: prefillChunkThreshold
+            prefillChunkThreshold: prefillChunkThreshold,
+            toolHistory: toolHistory
         )
         let resources = ModelResources.shared(for: configuration)
 
@@ -165,7 +171,8 @@ public struct CoreAILanguageModel: LanguageModel {
         maxWhitespaceCount: Int?
     ) {
         let toolCallDetection = detectToolCallFormat(using: tokenizer)
-        let toolHistory = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: toolCallDetection)
+        let toolHistory = ToolHistoryRendering.resolve(
+            mode: configuration.toolHistory, tokenizer: tokenizer, detection: toolCallDetection)
         let thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.url = configuration.url
         self.variant = configuration.variant
@@ -177,6 +184,7 @@ public struct CoreAILanguageModel: LanguageModel {
         self.tokenizer = tokenizer
         self.thinkingFormat = thinkingFormat
         self.toolCallDetection = toolCallDetection
+        self.toolHistoryMode = configuration.toolHistory
         self.toolHistory = toolHistory
         self.supportsToolCalling = toolCallDetection != nil
         self.supportsReasoning = Self.reasoningSupported(thinkingFormat, tokenizer: tokenizer)
@@ -248,6 +256,8 @@ public struct CoreAILanguageModel: LanguageModel {
             let vocabSize: Int?
             let prefillChunkSize: Int?
             let prefillChunkThreshold: Int?
+            /// How past tool calls and results reach the chat template. Prompts only: the engine does not depend on it.
+            var toolHistory: ToolHistoryMode = .auto
         }
 
         // MARK: - Properties

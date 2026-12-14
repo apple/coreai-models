@@ -136,10 +136,14 @@ final class ModelResources: ResourceManaging {
     static func shared(
         for configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
     ) -> ModelResources {
-        registry.withLock { table in
-            if let existing = table[configuration]?.value { return existing }
+        // `toolHistory` only shapes the prompts, which the model resolves on its own. Models that differ only in it
+        // share one engine, so it is left out of the key.
+        var key = configuration
+        key.toolHistory = .auto
+        return registry.withLock { table in
+            if let existing = table[key]?.value { return existing }
             let resources = ModelResources(configuration: configuration)
-            table[configuration] = WeakBox(resources)
+            table[key] = WeakBox(resources)
             table = table.filter { $0.value.value != nil }
             return resources
         }

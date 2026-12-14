@@ -196,6 +196,29 @@ struct ToolChoiceTests {
         #expect(oneOutcome.finishReason == "tool_calls")
     }
 
+    @Test("A call's arguments text is the same streamed or not: the model's order, slashes and number spelling")
+    func streamAndNonStreamArgumentsMatch() async throws {
+        let state = try await makeState()
+        let req = try request(tools(weatherTool))
+        let args = #"{"path": "/a/b.py", "old": "x", "new": "y", "limit": 1.0}"#
+        let block = #"<tool_call>{"name": "edit", "arguments": "# + args + "}</tool_call>"
+
+        let whole = chatReply(
+            text: block, finishReason: "stop", raw: false, toolCallMode: .auto(parallel: true),
+            thinkingFormat: thinking, promptOpensReasoning: false, toolCallParser: state.makeToolCallParser())
+        #expect(whole.toolCalls?.first?.function.arguments == args)
+
+        let cut = block.index(block.startIndex, offsetBy: 40)
+        let cut2 = block.index(block.startIndex, offsetBy: 75)
+        let (deltas, _) = try await streamDeltas(
+            [String(block[..<cut]), String(block[cut..<cut2]), String(block[cut2...])],
+            mode: .auto(parallel: true), request: req, state: state)
+        let streamed = deltas.flatMap { $0.toolCalls ?? [] }
+        #expect(streamed.count == 1)
+        #expect(streamed.first?.function?.arguments == args)
+        #expect(streamed.first?.function?.arguments == whole.toolCalls?.first?.function.arguments)
+    }
+
     @Test("prepareStreaming bans the marker for none only, and refuses a forced call this engine cannot constrain")
     func preflight() async throws {
         let state = try await makeState()
