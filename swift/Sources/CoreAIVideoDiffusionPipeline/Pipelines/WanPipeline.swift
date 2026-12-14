@@ -111,7 +111,8 @@ public struct WanPipeline: VideoPipeline {
         let decoderURL = try resolveDeclaredPipelineAsset(DiffusionComponentKey.vaeDecoder, in: bundle)
 
         self.init(
-            transformer: CoreAIDiffusionModelFunction(modelURL: transformerURL),
+            // Only the transformer has a symbolic (latent-frame) axis; the text encoder and VAE are fixed-shape.
+            transformer: CoreAIDiffusionModelFunction(modelURL: transformerURL, expectFrequentReshapes: true),
             textEncoder: CoreAIDiffusionModelFunction(modelURL: textEncoderURL),
             decoder: CoreAIDiffusionModelFunction(modelURL: decoderURL),
             tokenizer: tokenizer,
