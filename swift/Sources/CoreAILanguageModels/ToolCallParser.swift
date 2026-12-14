@@ -96,7 +96,7 @@ public struct ToolCallParser: Sendable {
             // Try JSON first; only fall back to XML `<function=…>` if JSON yields no call.
             // Attempting JSON first avoids misrouting a JSON call whose arg text contains
             // `<function=`.
-            let jsonEvents = parseJSONToolCalls(from: content)
+            let jsonEvents = Self.parseJSONToolCalls(from: content)
             return jsonEvents.isEmpty ? parseXMLFunctionToolCalls(from: content) : jsonEvents
         case .atem:
             return parseATEMToolCalls(from: content)
@@ -107,25 +107,26 @@ public struct ToolCallParser: Sendable {
 
     // MARK: - JSON Format
 
-    /// Single object `{"name":..}` (Qwen3) or array `[{"name":..},..]` (Mistral).
-    private func parseJSONToolCalls(from json: String) -> [Event] {
+    /// Single object `{"name":..}` (Qwen3) or array `[{"name":..},..]` (Mistral). A forced `tool_choice` reply
+    /// has the same shape and is read here too. Empty when `json` is neither.
+    package static func parseJSONToolCalls(from json: String) -> [Event] {
         let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let data = trimmed.data(using: .utf8) else { return [] }
 
         if trimmed.hasPrefix("["),
             let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         {
-            return array.compactMap { makeJSONToolCallEvent(from: $0) }
+            return array.compactMap { Self.makeJSONToolCallEvent(from: $0) }
         }
 
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return makeJSONToolCallEvent(from: obj).map { [$0] } ?? []
+            return Self.makeJSONToolCallEvent(from: obj).map { [$0] } ?? []
         }
 
         return []
     }
 
-    private func makeJSONToolCallEvent(from obj: [String: Any]) -> Event? {
+    private static func makeJSONToolCallEvent(from obj: [String: Any]) -> Event? {
         guard let name = obj["name"] as? String else { return nil }
 
         let argsJSON: String
@@ -328,6 +329,15 @@ public func injectToolsIntoSystemMessageIfNeeded(
         let toolsJSON = toolsJSONForSystemMessage(toolSpecs)
     else { return messages }
     return applyToolsToSystemMessage(messages, toolsJSON: toolsJSON)
+}
+
+extension ToolCallDetection {
+    /// The open marker's token ID when the marker is one vocabulary entry (`<tool_call>` in Qwen3 and
+    /// SmolLM3); nil when the model writes it as several tokens.
+    public func openMarkerTokenId(in tokenizer: any Tokenizer) -> Int32? {
+        guard tokenizer.vocabContains(openMarker), let id = tokenizer.convertTokenToId(openMarker) else { return nil }
+        return Int32(id)
+    }
 }
 
 /// Probes a tokenizer's vocabulary for known tool-call special tokens.

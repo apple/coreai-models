@@ -253,4 +253,36 @@ struct ToolCallDialectTests {
             root: DynamicGenerationSchema(name: "args", properties: []), dependencies: [])
         return Transcript.ToolDefinition(name: "lookup", description: "look things up", parameters: schema)
     }
+
+    @Test("parseJSONToolCalls reads one call, an array of calls, and nothing from a truncated or non-call reply")
+    func jsonToolCallsReads() {
+        func calls(_ json: String) -> [(name: String, args: String)] {
+            ToolCallParser.parseJSONToolCalls(from: json).compactMap { event in
+                if case .toolCall(_, let name, let args) = event { return (name, args) }
+                return nil
+            }
+        }
+        let one = calls(#"{"name":"get_weather","arguments":{"city":"Paris"}}"#)
+        #expect(one.count == 1 && one[0].name == "get_weather" && one[0].args == #"{"city":"Paris"}"#)
+
+        let two = calls(#"[{"name":"a","arguments":{}},{"name":"b","arguments":{"x":1}}]"#)
+        #expect(two.map(\.name) == ["a", "b"])
+
+        let noArguments = calls(#"{"name":"f"}"#)
+        #expect(noArguments.count == 1 && noArguments[0].args == "{}")
+
+        #expect(calls(#"{"name":"f","argu"#).isEmpty)
+        #expect(calls(#""hello""#).isEmpty)
+    }
+
+    @Test("openMarkerTokenId is the marker's one vocabulary id, and nil for a marker written as several tokens")
+    func openMarkerTokenIdLookup() {
+        let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        let tokenizer = MockTokenizer(vocab: ["<tool_call>": 7, "</tool_call>": 8])
+        #expect(qwen.openMarkerTokenId(in: tokenizer) == 7)
+
+        // `<function=` is written as several tokens: no single id to ban.
+        let xml = ToolCallDetection(openMarker: "<function=", closeMarker: "</function>", format: .json)
+        #expect(xml.openMarkerTokenId(in: tokenizer) == nil)
+    }
 }

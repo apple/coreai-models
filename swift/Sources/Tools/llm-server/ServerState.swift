@@ -123,6 +123,9 @@ final class ServerState: @unchecked Sendable {
     let stats = ServerStats()
     let queue: RequestQueue
     let toolCallDetection: ToolCallDetection?
+    /// The tool-call open marker's token ID, banned for `tool_choice` "none"; nil when the model has no
+    /// single-token marker.
+    let toolCallOpenMarkerTokenId: Int32?
     let thinkingFormat: ThinkTagParser.Format
     /// Stable identifier for the backend configuration, echoed on responses as
     /// `system_fingerprint`. Reproducible outputs (same `seed` + prompt) are only
@@ -177,7 +180,9 @@ final class ServerState: @unchecked Sendable {
         self.tokenizer = tokenizer
         self.config = config
         self.queue = RequestQueue(maxDepth: config.maxQueueDepth)
-        self.toolCallDetection = detectToolCallFormat(using: tokenizer)
+        let toolCallDetection = detectToolCallFormat(using: tokenizer)
+        self.toolCallDetection = toolCallDetection
+        self.toolCallOpenMarkerTokenId = toolCallDetection?.openMarkerTokenId(in: tokenizer)
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.systemFingerprint = Self.makeSystemFingerprint(
             config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1)
@@ -226,7 +231,7 @@ final class ServerState: @unchecked Sendable {
     /// request is done:
     ///
     /// ```swift
-    /// let lane = BatchServingRouter.lane(hasResponseSchema: schema != nil, hasImages: hasImages)
+    /// let lane = BatchServingRouter.lane(hasResponseSchema: outputSchema != nil, hasImages: hasImages)
     /// let access = try await state.acquireAccess(lane: lane)
     /// defer { access.release() }
     /// let engine = state.engineForRequest(lane: lane)
@@ -301,23 +306,29 @@ final class ServerState: @unchecked Sendable {
     /// Input modalities the model accepts besides text.
     var modalities: Modalities { Modalities(vision: vision != nil) }
 
-    /// Whether `request`'s reply is parsed for tool calls: it offers at least one tool, does not ask for
-    /// none with `tool_choice`, and the model has a tool call format. Streaming or not, so the two
-    /// return the same calls. The library's executor applies the same rule to its enabled tools.
-    func parsesToolCalls(for request: ChatCompletionRequest) -> Bool {
-        request.tools?.isEmpty == false && request.toolChoice != ToolChoice.none && toolCallDetection != nil
+    /// Whether a reply in `mode` is parsed for tool calls with the model's markers: `mode` is `auto` (at
+    /// least one tool, `tool_choice` "auto" or absent) and the model has a tool call format. A forced
+    /// `tool_choice` reply is constrained JSON and is read by `forcedToolCalls(in:)` instead. Streaming
+    /// or not, so the two return the same calls.
+    func parsesToolCalls(in mode: ToolCallMode) -> Bool {
+        toolCallDetection != nil && mode.parsesToolCalls
     }
 
-    /// The tool call format that ends a reasoning block for `request` as well as the close, whenever its
+    /// The tool call format that ends a reasoning block in `mode` as well as the close, whenever its
     /// reply is parsed for calls. A reasoning model can write its call before it closes the block, and
     /// only text outside reasoning reaches the tool call parser.
-    func reasoningExitMarker(for request: ChatCompletionRequest) -> ThinkTagParser.ExitMarker? {
-        ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: parsesToolCalls(for: request))
+    func reasoningExitMarker(in mode: ToolCallMode) -> ThinkTagParser.ExitMarker? {
+        ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: parsesToolCalls(in: mode))
     }
 
-    /// A tool call parser for `request`'s reply, or nil when it is not parsed for tool calls.
-    func makeToolCallParser(for request: ChatCompletionRequest) -> ToolCallParser? {
-        guard parsesToolCalls(for: request), let detection = toolCallDetection else { return nil }
+    /// A tool call parser for a reply in `mode`, or nil when it is not parsed for tool calls.
+    func makeToolCallParser(in mode: ToolCallMode) -> ToolCallParser? {
+        parsesToolCalls(in: mode) ? makeToolCallParser() : nil
+    }
+
+    /// A tool call parser for the model's tool call format, or nil when it has none.
+    func makeToolCallParser() -> ToolCallParser? {
+        guard let detection = toolCallDetection else { return nil }
         return ToolCallParser(
             openMarker: detection.openMarker,
             closeMarker: detection.closeMarker,

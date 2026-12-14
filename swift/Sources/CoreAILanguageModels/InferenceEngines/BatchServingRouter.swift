@@ -14,8 +14,8 @@ package enum BatchServingLane: Equatable, Sendable {
 
 /// Lane selection for chat requests under a batched server.
 package enum BatchServingRouter {
-    /// Returns `.fallbackBatchOne` for a request with a `response_format` JSON schema or with image
-    /// input, otherwise `.batched`.
+    /// Returns `.fallbackBatchOne` for a constrained reply (a `response_format` JSON schema or a forced
+    /// `tool_choice`) or with image input, otherwise `.batched`.
     package static func lane(hasResponseSchema: Bool, hasImages: Bool) -> BatchServingLane {
         hasResponseSchema || hasImages ? .fallbackBatchOne : .batched
     }

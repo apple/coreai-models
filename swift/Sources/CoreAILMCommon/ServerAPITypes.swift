@@ -615,12 +615,29 @@ extension ToolChoice: Codable {
             case "auto": self = .auto
             case "none": self = .none
             case "required": self = .required
-            default: self = .auto
+            default:
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription:
+                        #"tool_choice must be "none", "auto", "required" or {"type": "function", "function": {"name": ...}}, got ""#
+                        + str + #"""#)
             }
-        } else {
-            let obj = try container.decode(ToolChoiceObject.self)
-            self = .function(name: obj.function.name)
+            return
         }
+        let obj = try container.decode(ToolChoiceObjectInput.self)
+        // `type` defaults to "function": it is the only kind, and some clients omit it.
+        let type = obj.type ?? "function"
+        guard type == "function" else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: #"tool_choice type ""# + type
+                    + #"" is not supported; use {"type": "function", "function": {"name": ...}}"#)
+        }
+        guard let function = obj.function else {
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: #"tool_choice {"type": "function"} needs "function": {"name": ...}"#)
+        }
+        self = .function(name: function.name)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -645,6 +662,11 @@ extension ToolChoice: Codable {
 
     private struct ToolChoiceFunctionName: Codable {
         let name: String
+    }
+
+    private struct ToolChoiceObjectInput: Decodable {
+        let type: String?
+        let function: ToolChoiceFunctionName?
     }
 }
 
