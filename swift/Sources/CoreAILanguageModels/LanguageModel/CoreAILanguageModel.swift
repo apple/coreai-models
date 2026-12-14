@@ -321,6 +321,7 @@ public struct CoreAILanguageModel: LanguageModel {
                         promptTokens: promptTokens,
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
+                        offersTools: !request.enabledToolDefinitions.isEmpty,
                         channel: channel
                     )
                 }
@@ -329,12 +330,27 @@ public struct CoreAILanguageModel: LanguageModel {
 
         // MARK: - Vanilla Generation (no schema)
 
+        /// The reasoning parser for a vanilla reply. When tools are offered, a tool call the model
+        /// writes before the close also ends the block, under the server's rule
+        /// (``ThinkTagParser/ExitMarker/forToolCalls(_:offered:)``). The session runs each call in
+        /// process through the app's tools, with no client to catch a draft, which is why a call the
+        /// reasoning drafts and then talks about stays reasoning.
+        static func makeThinkParser(
+            format: ThinkTagParser.Format, startsInReasoning: Bool, toolCallDetection: ToolCallDetection?,
+            offersTools: Bool
+        ) -> ThinkTagParser {
+            ThinkTagParser(
+                format: format, startsInReasoning: startsInReasoning,
+                exitMarker: ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: offersTools))
+        }
+
         private func respondVanilla(
             engine: any InferenceEngine,
             model: CoreAILanguageModel,
             promptTokens: [Int],
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
+            offersTools: Bool,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
@@ -363,10 +379,11 @@ public struct CoreAILanguageModel: LanguageModel {
             // model init from the tokenizer's known token ids. A chat template
             // that writes the open marker itself leaves the prompt inside the
             // block, so the stream starts as reasoning.
-            var thinkParser = ThinkTagParser(
+            var thinkParser = Self.makeThinkParser(
                 format: model.thinkingFormat,
                 startsInReasoning: ThinkTagParser.promptOpensReasoning(
-                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat))
+                    promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
+                toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
             // nil when the model's tokenizer has no tool call tokens.
             var toolCallParser: ToolCallParser? = model.toolCallDetection.map {
