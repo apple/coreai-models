@@ -13,7 +13,7 @@ import Tokenizers
 @testable import llm_server
 
 /// An engine that generates `script`, whatever it is asked.
-final class ScriptedEngine: InferenceEngine, @unchecked Sendable {
+private final class ScriptedEngine: InferenceEngine, @unchecked Sendable {
     struct Config: Codable, InferenceConfiguration {
         var maxContextLength: Int
     }
@@ -59,9 +59,12 @@ struct ReasoningExitMarkerTests {
 
     static let bash = #"[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]"#
 
-    static func state(engine: any InferenceEngine = ScriptedEngine()) async throws -> ServerState {
+    /// A chat template that writes each message as `[role]content`.
+    static let template = "{%- for m in messages %}[{{ m.role }}]{{ m.content }}\n{% endfor -%}"
+
+    private static func state(engine: any InferenceEngine = ScriptedEngine()) async throws -> ServerState {
         let directory = try ByteLevelTokenizerFixture.directory(
-            chatTemplate: ImageInputTests.textTemplate,
+            chatTemplate: Self.template,
             additionalSpecialTokens: ["<think>", "</think>", "<tool_call>", "</tool_call>"])
         defer { try? FileManager.default.removeItem(at: directory) }
         let config = ServerConfig(
@@ -72,8 +75,12 @@ struct ReasoningExitMarkerTests {
             engine: engine, tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
     }
 
-    static func request(tools: String?, stream: Bool = false) throws -> ChatCompletionRequest {
-        let extra = (tools.map { #","tools":\#($0)"# } ?? "") + (stream ? #","stream":true"# : "")
+    static func request(tools: String?, toolChoice: String? = nil, stream: Bool = false) throws
+        -> ChatCompletionRequest
+    {
+        let extra =
+            (tools.map { #","tools":\#($0)"# } ?? "") + (toolChoice.map { #","tool_choice":\#($0)"# } ?? "")
+            + (stream ? #","stream":true"# : "")
         return try JSONDecoder().decode(
             ChatCompletionRequest.self,
             from: Data(#"{"messages":[{"role":"user","content":"Run it."}],"max_tokens":256\#(extra)}"#.utf8))
@@ -87,28 +94,47 @@ struct ReasoningExitMarkerTests {
         return state
     }
 
-    @Test("Only a request that offers tools ends reasoning at the tool call marker")
-    func markersFollowTheRequestsTools() async throws {
+    @Test("Only a request that offers tools, and does not ask for none, ends reasoning at the marker")
+    func markerFollowsTheRequestsTools() async throws {
         let state = try await Self.state()
-        let toolCall = ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>")
-        #expect(state.reasoningExitMarkers(for: try Self.request(tools: Self.bash)) == [toolCall])
-        #expect(state.reasoningExitMarkers(for: try Self.request(tools: nil)).isEmpty)
-        // The markers go with the parsing, which a request with an empty list still gets.
-        for tools in [Self.bash, "[]", nil] {
-            let request = try Self.request(tools: tools)
-            #expect(state.parsesToolCalls(for: request) == !state.reasoningExitMarkers(for: request).isEmpty)
+        let toolCall = ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>", format: .json)
+        #expect(state.reasoningExitMarker(for: try Self.request(tools: Self.bash)) == toolCall)
+        #expect(state.reasoningExitMarker(for: try Self.request(tools: Self.bash, toolChoice: #""auto""#)) == toolCall)
+        #expect(state.reasoningExitMarker(for: try Self.request(tools: nil)) == nil)
+        // An empty list offers no tool, as in the library, and `none` asks for no call.
+        #expect(state.reasoningExitMarker(for: try Self.request(tools: "[]")) == nil)
+        #expect(state.reasoningExitMarker(for: try Self.request(tools: Self.bash, toolChoice: #""none""#)) == nil)
+        // The marker goes with the parsing, streaming or not.
+        let cases: [(tools: String?, choice: String?)] = [
+            (Self.bash, nil), ("[]", nil), (nil, nil), (Self.bash, #""none""#),
+        ]
+        for (tools, choice) in cases {
+            let request = try Self.request(tools: tools, toolChoice: choice)
+            #expect(state.parsesToolCalls(for: request) == (state.reasoningExitMarker(for: request) != nil))
             #expect((state.makeToolCallParser(for: request) != nil) == state.parsesToolCalls(for: request))
         }
     }
 
-    @Test("The exit markers are the tool call format's, and only when tools are offered")
-    func exitMarkersForToolCalls() {
-        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+    @Test("The exit marker is the tool call format's, and only when tools are offered")
+    func exitMarkerForToolCalls() {
+        let detection = ToolCallDetection(
+            openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .xmlFunction)
         #expect(
             ThinkTagParser.ExitMarker.forToolCalls(detection, offered: true)
-                == [.init(open: "<tool_call>", close: "</tool_call>")])
-        #expect(ThinkTagParser.ExitMarker.forToolCalls(detection, offered: false).isEmpty)
-        #expect(ThinkTagParser.ExitMarker.forToolCalls(nil, offered: true).isEmpty)
+                == .init(open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
+        #expect(ThinkTagParser.ExitMarker.forToolCalls(detection, offered: false) == nil)
+        #expect(ThinkTagParser.ExitMarker.forToolCalls(nil, offered: true) == nil)
+    }
+
+    @Test("With tool_choice none, a call before the close stays reasoning and is not returned")
+    func toolChoiceNone() async throws {
+        let state = try await Self.scripted()
+        let request = try Self.request(tools: Self.bash, toolChoice: #""none""#)
+        let outcome = try await runChatCompletion(chatRequest: request, state: state)
+        let choice = try #require(outcome.response.choices.first)
+        #expect(choice.message.toolCalls == nil)
+        #expect(choice.finishReason == "stop")
+        #expect(choice.message.reasoningContent?.contains("<tool_call>") == true)
     }
 
     @Test("A call before the close comes back as a tool call, not as reasoning")
@@ -136,7 +162,7 @@ struct ReasoningExitMarkerTests {
             continuation.finish()
         }
         var deltas: [ChatCompletionChunk.Delta] = []
-        _ = try await runStreamingLoop(
+        let outcome = try await runStreamingLoop(
             started: StartedDecode(tokens: stream, start: SuspendingClock().now), prepared: prepared,
             chatRequest: request, state: state
         ) { deltas.append($0) }
@@ -144,5 +170,7 @@ struct ReasoningExitMarkerTests {
         #expect(calls.compactMap(\.function?.name) == ["bash"])
         let reasoning = deltas.compactMap(\.reasoningContent).joined()
         #expect(!reasoning.contains("<tool_call>") && reasoning.contains("The binary is built"))
+        #expect(outcome.finishReason == "tool_calls")
+        #expect(!deltas.compactMap(\.content).joined().contains("<tool_call>"))
     }
 }

@@ -4,6 +4,7 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import Foundation
+import FoundationModels
 import TestUtilities
 import Testing
 
@@ -106,7 +107,8 @@ struct ThinkTagParserToolCallExitTests {
 
     static let reasoning = "The binary is built, so run it on 0.\n"
     static let format = ThinkTagParser.Format.tagPair(open: "<think>", close: "</think>")
-    static let toolCall = ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>")
+    static let toolCall = ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>", format: .json)
+    static let ls = #"<tool_call>{"name":"ls","arguments":{}}</tool_call>"#
 
     struct Result: Equatable {
         var reasoning: String
@@ -117,9 +119,18 @@ struct ThinkTagParserToolCallExitTests {
 
     /// The reasoning, the text and the tool calls `deltas` come to, fed through both parsers in the
     /// order the server feeds them.
-    static func run(_ deltas: [String], exitMarkers: [ThinkTagParser.ExitMarker] = [toolCall]) -> Result {
-        var think = ThinkTagParser(format: format, startsInReasoning: true, exitMarkers: exitMarkers)
-        var tools = ToolCallParser(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+    static func run(_ deltas: [String], exitMarker: ThinkTagParser.ExitMarker? = toolCall) -> Result {
+        run(
+            deltas, through: ThinkTagParser(format: format, startsInReasoning: true, exitMarker: exitMarker),
+            markers: exitMarker ?? toolCall)
+    }
+
+    /// `run` through `think`, with a tool call parser for `markers`.
+    static func run(_ deltas: [String], through think: ThinkTagParser, markers: ThinkTagParser.ExitMarker)
+        -> Result
+    {
+        var think = think
+        var tools = ToolCallParser(openMarker: markers.open, closeMarker: markers.close, format: markers.format)
         var result = Result(reasoning: "", text: "", calls: [], arguments: [])
         var toolEvents: [ToolCallParser.Event] = []
         for event in deltas.flatMap({ think.consume($0) }) + think.flush() {
@@ -140,15 +151,15 @@ struct ThinkTagParserToolCallExitTests {
     }
 
     /// `run` on `text` whole and split at every character, which must all agree.
-    static func runSplit(_ text: String) -> Result {
-        let whole = run([text])
+    static func runSplit(_ text: String, exitMarker: ThinkTagParser.ExitMarker? = toolCall) -> Result {
+        let whole = run([text], exitMarker: exitMarker)
         for offset in 1..<text.count {
             let at = text.index(text.startIndex, offsetBy: offset)
-            let split = run([String(text[..<at]), String(text[at...])])
+            let split = run([String(text[..<at]), String(text[at...])], exitMarker: exitMarker)
             #expect(split == whole, "split at \(offset)")
             if split != whole { break }
         }
-        #expect(run(text.map { String($0) }) == whole, "a character at a time")
+        #expect(run(text.map { String($0) }, exitMarker: exitMarker) == whole, "a character at a time")
         return whole
     }
 
@@ -159,7 +170,7 @@ struct ThinkTagParserToolCallExitTests {
 
     @Test("Without an exit marker, a call before the close stays reasoning and is never parsed")
     func callIsReasoningWithoutExitMarkers() {
-        let result = Self.run([Self.output], exitMarkers: [])
+        let result = Self.run([Self.output], exitMarker: nil)
         #expect(result.reasoning.contains("<tool_call>"))
         #expect(result.calls.isEmpty)
     }
@@ -192,8 +203,7 @@ struct ThinkTagParserToolCallExitTests {
 
     @Test("Two calls before the close are both parsed, and the late close dropped")
     func twoCalls() {
-        let call = #"<tool_call>{"name":"ls","arguments":{}}</tool_call>"#
-        let result = Self.runSplit("Look first.\n" + call + "\n" + call + "\n</think>")
+        let result = Self.runSplit("Look first.\n" + Self.ls + "\n" + Self.ls + "\n</think>")
         #expect(result.calls == ["ls", "ls"])
         #expect(!result.text.contains("</think>"))
     }
@@ -208,8 +218,7 @@ struct ThinkTagParserToolCallExitTests {
 
     @Test("A mention, then a real call after the close: the mention is reasoning and the call parses")
     func mentionThenCall() {
-        let call = #"<tool_call>{"name":"ls","arguments":{}}</tool_call>"#
-        let result = Self.runSplit("Calls go in <tool_call> tags.</think>\nListing.\n" + call)
+        let result = Self.runSplit("Calls go in <tool_call> tags.</think>\nListing.\n" + Self.ls)
         #expect(result.reasoning == "Calls go in <tool_call> tags.")
         #expect(result.calls == ["ls"])
         #expect(result.text.contains("Listing."))
@@ -235,14 +244,131 @@ struct ThinkTagParserToolCallExitTests {
     func closedReasoningIsUnchanged() {
         let turn = "Run it.</think>\n" + Self.output.replacingOccurrences(of: Self.reasoning, with: "")
         let with = Self.run([turn])
-        let without = Self.run([turn], exitMarkers: [])
+        let without = Self.run([turn], exitMarker: nil)
         #expect(with == without)
         #expect(with.reasoning == "Run it." && with.calls == ["bash"])
     }
 
+    @Test("A mention, then a real call with no close between: the mention is reasoning and the call parses")
+    func mentionThenCallInReasoning() {
+        let result = Self.runSplit("Calls go in <tool_call> tags. So:\n" + Self.ls)
+        #expect(result.reasoning == "Calls go in <tool_call> tags. So:\n")
+        #expect(result.calls == ["ls"])
+    }
+
+    @Test("A mention is known as soon as the text after it is, so the answer streams")
+    func mentionDoesNotHoldTheAnswer() {
+        var parser = ThinkTagParser(format: Self.format, startsInReasoning: true, exitMarker: Self.toolCall)
+        let events = ["Calls go in <tool_call>", " tags.", "</think>", "The answer"].flatMap { parser.consume($0) }
+        let text = events.compactMap { if case .text(let t) = $0 { return t } else { return nil } }.joined()
+        #expect(text == "The answer")
+    }
+
+    @Test("A close marker in the answer after a mention is the answer's")
+    func closeInAnswerAfterMention() {
+        let result = Self.runSplit("Use <tool_call> tags.</think>\nWrap JSON then end with </tool_call>.")
+        #expect(result.reasoning == "Use <tool_call> tags.")
+        #expect(result.text == "\nWrap JSON then end with </tool_call>.")
+    }
+
+    @Test("A later call keeps a close in its arguments, and the late close is dropped")
+    func secondCallKeepsCloseInArguments() throws {
+        let grep = #"<tool_call>{"name":"bash","arguments":{"command":"grep '</think>' log"}}</tool_call>"#
+        let result = Self.runSplit("Look.\n" + Self.ls + "\n" + grep + "\n</think>\nDone.")
+        #expect(result.calls == ["ls", "bash"])
+        #expect(Self.command(try #require(result.arguments.last)) == "grep '</think>' log")
+        #expect(!result.text.contains("</think>") && result.text.hasSuffix("Done."))
+    }
+
+    @Test("A marker pair whose body is not a call stays reasoning")
+    func nonCallMarkerPairIsReasoning() {
+        for reasoning in [
+            "Tools must go within <tool_call></tool_call> XML tags, but no tool is needed.\n",
+            "x <tool_call>\n{not json}\n</tool_call> so I'll answer.\n",
+        ] {
+            let result = Self.runSplit(reasoning + "</think>Paris.")
+            #expect(result.reasoning == reasoning)
+            #expect(result.text == "Paris.")
+            #expect(result.calls.isEmpty)
+        }
+    }
+
+    @Test("Text between a call and the close makes it a draft, which stays reasoning")
+    func callFollowedByTextIsReasoning() {
+        for after in [" I used <tool_call> tags.", "\nWaiting for the result.\n"] {
+            let result = Self.runSplit(Self.ls + after + "</think>Answer.")
+            #expect(result.reasoning == Self.ls + after)
+            #expect(result.text == "Answer.")
+            #expect(result.calls.isEmpty)
+        }
+    }
+
+    @Test("A call drafted and retracted stays reasoning, and the call after the close runs")
+    func retractedDraftIsReasoning() {
+        let rm = #"<tool_call>{"name":"rm","arguments":{"path":"/tmp/x"}}</tool_call>"#
+        let reasoning = "Let me try " + rm + " wait, that is wrong, I should list first."
+        let result = Self.runSplit(reasoning + "</think>\n" + Self.ls)
+        #expect(result.reasoning == reasoning)
+        #expect(result.calls == ["ls"])
+        #expect(!result.text.contains("wait"))
+    }
+
+    @Test("A later call the stream cuts off is reasoning, and the calls before it still parse")
+    func cutOffLaterCallIsReasoning() {
+        let cut = #"<tool_call>{"name":"bash","arguments":{"#
+        let result = Self.run([Self.ls + "\n" + cut])
+        #expect(result.calls == ["ls"])
+        #expect(result.reasoning == cut)
+    }
+
+    @Test("A newline-closed format: a mention before the newline stays reasoning, and a call parses")
+    func newlineClosedFormat() {
+        let mistral = ThinkTagParser.ExitMarker(open: "[TOOL_CALLS]", close: "\n", format: .json)
+        let mention = Self.runSplit("[TOOL_CALLS] starts a call.\n</think>Answer.", exitMarker: mistral)
+        #expect(mention.reasoning == "[TOOL_CALLS] starts a call.\n")
+        #expect(mention.text == "Answer." && mention.calls.isEmpty)
+        let call = Self.runSplit(#"Listing.[TOOL_CALLS][{"name":"ls","arguments":{}}]"# + "\n", exitMarker: mistral)
+        #expect(call.reasoning == "Listing.")
+        #expect(call.calls == ["ls"])
+    }
+
+    @Test("The executor's parser ends reasoning at a call only when tools are offered, and not at a draft")
+    func executorParser() {
+        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        let rm = #"<tool_call>{"name":"rm","arguments":{"path":"/tmp/x"}}</tool_call>"#
+        let draft = "Let me try " + rm + " wait, I should list first."
+        func run(_ text: String, offersTools: Bool) -> Result {
+            Self.run(
+                [text],
+                through: CoreAILanguageModel.CoreAIExecutor.makeThinkParser(
+                    format: Self.format, startsInReasoning: true, toolCallDetection: detection,
+                    offersTools: offersTools),
+                markers: Self.toolCall)
+        }
+        let offered = run(draft + "</think>\n" + Self.ls, offersTools: true)
+        #expect(offered.reasoning == draft && offered.calls == ["ls"])
+        #expect(run("Listing.\n" + Self.ls, offersTools: true).calls == ["ls"])
+        #expect(run("Listing.\n" + Self.ls, offersTools: false).calls.isEmpty)
+    }
+
+    @Test("A held call is read in time linear in its length")
+    func heldCallIsLinear() {
+        var parser = ThinkTagParser(format: Self.format, startsInReasoning: true, exitMarker: Self.toolCall)
+        let deltas = 20_000
+        let clock = ContinuousClock()
+        let elapsed = clock.measure {
+            _ = parser.consume(#"<tool_call>{"name":"write","arguments":{"content":""#)
+            for _ in 0..<deltas { _ = parser.consume("abcd") }
+            _ = parser.consume(#""}}</tool_call>"#)
+            _ = parser.flush()
+        }
+        // Rescanning the held text on every delta took about 10 s for 16,000 of them.
+        #expect(elapsed < .seconds(2))
+    }
+
     @Test("Outside reasoning an exit marker means nothing to the parser, and a later block still opens")
     func exitMarkerOutsideReasoning() {
-        var parser = ThinkTagParser(format: Self.format, exitMarkers: [Self.toolCall])
+        var parser = ThinkTagParser(format: Self.format, exitMarker: Self.toolCall)
         let events = parser.consume("<tool_call>x</tool_call><think>more</think>end") + parser.flush()
         let text = events.compactMap { if case .text(let t) = $0 { return t } else { return nil } }.joined()
         let reasoning = events.compactMap { if case .reasoning(let r) = $0 { return r } else { return nil } }
