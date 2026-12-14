@@ -167,4 +167,25 @@ struct ModelResourcesTests {
         try await borrow
         #expect(resources.isLoaded == false)
     }
+
+    @Test("shared(for:) shares one instance across configurations that differ only in toolHistory")
+    func sharedIgnoresToolHistory() {
+        typealias Configuration = CoreAILanguageModel.CoreAIExecutor.Configuration
+        func makeConfiguration(_ toolHistory: ToolHistoryMode) -> Configuration {
+            Configuration(
+                url: URL(fileURLWithPath: "/nonexistent/model.aimodel"),
+                variant: nil,
+                kvCacheStrategy: .auto,
+                modelIdentifier: "test-model",
+                samplingConfig: .greedy,
+                vocabSize: 100,
+                prefillChunkSize: nil,
+                prefillChunkThreshold: nil,
+                toolHistory: toolHistory)
+        }
+        // Hold the first instance so the weak registry entry stays alive for the second lookup.
+        let first = ModelResources.shared(for: makeConfiguration(.auto))
+        let second = ModelResources.shared(for: makeConfiguration(.template))
+        #expect(first === second)
+    }
 }
