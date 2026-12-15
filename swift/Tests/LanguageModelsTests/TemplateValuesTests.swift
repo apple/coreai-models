@@ -130,6 +130,48 @@ struct TemplateValuesTests {
             ])
     }
 
+    @Test("A tool output's structured segment reaches the template as JSON")
+    func structuredToolOutputIsRendered() throws {
+        let tokenizer = CapturingTokenizer()
+        let content = try GeneratedContent(json: #"[{"title":"Alpha"},{"title":"Beta"}]"#)
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "list_items",
+            segments: [.structure(.init(schemaName: "Item", content: content))])
+        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+
+        let tool = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "tool" })
+        let text = try #require(tool["content"] as? String)
+        let decoded = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: String]]
+        #expect(decoded == [["title": "Alpha"], ["title": "Beta"]])
+    }
+
+    @Test("A guided-generation response stays in the history")
+    func structuredResponseIsRendered() throws {
+        let tokenizer = CapturingTokenizer()
+        let content = try GeneratedContent(json: #"{"title":"Alpha"}"#)
+        let response = Transcript.Response(
+            assetIDs: [], segments: [.structure(.init(schemaName: "Item", content: content))])
+        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.response(response)], using: tokenizer)
+
+        let assistant = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "assistant" })
+        #expect(assistant["content"] as? String == #"{"title":"Alpha"}"#)
+    }
+
+    @Test("Structured content renders the same way every time")
+    func structuredContentIsDeterministic() throws {
+        var renderings = Set<String>()
+        for _ in 0..<20 {
+            let tokenizer = CapturingTokenizer()
+            // A fresh instance each time; its own key order varies.
+            let content = try GeneratedContent(json: #"{"zeta":"z","alpha":2,"mid":{"b":true,"a":null}}"#)
+            let output = Transcript.ToolOutput(
+                id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: content))])
+            _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+            renderings.insert(tokenizer.capturedMessages.last?["content"] as? String ?? "")
+        }
+        #expect(renderings == [#"{"alpha":2,"mid":{"a":null,"b":true},"zeta":"z"}"#])
+    }
+
     @Test("A past call's function is written name first, as Mistral's template tojsons it")
     func toolCallEnvelopeOrder() throws {
         let template = "{{ m.tool_calls[0] | tojson }}"
