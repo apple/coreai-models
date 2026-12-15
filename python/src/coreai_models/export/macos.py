@@ -242,7 +242,7 @@ def _rename_for_second_entrypoint(
 _ABSENT = object()
 
 #: coreai_torch versions the packing memo was checked against. Other versions run unpatched.
-_PACKING_MEMO_TESTED_VERSIONS = frozenset({"0.4.3"})
+_PACKING_MEMO_TESTED_VERSIONS = frozenset({"0.4.3", "0.4.4"})
 
 #: Names the weight digest's scheme, so a reader of the JSON knows what it covers.
 WEIGHT_DIGEST_SCHEME = (
