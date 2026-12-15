@@ -41,10 +41,12 @@ public struct InputLayout: Sendable {
 }
 
 extension InputLayout {
+    /// Analyzes `functionName` in `model`. `hasPrefillGraph`: whether the engine loaded a `prefill` graph.
     public static func analyze(
         model: AIModel,
         functionName: String,
         config: ModelConfig,
+        hasPrefillGraph: Bool,
         useCompactPositionIds: Bool
     ) throws -> InputLayout {
         guard let descriptor = model.functionDescriptor(for: functionName) else {
@@ -79,8 +81,6 @@ extension InputLayout {
         } else {
             logitsSeqLen = nil
         }
-
-        let hasPrefillGraph = model.functionDescriptor(for: prefillGraphFunctionName) != nil
 
         return try analyze(
             inputNames: descriptor.inputNames,

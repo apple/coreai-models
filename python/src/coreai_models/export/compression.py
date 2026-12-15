@@ -25,6 +25,7 @@ from coreai_models._constants import (
     QUANT_TRACE_QUERY_LEN,
     TRACE_KV_CACHE_SEQ_LEN,
 )
+from coreai_models.export.phases import log_export_phase
 from coreai_models.models.base import BaseForCausalLM, TraceSpec
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,7 @@ def quantize_pytorch_model(
 
     logger.info(f"Quantization config: {config}")
     quantizer = Quantizer(model, config)
+    log_export_phase("quantize_prepare")
     prepared_model = quantizer.prepare(example_inputs=inputs, dynamic_shapes=dynamic_shapes)
 
     if run_calibration:
@@ -236,6 +238,7 @@ def quantize_pytorch_model(
             for sample in tqdm(calibration_data[1:], desc="calibration"):
                 prepared_model(*_prep_calib_inputs(sample))
 
+    log_export_phase("quantize_finalize")
     finalized_model = quantizer.finalize(
         prepared_model,
         backend=export_backend,

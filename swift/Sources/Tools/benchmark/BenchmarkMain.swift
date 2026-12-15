@@ -61,6 +61,13 @@ struct LLMBenchmark: AsyncParsableCommand {
     @Option(name: .customLong("kv-cache-initial-capacity"), help: "Initial KV cache capacity in tokens")
     var kvCacheInitialCapacity: Int?
 
+    @Option(
+        name: .customLong("prefill-graph"),
+        help:
+            "Load the 'prefill' graph: 'auto' (default, only if it fits the GPU working set), 'on' or 'off'."
+    )
+    var prefillGraphPolicy: PrefillGraphPolicy = .auto
+
     @Option(name: .customLong("output-json"), help: "Write summary JSON to file")
     var outputJson: String?
 
@@ -155,6 +162,7 @@ struct LLMBenchmark: AsyncParsableCommand {
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: resolvedChunkSize,
             prefillChunkThreshold: resolvedChunkThreshold,
+            prefillGraphPolicy: prefillGraphPolicy,
             tensorData: bundle.tensorData,
             // Every trial prefills the same prompt; a cache would time the restore, not the prefill.
             prefixCacheBytes: 0
@@ -527,3 +535,5 @@ struct BenchmarkReport: Codable {
         var meanTtftSeconds: Double?
     }
 }
+
+extension PrefillGraphPolicy: ExpressibleByArgument {}

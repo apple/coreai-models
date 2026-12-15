@@ -9,14 +9,16 @@ import collections.abc
 import gc
 import inspect
 import json
+import math
 import os
 import re
+import struct
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import Any, BinaryIO, ClassVar, TypeVar, cast
 
 import torch
 from coreai.authoring.types import AllocationType, HardwareConstraints
@@ -197,10 +199,172 @@ def move_model_to_disk(model: torch.nn.Module, path: str = "temp_weights.pt") ->
     return model
 
 
+# Safetensors header codes of the dtypes ``save_file`` accepts. The optional ones are present
+# only in torch builds that have the dtype.
+_SAFETENSORS_DTYPE_CODES: dict[torch.dtype, str] = {
+    torch.float64: "F64",
+    torch.float32: "F32",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int64: "I64",
+    torch.int32: "I32",
+    torch.int16: "I16",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.bool: "BOOL",
+    torch.complex64: "C64",
+    **{
+        getattr(torch, name): code
+        for name, code in (
+            ("uint64", "U64"),
+            ("uint32", "U32"),
+            ("uint16", "U16"),
+            ("float8_e4m3fn", "F8_E4M3"),
+            ("float8_e5m2", "F8_E5M2"),
+            ("float8_e8m0fnu", "F8_E8M0"),
+        )
+        if hasattr(torch, name)
+    },
+}
+
+# A tensor is written in row blocks of at most this many bytes, so no contiguous copy of a
+# whole tensor is ever made.
+_STREAM_BLOCK_BYTES = 64 << 20
+
+
+def write_safetensors_streaming(
+    tensors: Mapping[str, torch.Tensor | Sequence[torch.Tensor]],
+    path: str | os.PathLike[str],
+) -> None:
+    """Write ``tensors`` to a safetensors file without first copying them into bytes.
+
+    ``safetensors.torch.save_file`` builds each tensor's bytes with ``tobytes()`` before it
+    writes anything, so a save costs the size of the tensors again in anonymous memory. This
+    writes the header, then each tensor's raw bytes straight from its own buffer, one row block
+    at a time. A value may also be a sequence of tensors that share their trailing shape and
+    dtype: they are written back to back, as their concatenation along dim 0, and never joined.
+
+    Tensors are laid out largest element first, then by name, as ``save_file`` lays them out.
+    The element sizes are powers of two, so each tensor starts at a multiple of its own element
+    size, and a mapped view of it is aligned. The header is padded to 8 bytes, so the data
+    starts on an 8-byte boundary.
+
+    The result reads back through ``safe_open`` with the same tensor names, shapes, dtypes and
+    values as ``save_file`` would write. The bytes of the file differ from ``save_file``'s, in
+    the header's ``__metadata__`` entry, its padding and the order of the entries.
+
+    Args:
+        tensors: ``{name: tensor}``, or ``{name: [tensor, ...]}`` for row pieces.
+        path: The file to write. Replaced if it exists.
+
+    Raises:
+        ValueError: if a value is empty, sparse, of a mixed dtype or shape, or of a dtype that
+            has no safetensors code.
+    """
+    entries: list[tuple[str, str, list[int], list[torch.Tensor]]] = []
+    for name, value in tensors.items():
+        if isinstance(value, torch.Tensor):
+            pieces = [value]
+            shape = list(value.shape)
+        else:
+            pieces = list(value)
+            if not pieces:
+                raise ValueError(f"Tensor {name!r} has no pieces to write.")
+            shape = [sum(piece.shape[0] for piece in pieces), *pieces[0].shape[1:]]
+        dtype = pieces[0].dtype
+        code = _SAFETENSORS_DTYPE_CODES.get(dtype)
+        if code is None:
+            raise ValueError(f"Tensor {name!r} has dtype {dtype}, which has no safetensors code.")
+        for piece in pieces:
+            if piece.layout != torch.strided:
+                raise ValueError(f"Tensor {name!r} is sparse; only dense tensors are written.")
+            if piece.dtype != dtype or list(piece.shape[1:]) != shape[1:]:
+                raise ValueError(f"Pieces of tensor {name!r} differ in dtype or shape.")
+        entries.append((name, code, shape, pieces))
+
+    # Largest element first, then by name, so every offset is a multiple of its element size.
+    entries.sort(key=lambda entry: (-entry[3][0].element_size(), entry[0]))
+    header: dict[str, Any] = {"__metadata__": {"format": "pt"}}
+    offset = 0
+    for name, code, shape, pieces in entries:
+        nbytes = _nbytes(shape, pieces[0])
+        header[name] = {
+            "dtype": code,
+            "shape": shape,
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+
+    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    header_bytes += b" " * (-len(header_bytes) % 8)  # the header is padded to 8 bytes
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for _, _, _, pieces in entries:
+            for piece in pieces:
+                for block in _row_blocks(piece):
+                    _write_block(f, block)
+
+
+def _nbytes(shape: Sequence[int], like: torch.Tensor) -> int:
+    """Byte size of a tensor of ``shape`` with the element size of ``like``."""
+    return math.prod(shape) * like.element_size()
+
+
+def _row_blocks(tensor: torch.Tensor) -> list[torch.Tensor]:
+    """``tensor`` cut into views of at most ``_STREAM_BLOCK_BYTES`` each, along dim 0."""
+    if tensor.numel() == 0:
+        return []
+    if tensor.dim() == 0:
+        return [tensor.reshape(1)]
+    row_bytes = _nbytes(list(tensor.shape[1:]), tensor)
+    rows = max(1, _STREAM_BLOCK_BYTES // max(row_bytes, 1))
+    return list(tensor.split(rows, dim=0))
+
+
+def _write_block(f: BinaryIO, block: torch.Tensor) -> None:
+    """Write the raw little-endian bytes of ``block`` without making a Python copy of them."""
+    flat = block.detach().contiguous().reshape(-1).view(torch.uint8)
+    f.write(memoryview(flat.numpy()))
+
+
+def load_safetensors_mmap(path: str | os.PathLike[str]) -> dict[str, torch.Tensor]:
+    """Read every tensor of a safetensors file as a view of its mapped pages."""
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(path, framework="pt", device="cpu") as f:
+        for key in f.keys():  # noqa: SIM118 - safe_open is not a Mapping
+            tensors[key] = f.get_slice(key)[...]
+    return tensors
+
+
+class FileBackedTensors:
+    """The storages of tensors that are views of a safetensors mmap.
+
+    The memory-efficient loader in stream-weights mode assigns such a tensor to its module as it
+    is, instead of copying it into a layer file. A tensor the loader computes (a cast, a
+    concatenation, a fused projection) has its own storage and is not in the registry, so it is
+    written to a file. Each registered tensor is kept alive, so its storage address cannot be
+    reused while the registry lives.
+    """
+
+    def __init__(self) -> None:
+        self._tensors: dict[int, torch.Tensor] = {}
+
+    def add(self, tensor: torch.Tensor) -> None:
+        """Register ``tensor``, a view of a file's mapped pages."""
+        self._tensors[tensor.untyped_storage().data_ptr()] = tensor
+
+    def covers(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` is a contiguous view of a registered storage."""
+        ptr = tensor.untyped_storage().data_ptr()
+        return ptr != 0 and ptr in self._tensors and tensor.is_contiguous()
+
+
 def _save_and_mmap_safetensors(
     module: torch.nn.Module,
     tensors: dict[str, torch.Tensor],
     path: str,
+    file_backed: FileBackedTensors | None = None,
 ) -> None:
     """Save tensors as safetensors and reload as mmap-backed, then assign to module.
 
@@ -213,23 +377,46 @@ def _save_and_mmap_safetensors(
         tensors: Dict of {key: tensor} to save. Keys should be relative to
             ``module``'s state dict namespace.
         path: File path for the safetensors file.
+        file_backed: Stream-weights mode. A tensor that is already a contiguous view of a
+            registered file's pages is assigned as it is, and only the others are written to
+            ``path`` by the streaming writer. ``None`` (the default) saves the whole dict with
+            ``save_file``, as before stream-weights mode existed.
     """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-
     param_names = {name for name, _ in module.named_parameters()}
 
-    save_file({k: v.contiguous() for k, v in tensors.items()}, path)
-
-    new_sd: dict[str, torch.Tensor] = {}
-    with safe_open(path, framework="pt", device="cpu") as f:
-        for key in f.keys():  # noqa: SIM118
-            tensor = f.get_slice(key)[...]
-            if key in param_names:
-                new_sd[key] = torch.nn.Parameter(tensor, requires_grad=False)
-            else:
+    if file_backed is None:
+        save_file({k: v.contiguous() for k, v in tensors.items()}, path)
+        new_sd: dict[str, torch.Tensor] = {}
+        with safe_open(path, framework="pt", device="cpu") as f:
+            for key in f.keys():  # noqa: SIM118
+                tensor = f.get_slice(key)[...]
+                if key in param_names:
+                    tensor = torch.nn.Parameter(tensor, requires_grad=False)
                 new_sd[key] = tensor
+        module.load_state_dict(new_sd, assign=True, strict=False)
+        return
 
-    module.load_state_dict(new_sd, assign=True, strict=False)
+    new_sd = {}
+    to_write: dict[str, torch.Tensor] = {}
+    for key, tensor in tensors.items():
+        if file_backed.covers(tensor):
+            new_sd[key] = tensor
+        else:
+            to_write[key] = tensor
+
+    if to_write:
+        write_safetensors_streaming(to_write, path)
+        new_sd.update(load_safetensors_mmap(path))
+
+    module.load_state_dict(
+        {
+            key: torch.nn.Parameter(tensor, requires_grad=False) if key in param_names else tensor
+            for key, tensor in new_sd.items()
+        },
+        assign=True,
+        strict=False,
+    )
 
 
 def resolve_safetensors_files(model_dir: str) -> list[str]:
@@ -318,11 +505,13 @@ def _build_safetensors_key_index(
 def load_tensors_for_keys(
     key_to_file: dict[str, str],
     target_dtype: torch.dtype,
+    mmap_views: FileBackedTensors | None = None,
 ) -> dict[str, torch.Tensor]:
     """Load the tensors in ``key_to_file`` (tensor name -> safetensors path), keyed by name.
 
     Tensors are cast to ``target_dtype`` except those whose names contain ``embedding_table`` or
-    ``zero_point``.
+    ``zero_point``. A tensor that is returned uncast is a view of the file's pages; when
+    ``mmap_views`` is given, it is registered there.
     """
     file_to_keys: dict[str, list[str]] = {}
     for key, path in key_to_file.items():
@@ -339,6 +528,8 @@ def load_tensors_for_keys(
                     and "zero_point" not in key
                 ):
                     tensor = tensor.to(target_dtype)
+                elif mmap_views is not None:
+                    mmap_views.add(tensor)
                 result[key] = tensor
 
     return result
@@ -380,6 +571,14 @@ class BaseForCausalLM(torch.nn.Module):
     supports_num_layers: bool = True
     # Whether coreai-opt can quantize this model in graph mode (`execution_mode: graph`).
     supports_graph_quantization: bool = True
+    #: The KV cache length the macOS export traces at (capped at the context), and so the
+    #: minimum of the caches' sequence Dims.
+    trace_kv_cache_seq_len: ClassVar[int] = TRACE_KV_CACHE_SEQ_LEN
+    # Set by `from_hf_memory_efficient` in stream-weights mode only, for `_mutate_state_dict`:
+    # the directory where a model may spill a large derived tensor to a file, and the
+    # registry of the mmap views the loader can assign as they are.
+    _spill_dir: str | None = None
+    _file_backed: FileBackedTensors | None = None
 
     #: Whether the macOS exporter emits a second, LM-head-less ``prefill`` graph
     #: beside ``main``. Opt in per model: ``forward`` must honour
@@ -673,12 +872,14 @@ class BaseForCausalLM(torch.nn.Module):
 
         for graph in sorted(graphs):
             refs = reference_inputs[graph]
+            # A state may be a tuple of tensors (one per layer), so count the leaves.
+            n_refs = sum(len(v) if isinstance(v, (tuple, list)) else 1 for v in refs.values())
             declared = len(inputs[graph]) + len(states[graph])
-            if declared != len(refs):
+            if declared != n_refs:
                 raise ValueError(
                     f"{cls_name}, graph {graph!r}: {len(inputs[graph])} input names + "
                     f"{len(states[graph])} state names = {declared}, but "
-                    f"build_reference_inputs supplies {len(refs)} tensors "
+                    f"build_reference_inputs supplies {n_refs} tensors "
                     f"{tuple(refs)}."
                 )
             shapes = dynamic_shapes[graph]
@@ -899,6 +1100,7 @@ class BaseForCausalLM(torch.nn.Module):
         disable_embedding_quantization: bool = False,
         use_attention_mask: bool = False,
         backend: BackendName = "huggingface",
+        stream_weights: bool = False,
     ) -> T:
         """Load model from HuggingFace with layer-by-layer memory offloading.
 
@@ -931,7 +1133,16 @@ class BaseForCausalLM(torch.nn.Module):
             use_attention_mask: macOS only. When True, build the model with an
                 explicit additive ``attn_mask`` input (``is_causal`` off).
                 Ignored for iOS model classes.
+            stream_weights: Stream the load so that no tensor the loader only moves is copied
+                into RAM or into a layer file. A tensor that is a view of the checkpoint's
+                mmap is assigned as it is, and a large derived tensor (see
+                ``BaseForCausalLM._spill_dir``) goes to a file in ``mmap_path`` and back.
+                Needs ``mmap_path``. The values are the same as without it.
         """
+        if stream_weights and mmap_path is None:
+            raise ValueError(
+                "stream_weights needs mmap_path: the streamed tensors are files there."
+            )
         if Path(huggingface_model_id_or_path).is_dir():
             model_dir = huggingface_model_id_or_path
         else:
@@ -965,49 +1176,61 @@ class BaseForCausalLM(torch.nn.Module):
         )
 
         # Shared params first (embeddings, norm, lm_head, ...).
-        shared_dict = load_tensors_for_keys(shared_index, target_dtype)
+        file_backed = FileBackedTensors() if stream_weights else None
+        shared_dict = load_tensors_for_keys(shared_index, target_dtype, mmap_views=file_backed)
         shared_dict = {k.removeprefix(hf_state_dict_prefix): v for k, v in shared_dict.items()}
         del shared_index
 
         if mmap_path is not None:
             os.makedirs(mmap_path, exist_ok=True)
             shared_path = os.path.join(mmap_path, "shared.safetensors")
-            _save_and_mmap_safetensors(model, shared_dict, shared_path)
+            _save_and_mmap_safetensors(model, shared_dict, shared_path, file_backed=file_backed)
         else:
             model.load_state_dict(shared_dict, assign=True, strict=False)
 
         del shared_dict
         gc.collect()
 
-        # One transformer layer at a time.
-        exclude_buffers = {KVCache.HF_K_BUFFER_NAME, KVCache.HF_V_BUFFER_NAME}
-        for layer_idx in sorted(per_layer_index.keys()):
-            layer_key_to_file = per_layer_index.pop(layer_idx)
-            layer_sd = load_tensors_for_keys(layer_key_to_file, target_dtype)
-            layer_sd = {k.removeprefix(hf_state_dict_prefix): v for k, v in layer_sd.items()}
-            del layer_key_to_file
+        # One transformer layer at a time. In stream-weights mode the layers' spill files go in
+        # mmap_path too, and the model may read the loader's registry while it fuses a layer.
+        model._spill_dir = mmap_path if stream_weights else None
+        model._file_backed = file_backed
+        try:
+            exclude_buffers = {KVCache.HF_K_BUFFER_NAME, KVCache.HF_V_BUFFER_NAME}
+            for layer_idx in sorted(per_layer_index.keys()):
+                layer_key_to_file = per_layer_index.pop(layer_idx)
+                layer_sd = load_tensors_for_keys(
+                    layer_key_to_file, target_dtype, mmap_views=file_backed
+                )
+                layer_sd = {k.removeprefix(hf_state_dict_prefix): v for k, v in layer_sd.items()}
+                del layer_key_to_file
 
-            # Per-model fusion (qkv, qk_norm, MoE expert stacking, ...).
-            # Subclass `_mutate_state_dict` is layer-keyed and safe on a
-            # single-layer slice.
-            model._mutate_state_dict(layer_sd)
+                # Per-model fusion (qkv, qk_norm, MoE expert stacking, ...).
+                # Subclass `_mutate_state_dict` is layer-keyed and safe on a
+                # single-layer slice.
+                model._mutate_state_dict(layer_sd)
 
-            if mmap_path is not None:
-                layer_prefix = f"model.layers.{layer_idx}."
-                relative_sd = {
-                    k.removeprefix(layer_prefix): v
-                    for k, v in layer_sd.items()
-                    if k.removeprefix(layer_prefix) not in exclude_buffers
-                }
-                layer_module = model.model.layers[layer_idx]
-                layer_path = os.path.join(mmap_path, f"layer_{layer_idx}.safetensors")
-                _save_and_mmap_safetensors(layer_module, relative_sd, layer_path)
-                del relative_sd
-            else:
-                model.load_state_dict(layer_sd, assign=True, strict=False)
+                if mmap_path is not None:
+                    layer_prefix = f"model.layers.{layer_idx}."
+                    relative_sd = {
+                        k.removeprefix(layer_prefix): v
+                        for k, v in layer_sd.items()
+                        if k.removeprefix(layer_prefix) not in exclude_buffers
+                    }
+                    layer_module = model.model.layers[layer_idx]
+                    layer_path = os.path.join(mmap_path, f"layer_{layer_idx}.safetensors")
+                    _save_and_mmap_safetensors(
+                        layer_module, relative_sd, layer_path, file_backed=file_backed
+                    )
+                    del relative_sd
+                else:
+                    model.load_state_dict(layer_sd, assign=True, strict=False)
 
-            del layer_sd
-            gc.collect()
+                del layer_sd
+                gc.collect()
+        finally:
+            model._spill_dir = None
+            model._file_backed = None
 
         meta_params = [n for n, p in model.named_parameters() if p.is_meta]
         if meta_params:

@@ -237,6 +237,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     var kvCacheStrategy: KVCacheStrategy = .auto
 
     @Option(
+        name: .customLong("prefill-graph"),
+        help:
+            "Load the 'prefill' graph: 'auto' (default, only if it fits the GPU working set), 'on' or 'off'."
+    )
+    var prefillGraphPolicy: PrefillGraphPolicy = .auto
+
+    @Option(
         name: .customLong("kv-cache-initial-capacity"),
         help:
             "Initial KV cache capacity in tokens. For 'growing' strategy defaults to 256, for 'fixed_size' defaults to maxContextLength"
@@ -734,6 +741,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 variant: inferenceEngineVariant,
                 kvCacheStrategy: kvCacheStrategy,
                 kvCacheSize: kvCacheInitialCapacity,
+                prefillGraphPolicy: prefillGraphPolicy,
                 tensorData: bundle.tensorData
             )
             // The factory builds the vision-wired static-shape engine for a VLM bundle whose decoder
@@ -1170,6 +1178,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: resolvedChunkSize,
             prefillChunkThreshold: resolvedChunkThreshold,
+            prefillGraphPolicy: prefillGraphPolicy,
             tensorData: bundle.tensorData,
             prefixCacheBytes: prefixCache.memoryBytes(defaultMB: 0),
             prefixCacheDiskBytes: prefixCache.diskBytes,

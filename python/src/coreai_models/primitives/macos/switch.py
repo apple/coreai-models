@@ -72,10 +72,23 @@ class SwitchGLU(torch.nn.Module):
         num_experts: int,
         bias: bool = False,
         activation: torch.nn.Module | None = None,
+        fuse_gate_up: bool = False,
     ) -> None:
         super().__init__()
-        self.gate_proj = SwitchLinear(hidden_size, moe_intermediate_size, 1, num_experts, bias=bias)
-        self.up_proj = SwitchLinear(hidden_size, moe_intermediate_size, 1, num_experts, bias=bias)
+        self.moe_intermediate_size = moe_intermediate_size
+        if fuse_gate_up:
+            # One GatherMM for gate and up: the weight is [gate; up] stacked along the
+            # output dim, so the output's last dim splits into gate | up.
+            self.gate_up_proj = SwitchLinear(
+                hidden_size, 2 * moe_intermediate_size, 1, num_experts, bias=bias
+            )
+        else:
+            self.gate_proj = SwitchLinear(
+                hidden_size, moe_intermediate_size, 1, num_experts, bias=bias
+            )
+            self.up_proj = SwitchLinear(
+                hidden_size, moe_intermediate_size, 1, num_experts, bias=bias
+            )
         self.down_proj = SwitchLinear(moe_intermediate_size, hidden_size, 1, num_experts, bias=bias)
         self._activate = activation if activation is not None else SwiGLU()
         # Eager-only optimization. When set, tokens are processed in chunks of
@@ -99,23 +112,25 @@ class SwitchGLU(torch.nn.Module):
 
         chunk_size = self.eager_chunk_size
         if chunk_size is None or bsql <= chunk_size:
-            gate = self.gate_proj(x, indices)
-            up = self.up_proj(x, indices)
-            gated_up = self._activate(up, gate)
             # nws x bsql x nae x 1 x hidden size
-            x = self.down_proj(gated_up, indices)
+            x = self._experts(x, indices)
         else:
-            chunks = []
-            for start in range(0, bsql, chunk_size):
-                x_c = x[start : start + chunk_size]
-                idx_c = indices[start : start + chunk_size]
-                gate_c = self.gate_proj(x_c, idx_c)
-                up_c = self.up_proj(x_c, idx_c)
-                gated_c = self._activate(up_c, gate_c)
-                chunks.append(self.down_proj(gated_c, idx_c))
+            chunks = [
+                self._experts(x[start : start + chunk_size], indices[start : start + chunk_size])
+                for start in range(0, bsql, chunk_size)
+            ]
             # nws x bsql x nae x 1 x hidden size
             x = torch.cat(chunks, dim=1)
 
         # batch size x query length x num active experts x hidden size
         x = x.reshape((batch_size, query_length, num_active_experts, hidden_size))
         return x
+
+    def _experts(self: Self, x: torch.Tensor, indices: torch.IntTensor) -> torch.Tensor:
+        if hasattr(self, "gate_up_proj"):
+            # nws x bsql x nae x 1 x 2 * moe intermediate size -> gate | up
+            gate, up = self.gate_up_proj(x, indices).split(self.moe_intermediate_size, dim=-1)
+        else:
+            gate = self.gate_proj(x, indices)
+            up = self.up_proj(x, indices)
+        return self.down_proj(self._activate(up, gate), indices)

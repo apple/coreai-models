@@ -36,20 +36,41 @@ class RMSNormPlusOne(RMSNorm):
 
 class RMSNormGated(torch.nn.Module):
     """
-    Gated RMSNorm variant that optionally applies SiLU gating after normalization.
+    Gated RMSNorm variant that optionally gates the normalized input with ``activation(gate)``
+    (SiLU by default; Qwen4 uses a sigmoid).
     """
 
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    _ACTIVATIONS = {"silu": torch.nn.functional.silu, "sigmoid": torch.sigmoid}
+
+    def __init__(self, dim: int, eps: float = 1e-6, activation: str = "silu") -> None:
         super().__init__()
+        if activation not in self._ACTIVATIONS:
+            raise ValueError(f"Unsupported gate activation {activation!r}.")
         self.weight = torch.nn.Parameter(torch.zeros(dim))
         self.eps = eps
+        self._activation = self._ACTIVATIONS[activation]
         self._rmsnorm_impl = coreai_torch.composite_ops.RMSNormImpl(eps=eps)
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor | None = None) -> torch.Tensor:
-        """Apply RMSNorm, optionally with SiLU gating."""
+        """Apply RMSNorm, optionally with gating."""
         input_dtype = x.dtype
         x = self._rmsnorm_impl(x, self.weight)
         if gate is not None:
-            x = x * torch.nn.functional.silu(gate.to(torch.float32))
+            x = x * self._activation(gate.to(torch.float32))
             x = x.to(input_dtype)
         return x
+
+
+class GroupedRMSNorm(torch.nn.Module):
+    """RMSNorm over each ``group_size``-wide slice of the last dim, scaled by ``1 + weight``."""
+
+    def __init__(self, dim: int, group_size: int, eps: float) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(dim))
+        self.n_groups, self.group_size = dim // group_size, group_size
+        self._rmsnorm_impl = coreai_torch.composite_ops.RMSNormImpl(eps=eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scale = (self.weight.float() + 1.0).reshape(self.n_groups, self.group_size)
+        out = self._rmsnorm_impl(x.unflatten(-1, (self.n_groups, self.group_size)), scale)
+        return out.flatten(-2)

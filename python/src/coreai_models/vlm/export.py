@@ -34,9 +34,10 @@ import torch
 import torch.nn as nn
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig
 
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
+from coreai_models.export.bundle import write_tokenizer
 from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.paths import default_export_dir
@@ -340,6 +341,8 @@ async def export_text_bundle(
             "*.safetensors.index.json",
             "config.json",
             "tokenizer*",
+            "chat_template.json",
+            "*.jinja",
             "vocab.json",
             "merges.txt",
             "*.model",
@@ -444,9 +447,7 @@ async def export_text_bundle(
     )
 
     # ---- 7. Tokenizer ----
-    logging.info("Saving tokenizer...")
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    tokenizer.save_pretrained(str(bundle_path / "tokenizer"))
+    write_tokenizer(bundle_path / "tokenizer", str(model_dir))
 
     # ---- 8. metadata.json ----
     # Asset roles match Swift ModelBundle.ComponentKey: `main` (decoder),

@@ -537,7 +537,9 @@ class TestRegisteredModelsSatisfyTheContract:
         # and num_global_key_value_heads default to None); it needs a
         # checkpoint-derived config, so this stock-default contract check does not
         # apply. Its export contract is covered by the DiffusionGemma model tests.
-        contract_skip = {"diffusion_gemma_text"}
+        # Qwen4's config has no defaults (a checkpoint's config.json sets every field), so
+        # its contract is checked on the tiny config in test_models/test_macos_layers/test_qwen4.py.
+        contract_skip = {"diffusion_gemma_text", "qwen4_moe"}
         # Registry keys selected by `model_type_override` whose checkpoints report a
         # stock transformers model_type.
         hf_model_type = {"hybridagent": "qwen3"}
