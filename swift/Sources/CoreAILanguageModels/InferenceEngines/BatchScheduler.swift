@@ -235,7 +235,9 @@ package final class BatchScheduler: RequestSink, @unchecked Sendable {
         var admissions = 0
         do {
             while true {
-                await engineLock.lock()
+                // The pump task is unstructured and never cancelled, so this
+                // cannot throw in practice; it waits out any exclusive lease.
+                try await engineLock.lock()
                 defer { engineLock.unlock() }
                 await runPendingScoring()
                 admit(into: &active, admissions: &admissions)
@@ -451,18 +453,18 @@ package final class BatchScheduler: RequestSink, @unchecked Sendable {
 
     /// Waits behind the current scheduling step and any earlier lease, then returns a lease that
     /// gives the caller sole use of the engine until `release()`. Resident rows keep their slots and
-    /// resume decoding after release.
+    /// resume decoding after release. Throws `CancellationError` if the waiting task is cancelled.
     ///
     /// A request that runs directly on the scheduler's engine holds a lease for as long as it runs:
     ///
     /// ```swift
-    /// let lease = await scheduler.acquireExclusiveAccess()
+    /// let lease = try await scheduler.acquireExclusiveAccess()
     /// defer { lease.release() }
     /// let sequence = try await engine.generate(
     ///     with: promptTokens, samplingConfiguration: sampling, inferenceOptions: options)
     /// ```
-    package func acquireExclusiveAccess() async -> ExclusiveEngineLease {
-        await engineLock.lock()
+    package func acquireExclusiveAccess() async throws -> ExclusiveEngineLease {
+        try await engineLock.lock()
         return ExclusiveEngineLease(lock: engineLock)
     }
 
@@ -582,36 +584,106 @@ package final class ExclusiveEngineLease: Sendable {
 
 /// An async lock granted to waiters in arrival order. `unlock()` hands the lock directly to the next
 /// waiter, and a task that unlocks and locks again queues behind the existing waiters.
+///
+/// `lock()` is cancellable: a task cancelled while queued throws `CancellationError` promptly
+/// instead of hanging until the lock is handed to it, and does not take the lock. A cancelled
+/// caller always throws, even if the lock was free.
 final class AsyncFIFOLock: Sendable {
     private struct State {
         var held = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
+        var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
+        var nextID: UInt64 = 0
     }
     private let state = Mutex(State())
 
-    func lock() async {
-        await withCheckedContinuation { continuation in
-            let granted = state.withLock { s -> Bool in
-                if !s.held {
-                    s.held = true
-                    return true
+    func lock() async throws {
+        // Check before taking the lock, so a cancelled task never holds it.
+        try Task.checkCancellation()
+
+        // Fast path: take the lock without suspending. `held == false`
+        // implies no waiters (unlock hands off directly), so this is fair.
+        let takenImmediately = state.withLock { s -> Bool in
+            guard !s.held else { return false }
+            s.held = true
+            return true
+        }
+        if takenImmediately { return }
+
+        let id = state.withLock { s -> UInt64 in
+            let id = s.nextID
+            s.nextID &+= 1
+            return id
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                // Re-check under the lock: the lock may have been handed off
+                // between the fast path and now, and cancellation may have
+                // landed before the waiter was installed (onCancel would
+                // find nothing).
+                enum Outcome { case cancelled, granted, queued }
+                let outcome = state.withLock { s -> Outcome in
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    if !s.held {
+                        s.held = true
+                        return .granted
+                    }
+                    s.waiters.append((id, cont))
+                    return .queued
                 }
-                s.waiters.append(continuation)
-                return false
+                switch outcome {
+                case .cancelled:
+                    cont.resume(throwing: CancellationError())
+                case .granted:
+                    cont.resume()
+                case .queued:
+                    break
+                }
             }
-            if granted { continuation.resume() }
+        } onCancel: {
+            cancelWaiter(id: id)
+        }
+
+        // Granted the lock, then cancelled before resuming: hand it to the
+        // next waiter rather than holding it for a cancelled caller.
+        if Task.isCancelled {
+            unlock()
+            throw CancellationError()
         }
     }
 
+    private func cancelWaiter(id: UInt64) {
+        let waiter = state.withLock { s -> CheckedContinuation<Void, any Error>? in
+            guard let index = s.waiters.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            return s.waiters.remove(at: index).cont
+        }
+        waiter?.resume(throwing: CancellationError())
+    }
+
     func unlock() {
-        let next = state.withLock { s -> CheckedContinuation<Void, Never>? in
+        let next = state.withLock { s -> CheckedContinuation<Void, any Error>? in
             if s.waiters.isEmpty {
                 s.held = false
                 return nil
             }
-            return s.waiters.removeFirst()
+            return s.waiters.removeFirst().cont
         }
         next?.resume()
+    }
+
+    // Test-only introspection. Kept as underscored names to discourage
+    // production use; exercised by AsyncFIFOLockTests.
+
+    var _waitersForTesting: Int {
+        state.withLock { $0.waiters.count }
+    }
+
+    var _heldForTesting: Bool {
+        state.withLock { $0.held }
     }
 }
 
