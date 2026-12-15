@@ -1530,8 +1530,7 @@ struct EngineImpl: ~Copyable {
         let totalNeeded = prompt.count + maxTokens
         try kvCache.ensureCapacity(forContextLength: totalNeeded, queue: pipelineQueue)
 
-        // Prefill prompt (unconstrained -- grammar doesn't constrain the prompt), the same way
-        // runCompletion does: through the prefill graph when the asset has one.
+        // The grammar starts after the prompt, so the prompt prefills as it does in runCompletion.
         let prefillTokens = Array(try await prefill(prompt: prompt))
 
         // Fill initial bitmask — the first generated token must also be constrained
@@ -1805,7 +1804,7 @@ struct EngineImpl: ~Copyable {
         additionalStates?.bind(into: &asyncStates)
 
         // Safe: constrained loop awaits each token before encoding the next step, so logits are consumed before overwrite.
-        // A jump-forward step needs one logits row per token; the buffer may hold a single row.
+        // A jump-forward step writes a logits row for each of its tokens.
         try logits.ensureCapacity(forContextLength: queryLength)
         let logitsBuffer = logits.metalBuffer
         let logitsShape = [1, queryLength, vocabSize]
