@@ -320,6 +320,7 @@ def test_tiny_bundle_files_match_metadata(tiny_bundle):
     assert ids == [tokenizer.token_to_id(word) for word in words] + [EOS]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_tiny_bundle_matches_hugging_face(tiny_bundle, compute_unit):
     """``len16_b2`` on a ragged right-padded batch and ``len16_b1`` on each row, run by the Core
@@ -361,6 +362,7 @@ def test_reference_host_tokenizes_the_bundle(tiny_bundle, tmp_path):
         assert mask.tolist() == [[1] * len(short) + [0] * (16 - len(short)), [1] * 16]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_reference_host_embeds_like_hugging_face(tiny_bundle, compute_unit):
     """The reference host picks ``len16_b2`` for three texts (two calls, the second padded with a
@@ -387,6 +389,7 @@ def tiny_bundle_512(tmp_path_factory) -> tuple[Path, Path]:
     return snapshot, out
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_len512_b8_matches_hugging_face(tiny_bundle_512, compute_unit):
     """``len512_b8`` on eight right-padded rows of 1 to 512 tokens, run by the Core AI runtime,

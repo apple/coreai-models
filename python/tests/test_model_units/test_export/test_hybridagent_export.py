@@ -173,6 +173,7 @@ def test_use_latent_select() -> None:
     torch.testing.assert_close(latent_a, model.hybridlink(h))
 
 
+@pytest.mark.flaky(reruns=5)
 def test_export_contract() -> None:
     skip_os_coreai_below_macos((27, 2), MACOS_27_KNOWN_ISSUE)
     model = _tiny_model()

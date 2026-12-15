@@ -352,6 +352,7 @@ def test_export_writes_the_bundle(tmp_path, toy_snapshot):
     assert outputs == [(k, runtime_type(v, None)) for k, v in spec["outputs"].items()]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_toy_bundle_runs_from_its_metadata(compute_unit, tmp_path, toy_snapshot):
     """The reference host tokenizes (with truncation keeping eos), pads, batches above

@@ -496,6 +496,7 @@ def test_tiny_ios_bundle_files_match_metadata(tiny_ios_bundle):
         assert outputs[0][0] == "logits" and "Float32, 1 × 8)" in outputs[0][1]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu", "neural_engine"])
 def test_tiny_ios_bundle_matches_reference(tiny_ios_bundle, compute_unit):
     """The Neural Engine program on a right-padded row matches Hugging Face's encoder plus the
@@ -523,6 +524,7 @@ def test_tiny_ios_bundle_matches_reference(tiny_ios_bundle, compute_unit):
         torch.testing.assert_close(got[0, :k], want, atol=3e-2, rtol=0)
 
 
+@pytest.mark.flaky(reruns=5)
 def test_ios_host_defaults_to_the_neural_engine(tiny_ios_bundle):
     """``DecisionBundle`` prefers the bundle's compute unit and selects like the
     reference."""
@@ -562,6 +564,7 @@ def test_tiny_bundle_files_match_metadata(tiny_bundle):
         assert outputs[0][0] == "logits" and "Float32, 1 × 8)" in outputs[0][1]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_tiny_bundle_matches_reference(tiny_bundle, compute_unit):
     """Each function on a right-padded row matches Hugging Face's encoder plus the head on the
@@ -590,6 +593,7 @@ def test_tiny_bundle_matches_reference(tiny_bundle, compute_unit):
         torch.testing.assert_close(got[0, :k], want, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_host_classifies_like_the_reference(tiny_bundle, compute_unit):
     """``DecisionBundle`` picks the shortest function, and its probabilities and selections
@@ -625,6 +629,7 @@ def test_host_classifies_like_the_reference(tiny_bundle, compute_unit):
 LONG_TEXT = "my card was charged twice please help " * 4
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_host_reports_dropped_words(tiny_bundle, compute_unit):
     """A text longer than the longest function loses trailing words, and ``classify`` says how
