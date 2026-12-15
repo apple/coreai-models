@@ -26,14 +26,22 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
 def runtime_options(compute_unit: str):
-    """Core AI runtime options for ``"cpu"`` or ``"gpu"``; skips when the runtime cannot run."""
+    """Core AI runtime options for ``"cpu"``, or ``"gpu"`` / ``"neural_engine"`` preferred; skips
+    when the runtime cannot run.
+
+    Raises:
+        KeyError: for any other ``compute_unit``.
+    """
     import coreai.runtime as rt
 
+    if compute_unit not in ("cpu", "gpu", "neural_engine"):
+        raise KeyError(f"unknown compute unit {compute_unit!r}")
     if not rt.SpecializationOptions.is_supported():
         pytest.skip("the Core AI runtime cannot run programs here")
     if compute_unit == "cpu":
         return rt.SpecializationOptions.cpu_only()
-    return rt.SpecializationOptions.from_preferred_compute_unit_kind(rt.ComputeUnitKind.gpu())
+    kinds = {"gpu": rt.ComputeUnitKind.gpu, "neural_engine": rt.ComputeUnitKind.neural_engine}
+    return rt.SpecializationOptions.from_preferred_compute_unit_kind(kinds[compute_unit]())
 
 
 async def _run(path: Path, function: str, inputs: dict[str, torch.Tensor], options) -> dict:

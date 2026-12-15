@@ -301,6 +301,23 @@ def test_decision_block():
     assert block["activation"] == ACTIVATION
     with pytest.raises(ValueError, match="computes in"):
         decision_block(GLINER2_5_DECIDE, MARKER_IDS, 0, "bfloat16")
+    assert block["compute_units"] == ["gpu"]
+
+
+def test_ios_decision_block():
+    """The iOS block runs on the Neural Engine in float16 with the macOS block's inputs and
+    outputs."""
+    block = decision_block(GLINER2_5_DECIDE, MARKER_IDS, 0, "float16", "iOS")
+    validate_block(block, {"model": "model.aimodel"})
+    macos = decision_block(GLINER2_5_DECIDE, MARKER_IDS, 0, "float16")
+    assert block["compute_units"] == ["neural_engine"]
+    assert {k: v for k, v in block.items() if k != "compute_units"} == {
+        k: v for k, v in macos.items() if k != "compute_units"
+    }
+    with pytest.raises(ValueError, match="on iOS computes in float16"):
+        decision_block(GLINER2_5_DECIDE, MARKER_IDS, 0, "float32", "iOS")
+    with pytest.raises(ValueError, match="no watchOS export"):
+        decision_block(GLINER2_5_DECIDE, MARKER_IDS, 0, "float16", "watchOS")
 
 
 @pytest.mark.parametrize(
@@ -311,6 +328,12 @@ def test_decision_block():
         ({"functions": []}, "non-empty"),
         ({"functions": [{"function": "a", "length": 8, "labels": 9}]}, "labels <= length"),
         ({"default_threshold": 2}, "default_threshold"),
+        ({"compute_units": []}, "compute_units"),
+        ({"compute_units": ["ane"]}, "compute_units"),
+        (
+            {"compute_units": ["neural_engine"], "compute_precision": "float32"},
+            "neural_engine bundle computes in float16",
+        ),
         ({"markers": {}}, "markers lacks"),
         ({"markers": {**{r: {"text": "x", "id": 1} for r in MARKERS}, "label": 7}}, "'label'"),
         ({"markers": {r: {"text": "x", "id": "1"} for r in MARKERS}}, "id: int"),
@@ -439,6 +462,85 @@ def tiny_bundle(tmp_path_factory) -> tuple[Path, Path]:
     out = root / "bundle"
     decision_export.export_bundle(TINY, out, compute_precision="float32", model_dir=str(snapshot))
     return snapshot, out
+
+
+@pytest.fixture(scope="module")
+def tiny_ios_bundle(tiny_bundle, tmp_path_factory) -> tuple[Path, Path]:
+    """``(snapshot, bundle)``: ``TINY`` exported for iOS (float16, Neural Engine program)."""
+    snapshot, _ = tiny_bundle
+    out = tmp_path_factory.mktemp("gliner2-ios") / "bundle"
+    decision_export.export_bundle(TINY, out, platform="iOS", model_dir=str(snapshot))
+    return snapshot, out
+
+
+def test_runtime_options_refuse_unknown_compute_units():
+    for name in ("ane", "neuralEngine", "GPU"):
+        with pytest.raises(KeyError, match="unknown compute unit"):
+            runtime_options(name)
+
+
+def test_tiny_ios_bundle_files_match_metadata(tiny_ios_bundle):
+    _, out = tiny_ios_bundle
+    meta = json.loads((out / "metadata.json").read_text())
+    assert sorted(p.name for p in out.iterdir()) == ["metadata.json", "model.aimodel", "tokenizer"]
+    assert (meta["kind"], meta["name"]) == ("decision", "gliner2.5-decide-ios")
+    block = meta["decision"]
+    validate_block(block, meta["assets"])
+    assert (block["compute_precision"], block["compute_units"]) == ("float16", ["neural_engine"])
+    signatures = asset_signatures(out / "model.aimodel")
+    assert sorted(signatures) == ["len16", "len32"]
+    for name, (inputs, outputs) in signatures.items():
+        length = int(name[3:])
+        assert [n for n, _ in inputs] == ["input_ids", "attention_mask", "label_positions"]
+        assert f"Int32, 1 × {length})" in inputs[0][1] and "Int32, 1 × 8)" in inputs[2][1]
+        assert outputs[0][0] == "logits" and "Float32, 1 × 8)" in outputs[0][1]
+
+
+@pytest.mark.parametrize("compute_unit", ["cpu", "gpu", "neural_engine"])
+def test_tiny_ios_bundle_matches_reference(tiny_ios_bundle, compute_unit):
+    """The Neural Engine program on a right-padded row matches Hugging Face's encoder plus the
+    head within float16 error."""
+    options = runtime_options(compute_unit)
+    snapshot, out = tiny_ios_bundle
+    tokenizer = _word_tokenizer()
+    for length, text, tasks in (
+        (16, "help", TASKS[:1]),
+        (32, "My card was charged twice", TASKS[:1]),
+    ):
+        request = encode_request(_tokenize(tokenizer), MARKER_IDS, text, tasks)
+        n, k = len(request.input_ids), len(request.label_positions)
+        ids = torch.full((1, length), VOCAB - 1, dtype=torch.int32)
+        ids[0, :n] = torch.tensor(request.input_ids)
+        mask = torch.zeros(1, length, dtype=torch.int32)
+        mask[0, :n] = 1
+        positions = torch.zeros(1, 8, dtype=torch.int32)
+        positions[0, :k] = torch.tensor(request.label_positions)
+        inputs = {"input_ids": ids, "attention_mask": mask, "label_positions": positions}
+        (got,) = run_function(out / "model.aimodel", f"len{length}", inputs, options).values()
+        want = _reference_logits(
+            snapshot, torch.tensor([request.input_ids]), request.label_positions
+        )
+        torch.testing.assert_close(got[0, :k], want, atol=3e-2, rtol=0)
+
+
+def test_ios_host_defaults_to_the_neural_engine(tiny_ios_bundle):
+    """``DecisionBundle`` prefers the bundle's compute unit and selects like the
+    reference."""
+    runtime_options("neural_engine")
+    snapshot, out = tiny_ios_bundle
+    text = "my card was charged twice please help"
+
+    async def run():
+        async with DecisionBundle(out) as bundle:
+            assert bundle.compute_unit == "neural_engine"
+            return bundle.encode(text, TASKS), await bundle.classify(text, TASKS)
+
+    request, result = asyncio.run(run())
+    want = _reference_logits(snapshot, torch.tensor([request.input_ids]), request.label_positions)
+    expected = probabilities(want.tolist(), TASKS, ACTIVATION)
+    for task, got, probs in zip(TASKS, result.tasks, expected, strict=True):
+        assert list(got.probabilities.values()) == pytest.approx(probs, abs=1e-2)
+        assert got.selected == decide(task, probs, 0.5)
 
 
 def test_tiny_bundle_files_match_metadata(tiny_bundle):
@@ -625,11 +727,17 @@ def test_cli_dry_run_and_list_models(capsys):
     argv = ["gliner2.5-decide", "--compute-precision", "float32", "--dry-run"]
     assert decision_export.main(argv) == 0
     assert capsys.readouterr().out.rstrip().endswith("gliner2.5-decide-float32")
+    argv = ["gliner2.5-decide", "--platform", "iOS", "--dry-run"]
+    assert decision_export.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "platform:  iOS" in out and "precision: float16" in out
+    assert out.rstrip().endswith("gliner2.5-decide-ios")
     assert decision_export.main(["--list-models"]) == 0
     assert capsys.readouterr().out.split() == [
         "gliner2.5-decide",
         "fastino/GLiNER2.5-Decide",
-        "float16,float32",
+        "macOS:float16,float32",
+        "iOS:float16",
     ]
 
 
@@ -639,6 +747,7 @@ def test_cli_dry_run_and_list_models(capsys):
         (["nope"], "No decision model"),
         (["gliner2.5-decide", "--compute-precision", "bfloat16"], "invalid choice"),
         ([], "a model is required"),
+        (["gliner2.5-decide", "--platform", "iOS", "--compute-precision", "float32"], "on iOS"),
     ],
 )
 def test_cli_refuses(argv, message, capsys):
@@ -668,7 +777,7 @@ def test_registry_lists_the_decision_models():
     for row in rows:
         assert row.task == "decision"
         assert row.hf_id == FAMILIES[row.short_name].hf_model_id
-        assert row.platforms == ("macOS",)
+        assert set(row.platforms) == {"macOS", "iOS"}
 
 
 # --- Real checkpoint (local cache only) ---

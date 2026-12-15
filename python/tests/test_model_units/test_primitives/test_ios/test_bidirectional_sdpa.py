@@ -55,3 +55,20 @@ def test_key_padding_mask_ignores_padded_keys():
     torch.testing.assert_close(
         sdpa(q, k, v, attention_mask=bias), sdpa(q, k_noisy, v_noisy, attention_mask=bias)
     )
+
+
+def test_scale_option_scales_the_scores():
+    """``scale=1.0`` on a pre-scaled query equals the default ``head_dim ** -0.5`` (stored as
+    float16, hence the tolerance)."""
+    q, k, v = _qkv(5, 6)
+    bias = _key_padding_bias(6, num_valid=4)
+    default = BidirectionalSDPA(_HEADS, _HEAD_DIM)
+    unscaled = BidirectionalSDPA(_HEADS, _HEAD_DIM, scale=1.0)
+    custom = BidirectionalSDPA(_HEADS, _HEAD_DIM, scale=0.25)
+    want = default(q, k, v, attention_mask=bias)
+    torch.testing.assert_close(
+        unscaled(q * _HEAD_DIM**-0.5, k, v, attention_mask=bias), want, atol=1e-3, rtol=0
+    )
+    torch.testing.assert_close(
+        custom(q, k, v, attention_mask=bias), unscaled(q * 0.25, k, v, attention_mask=bias)
+    )

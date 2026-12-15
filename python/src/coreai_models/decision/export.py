@@ -8,6 +8,7 @@
   uv run coreai.decision.export --list-models
   uv run coreai.decision.export gliner2.5-decide
   uv run coreai.decision.export gliner2.5-decide --compute-precision float32
+  uv run coreai.decision.export gliner2.5-decide --platform iOS
 
 ``coreai_models.decision.contract`` describes the bundle.
 """
@@ -23,6 +24,7 @@ from typing import Any
 
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
 from coreai_models.decision.contract import (
+    PLATFORMS,
     SUPPORTED_COMPUTE_PRECISIONS,
     build_bundle_metadata,
     validate_block,
@@ -56,10 +58,14 @@ def family_for_model(name: str) -> GLiNER2Family:
     raise KeyError(f"No decision model {name!r}; known: {sorted(FAMILIES)}")
 
 
-def bundle_name(family: GLiNER2Family, compute_precision: str) -> str:
-    """The bundle directory name: the family key, plus ``-float32`` off the default."""
-    return family.key + (
-        "" if compute_precision == family.precisions[0] else f"-{compute_precision}"
+def bundle_name(family: GLiNER2Family, compute_precision: str, platform: str = "macOS") -> str:
+    """The bundle directory name: the family key, plus ``-ios`` for iOS and the precision when
+    it is not the platform's default (``-float32``)."""
+    default = family.precisions[platform][0]
+    return (
+        family.key
+        + ("-ios" if platform == "iOS" else "")
+        + ("" if compute_precision == default else f"-{compute_precision}")
     )
 
 
@@ -68,6 +74,7 @@ def export_bundle(
     output_dir: Path,
     *,
     compute_precision: str | None = None,
+    platform: str = "macOS",
     overwrite: bool = False,
     include_debug_info: bool = DEFAULT_INCLUDE_DEBUG_INFO,
     model_dir: str | None = None,
@@ -79,14 +86,15 @@ def export_bundle(
     written; a failed export leaves ``output_dir`` as it was.
 
     Args:
-        compute_precision: Default: the family's first precision.
+        compute_precision: Default: the family's first precision on ``platform``.
+        platform: ``macOS`` (GPU program) or ``iOS`` (Neural Engine program).
         model_dir: A local snapshot directory. Default: download the Hugging Face snapshot.
 
     Raises:
         ValueError: on an unsupported precision or checkpoint.
         FileExistsError: if ``output_dir`` exists and ``overwrite`` is False.
     """
-    precision = resolve_compute_precision(family, compute_precision)
+    precision = resolve_compute_precision(family, compute_precision, platform)
     out = Path(output_dir)
     with staged_bundle_dir(out, overwrite=overwrite) as staged:
         snapshot, sha = resolve_snapshot(
@@ -95,12 +103,16 @@ def export_bundle(
         save_tokenizer(snapshot, staged / "tokenizer")
         tokenizer = load_tokenizer(staged / "tokenizer")
         block = decision_block(
-            family, marker_ids(tokenizer), read_pad_token_id(snapshot, tokenizer), precision
+            family,
+            marker_ids(tokenizer),
+            read_pad_token_id(snapshot, tokenizer),
+            precision,
+            platform,
         )
         export_program(snapshot, staged, family, block, include_debug_info)
         metadata = build_bundle_metadata(
             block,
-            name=bundle_name(family, precision),
+            name=bundle_name(family, precision, platform),
             hf_model_id=family.hf_model_id,
             hf_revision=sha or None,
         )
@@ -117,10 +129,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("model", nargs="?", help="Registry short name or Hugging Face model ID")
     parser.add_argument(
+        "--platform",
+        choices=list(PLATFORMS),
+        default="macOS",
+        help="macOS builds a GPU program; iOS a float16 Neural Engine program (bundle name gets "
+        "-ios).",
+    )
+    parser.add_argument(
         "--compute-precision",
         choices=list(SUPPORTED_COMPUTE_PRECISIONS),
         default=None,
-        help="Precision to compute in. Default: the model's first one in --list-models.",
+        help="Precision to compute in. Default: the platform's first one in --list-models.",
     )
     parser.add_argument(
         "--output-dir",
@@ -150,7 +169,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.list_models:
         for family in FAMILIES.values():
-            print(f"{family.key:20s} {family.hf_model_id:32s} {','.join(family.precisions)}")
+            precisions = " ".join(
+                f"{platform}:{','.join(values)}" for platform, values in family.precisions.items()
+            )
+            print(f"{family.key:20s} {family.hf_model_id:32s} {precisions}")
         return 0
     if args.model is None:
         parser.error("a model is required (e.g. gliner2.5-decide); see --list-models")
@@ -159,13 +181,16 @@ def main(argv: list[str] | None = None) -> int:
     except KeyError as error:
         parser.error(str(error))
     try:
-        precision = resolve_compute_precision(family, args.compute_precision)
+        precision = resolve_compute_precision(family, args.compute_precision, args.platform)
     except ValueError as error:
         parser.error(str(error))
-    out = Path(args.output_dir or default_export_dir()) / bundle_name(family, precision)
+    out = Path(args.output_dir or default_export_dir()) / bundle_name(
+        family, precision, args.platform
+    )
     if out.exists() and not args.overwrite:
         parser.error(f"{out} exists; pass --overwrite")
     if args.dry_run:
+        print(f"platform:  {args.platform}")
         print(f"precision: {precision}")
         print(f"functions: {', '.join(f'len{n}' for n in sorted(family.length_buckets))}")
         print(f"labels:    {family.max_labels}")
@@ -179,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
         family,
         out,
         compute_precision=precision,
+        platform=args.platform,
         overwrite=args.overwrite,
         include_debug_info=args.include_debug_info,
         model_dir=args.model_dir,
