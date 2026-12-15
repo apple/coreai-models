@@ -401,7 +401,11 @@ func prepareStreaming(
     let prompt = try await makeChatPrompt(
         chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID)
     let promptTokens = prompt.tokens
-    let stopSequences = buildStopSequences(from: chatRequest, state: state)
+    let stopSequences = buildStopSequences(
+        stop: chatRequest.stop,
+        tokenizer: state.tokenizer,
+        additionalEosTokenIds: state.config.additionalEosTokenIds
+    )
     try requireSchemaSupport(chatRequest, state: state)
     let input: Input = .tokens(promptTokens)
 
@@ -972,14 +976,6 @@ func streamErrorFrame(_ error: any Error) -> String {
     let err = ErrorResponse(error: .init(message: "\(error)", type: "server_error", code: nil))
     let json = (try? JSONEncoder().encode(err)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     return "data: \(json)\n\n"
-}
-
-private func buildStopSequences(from request: ChatCompletionRequest, state: ServerState) -> StopSequences {
-    buildStopSequences(
-        stop: request.stop,
-        tokenizer: state.tokenizer,
-        additionalEosTokenIds: state.config.additionalEosTokenIds
-    )
 }
 
 /// Encodes the request's `stop` strings without special tokens, as llm-runner does: with them,
