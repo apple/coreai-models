@@ -149,6 +149,40 @@ struct CancelAPITests {
         #expect(count2 == 3)
     }
 
+    @Test("early break then resend reuses only consumed tokens as prefix")
+    func earlyBreakThenPrefixReuse() async throws {
+        let engine = MockEngine(tokens: [10, 20, 30, 40, 50], maxContextLength: 200)
+
+        // Turn 1: break after 2 of 5 tokens (simulates EOS break mid-stream)
+        var context: [Int32] = [1, 2, 3]
+        for try await output in try await engine.generate(
+            with: context,
+            samplingConfiguration: .greedy,
+            inferenceOptions: InferenceOptions(maxTokens: 5)
+        ) {
+            context.append(output.tokenId)
+            if context.count == 5 { break }
+        }
+        // context = [1, 2, 3, 10, 20]; nothing past the break may be in history or counted.
+        #expect(engine.history.tokens == context)
+        #expect(engine.processedTokenCount == 5)
+
+        // Turn 2: resend consumed context plus a new user message
+        context.append(contentsOf: [77, 78])
+        for try await output in try await engine.generate(
+            with: context,
+            samplingConfiguration: .greedy,
+            inferenceOptions: InferenceOptions(maxTokens: 3)
+        ) {
+            context.append(output.tokenId)
+        }
+
+        // The 5 consumed tokens are reused as prefix.
+        #expect(engine.lastPrefixHitCount == 5)
+        #expect(engine.processedTokenCount == 10)  // 5 cached + 2 new input + 3 generated
+        #expect(engine.history.tokens == context)
+    }
+
     @Test("rapid-fire multi-turn stress (10 turns, no delay)")
     func rapidFireMultiTurn() async throws {
         let engine = MockEngine(tokens: [10, 20, 30, 40, 50])
