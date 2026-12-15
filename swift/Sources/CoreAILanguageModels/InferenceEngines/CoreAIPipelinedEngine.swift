@@ -1530,22 +1530,8 @@ struct EngineImpl: ~Copyable {
         let totalNeeded = prompt.count + maxTokens
         try kvCache.ensureCapacity(forContextLength: totalNeeded, queue: pipelineQueue)
 
-        // Prefill prompt (unconstrained -- grammar doesn't constrain the prompt)
-        let prefillTokens: [Int32]
-        if slidingRingCapacity != nil {
-            // Ring models take the plain prefill path, which never runs a multi-token
-            // write-first step past the ring.
-            prefillTokens = Array(try await prefill(prompt: prompt))
-        } else if case .chunk(let threshold, _) = inputLayout.prefillPolicy,
-            prompt.count > threshold
-        {
-            let remaining = try await processChunkedInput(tokens: prompt)
-            prefillTokens = Array(remaining)
-        } else {
-            prefillTokens = prompt
-        }
-
-        try logits.ensureCapacity(forContextLength: max(1, prefillTokens.count))
+        // The grammar starts after the prompt, so the prompt prefills as it does in runCompletion.
+        let prefillTokens = Array(try await prefill(prompt: prompt))
 
         // Fill initial bitmask — the first generated token must also be constrained
         // (e.g. JSON schema requires '{' as first character, not '<think>')
@@ -1818,6 +1804,8 @@ struct EngineImpl: ~Copyable {
         additionalStates?.bind(into: &asyncStates)
 
         // Safe: constrained loop awaits each token before encoding the next step, so logits are consumed before overwrite.
+        // A jump-forward step writes a logits row for each of its tokens.
+        try logits.ensureCapacity(forContextLength: queryLength)
         let logitsBuffer = logits.metalBuffer
         let logitsShape = [1, queryLength, vocabSize]
         let logitsStrides = try resolvedStrides(descriptor: logitsBaseDesc, shape: logitsShape)
