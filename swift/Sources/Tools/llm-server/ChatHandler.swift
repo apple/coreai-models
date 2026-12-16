@@ -523,6 +523,9 @@ func prepareStreaming(
     guard requestMaxTokens > 0 else {
         throw ServerError.badRequest("max_tokens must be positive")
     }
+    if !streaming, chatRequest.includeUsage != nil {
+        throw ServerError.badRequest("stream_options is only allowed when stream is true")
+    }
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -829,6 +832,13 @@ private func handleStreamingRequest(
                 emit: { try await writeDelta($0) })
 
             try await writeDelta(.init(role: nil, content: nil), finishReason: outcome.finishReason)
+            if chatRequest.includeUsage == true {
+                let chunk = usageChunk(
+                    id: prepared.requestID, created: created, model: state.config.modelName, outcome: outcome)
+                if let data = try? encoder.encode(chunk), let json = String(data: data, encoding: .utf8) {
+                    try await writer.write(ByteBuffer(string: "data: \(json)\n\n"))
+                }
+            }
             try await writer.write(ByteBuffer(string: "data: [DONE]\n\n"))
             try await writer.finish(nil)
         } catch {
@@ -1151,6 +1161,16 @@ func requireSchemaSupport(_ schema: String?, forTools: Bool, state: ServerState)
     throw ServerError.badRequest(
         "\(source) needs an engine that returns logits or masks them on the GPU, and this "
             + "server's does neither; serve the model with --variant coreai-sequential for guided generation")
+}
+
+/// The last chunk before `[DONE]` of a stream with `stream_options.include_usage`: no choices, and the
+/// usage the non-streamed reply would report.
+func usageChunk(id: String, created: Int, model: String, outcome: StreamingOutcome) -> ChatCompletionChunk {
+    ChatCompletionChunk(
+        id: id, created: created, model: model, choices: [], systemFingerprint: outcome.systemFingerprint,
+        usage: .init(
+            promptTokens: outcome.promptTokenCount, completionTokens: outcome.genTokenCount,
+            totalTokens: outcome.promptTokenCount + outcome.genTokenCount))
 }
 
 /// An SSE frame carrying `error`, for a stream that fails after its response has started, so the
