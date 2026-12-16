@@ -737,6 +737,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         {
             let bundle = try LanguageModelBundle(from: path)
             try bundle.modelBundle.validateModelAssets()
+            guard bundle.language.ngramHash == nil else {
+                print(
+                    "Error: \(bundle.name) declares language.ngram_hash (an ngram_ids input), which speculative "
+                        + "decoding does not support.")
+                throw ExitCode.failure
+            }
             let options = EngineOptions(
                 variant: inferenceEngineVariant,
                 kvCacheStrategy: kvCacheStrategy,

@@ -93,12 +93,12 @@ struct ModelBundleTests {
         let url = try Self.tempBundle(
             """
             {
-              "metadata_version": "0.4",
+              "metadata_version": "0.5",
               "kind": "llm",
               "name": "from-the-future",
               "assets": { "main": "model.aimodel" }
             }
-            """, named: "v04")
+            """, named: "v05")
         let error = #expect(throws: ModelBundle.BundleError.self) {
             _ = try ModelBundle(at: url)
         }
@@ -106,7 +106,7 @@ struct ModelBundleTests {
             Issue.record("expected unsupportedVersion, got \(String(describing: error))")
             return
         }
-        #expect(v == "0.4")
+        #expect(v == "0.5")
     }
 
     @Test("Missing metadata.json throws")

@@ -340,6 +340,7 @@ extension EngineImpl {
         if let snapshot = match.snapshot { additionalStates?.restore(snapshot) }
         let ids = inputTokensBuffer.contents().bindMemory(to: Int32.self, capacity: count)
         for (index, token) in tokens.enumerated() { ids[index] = token }
+        ngram?.recordTokens(tokens, at: 0)
         processedTokenCount = count
         step = count
     }

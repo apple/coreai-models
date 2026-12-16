@@ -47,6 +47,9 @@ public struct LanguageModelBundle: Sendable {
         guard let language = payload.language else {
             throw ModelBundle.BundleError.missingField("language")
         }
+        if bundle.metadataVersion == ModelBundle.ngramHashMetadataVersion, language.ngramHash == nil {
+            throw ModelBundle.BundleError.missingField("language.ngram_hash")
+        }
         self.modelAssetPath = main
         self.language = language
         self.visionConfig = payload.vision

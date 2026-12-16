@@ -26,10 +26,10 @@ writes a reasoning block that ends in `</think>`, then the answer.
 
 | Model         | Parameters      | macOS       | iOS |
 | ------------- | --------------- | ----------- | --- |
-| Qwen4 35B-A3B | 35B (3B active) | Export only | No  |
+| Qwen4 35B-A3B | 35B (3B active) | Yes (27.3+) | No  |
 
-The bundles export with metadata version 0.4, which the runtime does not read yet: the export
-is supported, and running the bundle follows in a separate change. Running it needs a Mac with at
+The bundles use metadata version 0.4. `llm-runner` and `llm-server` run them on the sequential
+and pipelined engines; `llm-server` serves one request at a time. Running it needs a Mac with at
 least 48 GB of memory; the 4-bit bundle is about 31 GB.
 
 ## Setup to export models
@@ -69,8 +69,6 @@ uv run coreai.llm.export Qwen/Qwen4-35B-A3B --dry-run
 ```
 
 ## Run a Core AI Language Model
-
-The commands below need the runtime support that follows the export (see Supported Models).
 
 ### On your Mac using built-in Command Line Tool
 

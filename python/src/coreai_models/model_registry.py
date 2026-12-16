@@ -474,10 +474,7 @@ LLM_PRESETS: list[ModelPreset] = [
         "none",
         "bfloat16",
         32768,
-        notes=(
-            "Export only: bundles use metadata 0.4, which the runtime does not read yet. "
-            "Dense attention: past 2,051 tokens the outputs can differ from the reference."
-        ),
+        notes="Dense attention: past 2,051 tokens the outputs can differ from the reference.",
         compression_config="models/qwen4/qwen4_cfg.yaml",
     ),
     ModelPreset(

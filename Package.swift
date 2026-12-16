@@ -348,6 +348,9 @@ let package = Package(
                 .copy("Resources/MinimalTokenizer"),
                 .copy("Resources/QwenSplitTokenizer"),
                 .copy("Resources/hybridagent_latent_reasoning.json"),
+                .copy("Resources/qwen4_language_metadata.json"),
+                .copy("Resources/qwen4_ngram_golden.json"),
+                .copy("Resources/qwen4_ngram_hf_golden.json"),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")
@@ -438,7 +441,7 @@ let package = Package(
             ],
             path: "swift/Tests/EmbeddingsTests",
             resources: [
-                .copy("Resources/Bundles"),
+                .copy("Resources/Bundles")
             ]
         ),
         .testTarget(

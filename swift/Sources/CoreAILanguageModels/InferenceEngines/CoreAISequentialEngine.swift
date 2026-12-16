@@ -24,7 +24,9 @@ enum PrefillStrategy {
 ///
 /// The decoder `.aimodel` has:
 /// - **2 inputs**: token IDs (`input_ids`, Int32) or, for a vision-language model, token
-///   embeddings (`inputs_embeds` / `in_embeddings`, Float16); plus `position_ids` (Int32)
+///   embeddings (`inputs_embeds` / `in_embeddings`, Float16); plus `position_ids` (Int32). A text
+///   decoder may also take `attn_mask` and `ngram_ids` (hashed n-gram row ids, computed from the
+///   bundle's `language.ngram_hash` by ``NgramIdsInputHandler``)
 /// - **1 output**: `logits` (Float16)
 /// - **2+ states**: KV cache pair + optional persistent states (hybrid models), updated in-place
 ///
@@ -81,6 +83,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
     // Vision encoder + projector, present for vision-language models.
     private let visionFrontEnd: VisionFrontEnd?
 
+    // Whether the graph takes `ngram_ids`, which the per-session input handler computes from the
+    // tokens it has run. The batched paths build their own inputs and refuse such a graph.
+    private let takesNgramIds: Bool
+
     /// The vision configuration of a vision-language model, `nil` for a text model.
     public var visionConfig: VisionConfig? { visionFrontEnd?.visionConfig }
 
@@ -134,9 +140,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
     }
 
     /// True when the graph has an attention-mask input and a batch dimension above 1, static or
-    /// dynamic.
+    /// dynamic, and no `ngram_ids` input (batched forwards refuse it).
     package var supportsBatching: Bool {
-        functionDescriptor.inputNames.contains(where: InputLayout.knownAttnMaskNames.contains)
+        !takesNgramIds
+            && functionDescriptor.inputNames.contains(where: InputLayout.knownAttnMaskNames.contains)
             && maxBatchCapacity > 1
     }
 
@@ -188,15 +195,17 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         }
         self.functionDescriptor = descriptor
 
-        // Validate model architecture: 2 inputs (3 with `attn_mask`), 1+ output, at least KV cache pair.
-        // Hybrid models may declare additional persistent fixed-shape states.
+        // Validate model architecture: 2 inputs (plus `attn_mask` and `ngram_ids` when present), 1+ output,
+        // at least KV cache pair. Hybrid models may declare additional persistent fixed-shape states.
         let hasAttnMask = descriptor.inputNames.contains(where: InputLayout.knownAttnMaskNames.contains)
-        guard descriptor.inputNames.count == 2 || (descriptor.inputNames.count == 3 && hasAttnMask)
-        else {
+        let ngram = try NgramHasher.resolve(descriptor: descriptor, config: config.ngramHash)
+        let expectedInputCount = 2 + (hasAttnMask ? 1 : 0) + (ngram != nil ? 1 : 0)
+        guard descriptor.inputNames.count == expectedInputCount else {
             throw InferenceRuntimeError.invalidInputType(
-                "Expected 2 inputs (or 3 with attn_mask), got \(descriptor.inputNames.count): "
+                "Expected 2 inputs (plus attn_mask and ngram_ids when present), got \(descriptor.inputNames.count): "
                     + "\(descriptor.inputNames)")
         }
+        self.takesNgramIds = ngram != nil
         guard descriptor.outputNames.count >= 1 else {
             throw InferenceRuntimeError.invalidOutputType(
                 "Expected at least 1 output, got \(descriptor.outputNames.count): \(descriptor.outputNames)")
@@ -228,6 +237,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
 
         let logitsName: String
         if let vision {
+            guard ngram == nil else {
+                throw InferenceRuntimeError.invalidArgument(
+                    "Vision-language decoders with an '\(NgramHasher.inputName)' input are not supported")
+            }
             // Vision-language decoder: token embeddings in, from `embed_tokens` plus the image
             // scatter-merge in the input handler.
             // TODO: Support engine-managed sliding rings (compact position_ids, ring-bounded image prefill).
@@ -319,7 +332,9 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
                     positionIdsDescriptor: posIdsDesc,
                     useCompactPositionIds: compactPositions
                 )
-                return CompositeInputHandler(base: tokenHandler, extras: maskExtras)
+                let handler = CompositeInputHandler(base: tokenHandler, extras: maskExtras)
+                guard let ngram else { return handler }
+                return NgramIdsInputHandler(base: handler, hasher: ngram.hasher, descriptor: ngram.descriptor)
             }
             self.visionFrontEnd = nil
         }
@@ -534,11 +549,16 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         package let decodeSeconds: Double
     }
 
-    /// Throws for a vision-language decoder, whose graph takes embeddings, not token IDs.
+    /// Throws for a vision-language decoder, whose graph takes embeddings, not token IDs, and for a
+    /// graph with an `ngram_ids` input, which the batched paths don't build.
     private func requireBatchableDecoder() throws {
         guard visionFrontEnd == nil else {
             throw InferenceRuntimeError.invalidState(
                 "Batched decode does not support vision-language models (\(config.name))")
+        }
+        guard !takesNgramIds else {
+            throw InferenceRuntimeError.invalidState(
+                "Batched decode does not support graphs with an '\(NgramHasher.inputName)' input (\(config.name))")
         }
     }
 
@@ -656,6 +676,10 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         startPositions: [Int],
         session: GenerationSessionState
     ) async throws -> NDArray {
+        guard !takesNgramIds else {
+            throw InferenceRuntimeError.invalidState(
+                "Batched decode does not support graphs with an '\(NgramHasher.inputName)' input (\(config.name))")
+        }
         precondition(!tokensPerRow.isEmpty, "a batched forward requires at least one row")
         let n = tokensPerRow.count
         precondition(startPositions.count == n, "one start position per row")

@@ -148,6 +148,14 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         visionModel: AIModel? = nil,
         visionConfig: VisionConfig? = nil
     ) async throws {
+        // No Neural Engine export has an n-gram embedding; only the sequential and pipelined
+        // engines compute `ngram_ids`.
+        guard configuration.ngramHash == nil else {
+            throw InferenceRuntimeError.invalidArgument(
+                "The static-shape engine does not support language.ngram_hash (an '\(NgramHasher.inputName)' "
+                    + "graph input); n-gram bundles run on dynamic-shape exports with coreai-sequential or "
+                    + "coreai-pipelined.")
+        }
         self.config = configuration
         self.samplingPolicy = SamplingPolicy(
             logitSoftcap: configuration.overrides?.finalLogitSoftcapping, normalizesSampling: false)
