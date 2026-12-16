@@ -710,6 +710,219 @@ class TestExportRecipe:
 
 
 # ---------------------------------------------------------------------------
+# Prefill output
+# ---------------------------------------------------------------------------
+# The prefill (`prompt_opt_*`) graph skips the LM head, and the runner never reads its output.
+# Its state writes must still reach the exported program as input mutations, and the output
+# must not read a state back: that read aborts the macOS AOT Neural Engine compile for h14 in
+# its interleave assignment.
+
+STATE_NAMES = ("key_cache", "value_cache", "conv_state", "recurrent_state")
+# Ops that select, reshape or combine elements without computing on them.
+_PASS_THROUGH = {
+    torch.ops.aten.select.int,
+    torch.ops.aten.slice.Tensor,
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.permute.default,
+    torch.ops.aten.clone.default,
+    torch.ops.aten._to_copy.default,
+    torch.ops.aten.add.Tensor,
+}
+
+
+def _summed_states_prefill_forward(original):
+    """``Qwen3_5Extend.forward`` with the earlier prefill output, one element of each state
+    summed. The reference the comparisons below run against."""
+
+    @functools.wraps(original)
+    def forward(self, *args, **kwargs):
+        out = original(self, *args, **kwargs)
+        if not self.prefill_mode:
+            return out
+        return (
+            self.kv_cache.k_cache[0, 0, 0, 0, 0]
+            + self.kv_cache.v_cache[0, 0, 0, 0, 0]
+            + self.delta_state.recurrent_state[0, 0, 0, 0]
+            + self.delta_state.conv_state[0, 0, 0, 0]
+        )
+
+    return forward
+
+
+def _export_tiny_ladder(summed_states: bool) -> dict[str, torch.export.ExportedProgram]:
+    """The recipe's ``{extend, prompt_opt}`` programs for one ``CTX`` bucket of the tiny model."""
+    torch.manual_seed(0)
+    cfg = tiny_config()
+    model = Qwen3_5ForCausalLMForiOS(cfg, torch.device("cpu")).eval().half()
+    with pytest.MonkeyPatch.context() as mp:
+        if summed_states:
+            forward = _summed_states_prefill_forward(Qwen3_5Extend.forward)
+            mp.setattr(Qwen3_5Extend, "forward", forward)
+        programs = _recipe()._export_ladder_programs(model, cfg, [CTX])
+    return {name.split(f"_{CTX}_")[0]: program for name, program in programs.items()}
+
+
+@pytest.fixture(scope="module")
+def tiny_ladder():
+    return _export_tiny_ladder(summed_states=False)
+
+
+@pytest.fixture(scope="module")
+def summed_states_ladder():
+    return _export_tiny_ladder(summed_states=True)
+
+
+def _is_slice_update(node) -> bool:
+    # Matched by name: the op is registered when the exporter imports it, not at collection.
+    target = "coreai.immutable_slice_update.default"
+    return node.op == "call_function" and str(node.target) == target
+
+
+def _state_root(node):
+    """The state input a chain of slice updates starts from, or ``None``."""
+    while _is_slice_update(node):
+        node = node.args[0]
+    return node.name if node.op == "placeholder" and node.name in STATE_NAMES else None
+
+
+def _state_writes(program) -> dict[str, int]:
+    """Per state, the number of slice updates chained into its exported input mutation."""
+    nodes = {n.name: n for n in program.graph.nodes}
+    writes = {}
+    for node_name, state in program.graph_signature.user_inputs_to_mutate.items():
+        node, count = nodes[node_name], 0
+        while _is_slice_update(node):
+            node, count = node.args[0], count + 1
+        assert node.op == "placeholder" and node.name == state, f"{state} chain ends at {node}"
+        writes[state] = count
+    return writes
+
+
+def _user_output(program):
+    from torch.export.graph_signature import OutputKind
+
+    (spec,) = [s for s in program.graph_signature.output_specs if s.kind == OutputKind.USER_OUTPUT]
+    return next(n for n in program.graph.nodes if n.name == spec.arg.name)
+
+
+def _states_read_by_output(program) -> set[str]:
+    """States the graph output reaches through element selection, views and adds alone, that
+    is, reads back without any computation in between."""
+    reads, stack, seen = set(), [_user_output(program)], set()
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        state = _state_root(node)
+        if state is not None:
+            reads.add(state)
+        elif node.op == "call_function" and node.target in _PASS_THROUGH:
+            stack.extend(a for a in node.args if isinstance(a, torch.fx.Node))
+    return reads
+
+
+class TestPrefillOutput:
+    def test_every_layer_writes_its_states_in_both_graphs(self, tiny_ladder):
+        """Each full-attention layer writes K and V, each DeltaNet layer conv and recurrent
+        state, in the decode and the prefill graph alike."""
+        dims = Qwen3_5ForCausalLMForiOS._deltanet_dims(tiny_config())
+        expected = {
+            "key_cache": dims["n_attn"],
+            "value_cache": dims["n_attn"],
+            "conv_state": dims["n_delta"],
+            "recurrent_state": dims["n_delta"],
+        }
+        assert _state_writes(tiny_ladder["extend"]) == expected
+        assert _state_writes(tiny_ladder["prompt_opt"]) == expected
+
+    def test_prefill_keeps_the_state_writes_of_the_summed_states_output(
+        self, tiny_ladder, summed_states_ladder
+    ):
+        assert _state_writes(tiny_ladder["prompt_opt"]) == _state_writes(
+            summed_states_ladder["prompt_opt"]
+        )
+
+    def test_prefill_output_reads_no_state(self, tiny_ladder):
+        assert _states_read_by_output(tiny_ladder["prompt_opt"]) == set()
+
+    def test_summed_states_output_reads_every_state(self, summed_states_ladder):
+        """Mutation check: the earlier output reads all four states back. If this fails,
+        `test_prefill_output_reads_no_state` is inert."""
+        assert _states_read_by_output(summed_states_ladder["prompt_opt"]) == set(STATE_NAMES)
+
+    def test_prefill_output_adds_no_computation(self, tiny_ladder, summed_states_ladder):
+        """The output only selects an element, so the prefill graph computes exactly what its
+        state writes need: no more ops than the earlier graph, which also read four states back.
+        An element of the final hidden state would keep the last layer's tail live."""
+
+        def compute_ops(program) -> int:
+            return sum(
+                n.op == "call_function" and n.target not in _PASS_THROUGH
+                for n in program.graph.nodes
+            )
+
+        assert compute_ops(tiny_ladder["prompt_opt"]) <= compute_ops(
+            summed_states_ladder["prompt_opt"]
+        )
+
+    def test_prefill_output_is_a_float16_scalar(self, tiny_ladder, summed_states_ladder):
+        """The runner requires the `out_logits` output but never reads it; its shape and dtype
+        stay those of the earlier output."""
+        new = _user_output(tiny_ladder["prompt_opt"]).meta["val"]
+        old = _user_output(summed_states_ladder["prompt_opt"]).meta["val"]
+        assert new.shape == old.shape == torch.Size([])
+        assert new.dtype == old.dtype == torch.float16
+
+    def test_prefill_states_match_the_summed_states_output_and_decode(self):
+        """Eager, float64: a prefill call leaves every state bitwise identical to the earlier
+        output's and to a decode-mode call on the same block."""
+        model = _float64_model(seed=0)
+        cfg = model.config
+        q = _recipe().PREFILL_QUERY_LEN
+        ids = torch.randint(1, cfg.vocab_size, (1, q), dtype=torch.int32)
+
+        def states_after(prefill: bool, summed_states: bool = False) -> list[torch.Tensor]:
+            state = [t.double() if torch.is_tensor(t) else t for t in fresh_state(cfg)]
+            model.set_prefill_mode(prefill)
+            with pytest.MonkeyPatch.context() as mp:
+                if summed_states:
+                    forward = _summed_states_prefill_forward(Qwen3_5Extend.forward)
+                    mp.setattr(Qwen3_5Extend, "forward", forward)
+                kv, v, conv, rec, dims = state
+                with torch.no_grad():
+                    model(
+                        ids,
+                        torch.arange(q).to(torch.uint16).unsqueeze(0),
+                        torch.zeros((1,), dtype=torch.int32),
+                        causal_mask(CTX, 0, q).to(F64),
+                        torch.ones(1, q, dtype=F64),
+                        torch.zeros((1,), dtype=torch.int32),
+                        SSMStateHandler.build_seed_selector(
+                            dims["ring_width"], dims["kernel_window"], 0, q, dtype=F64
+                        ),
+                        kv,
+                        v,
+                        conv,
+                        rec,
+                    )
+            model.set_prefill_mode(False)
+            return state[:4]
+
+        got = states_after(prefill=True)
+        summed = states_after(prefill=True, summed_states=True)
+        decode = states_after(prefill=False)
+        for name, g, s, d in zip(STATE_NAMES, got, summed, decode, strict=True):
+            assert g.abs().max().item() > 0, f"{name} was never written"
+            assert torch.equal(g, s), f"{name} differs from the summed-states output"
+            assert torch.equal(g, d), f"{name} differs from a decode-mode call"
+
+
+# ---------------------------------------------------------------------------
 # HuggingFace parity
 # ---------------------------------------------------------------------------
 
