@@ -31,6 +31,15 @@ package enum TemplateValues {
         return .object(call)
     }
 
+    /// Parses an input JSON string into a deterministic format suitable for re-use across multiple requests.
+    /// The input JSON is validated, then re-emitted into a compact and formatted (sorted, no whitespace)
+    /// output so equivalent inputs always emit the same output value.
+    package static func canonicalJSON(_ json: String) -> String? {
+        guard let parsedValue = Self.arguments(json) else { return nil }
+        let dumpsOptions = JSON.DumpsOptions(ensureASCII: false, sortKeys: true, separators: (",", ":"))
+        return try? JSON.dumps(parsedValue, options: dumpsOptions)
+    }
+
     /// The deepest nesting of arrays and objects decoded. Decoding recurses once per level, and
     /// templates render on Swift concurrency threads, whose stacks are small; real tool arguments
     /// nest a few levels.

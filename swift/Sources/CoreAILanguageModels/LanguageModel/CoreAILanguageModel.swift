@@ -262,16 +262,25 @@ public struct CoreAILanguageModel: LanguageModel {
             if #available(FoundationModels 2.0, *) {
                 reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
             }
-            let promptTokens = Self.makeTokens(
-                from: Array(request.transcript),
-                using: model.tokenizer,
-                tools: request.enabledToolDefinitions,
-                toolCallDetection: model.toolCallDetection,
-                reasoningEffort: reasoningEffort,
-                component: "CoreAIExecutor"
-            )
-            guard !promptTokens.isEmpty else {
+
+            let promptTokens: [Int]
+            do {
+                promptTokens = try Self.makeTokens(
+                    from: Array(request.transcript),
+                    using: model.tokenizer,
+                    tools: request.enabledToolDefinitions,
+                    toolCallDetection: model.toolCallDetection,
+                    reasoningEffort: reasoningEffort,
+                    component: "CoreAIExecutor"
+                )
+
                 tokenizationSpan.end()
+            } catch {
+                tokenizationSpan.end()
+                throw error
+            }
+
+            guard !promptTokens.isEmpty else {
                 throw LanguageModelError.unsupportedTranscriptContent(
                     .init(
                         unsupportedContent: Array(request.transcript),
@@ -279,7 +288,6 @@ public struct CoreAILanguageModel: LanguageModel {
                     )
                 )
             }
-            tokenizationSpan.end()
 
             CLILogger.log("Tokenized \(promptTokens.count) tokens", component: "CoreAIExecutor")
 
@@ -610,39 +618,41 @@ public struct CoreAILanguageModel: LanguageModel {
         /// Extracts plain text from a segment collection, joining with `separator`.
         private static func textContent(
             of segments: some Collection<Transcript.Segment>,
+            in entry: Transcript.Entry,
             separator: String = ""
-        ) -> String {
-            segments.compactMap(textContent(of:)).joined(separator: separator)
+        ) throws(LanguageModelError) -> String {
+            var textContents: [String] = []
+            for segment in segments {
+                switch segment {
+                case .attachment:
+                    continue  // CoreAILanguageModel is text-only; use CoreAIVisionLanguageModel for images
+                case .structure(let structure):
+                    textContents.append(try textContent(of: structure, in: entry))
+                case .text(let text):
+                    textContents.append(text.content)
+                @unknown default:
+                    continue
+                }
+            }
+            return textContents.joined(separator: separator)
         }
 
-        /// Extracts plain text from a segment, or nil if not the the segment does not have a suitable textual representation.
-        private static func textContent(of segment: Transcript.Segment) -> String? {
-            switch segment {
-            case .attachment:
-                // CoreAILanguage model is text-only; use CoreAIVisionLanguageModel for images
-                return nil
-            case .structure(let structure):
-                // serialize the GeneratedContent into an ordered JSON string
-                return textContent(of: structure.content)
-            case .text(let text):
-                return text.content
-            @unknown default:
-                return nil
+        /// Extracts the JSON text from a StructuredSegment, in a deterministic format.
+        private static func textContent(
+            of segment: Transcript.StructuredSegment,
+            in entry: Transcript.Entry
+        ) throws(LanguageModelError) -> String {
+            let jsonString = segment.content.jsonString
+            guard let canonicalJSON = TemplateValues.canonicalJSON(jsonString) else {
+                throw LanguageModelError.unsupportedTranscriptContent(
+                    LanguageModelError.UnsupportedTranscriptContent(
+                        unsupportedContent: [entry],
+                        debugDescription: "Unable to parse structured segment '\(segment.schemaName)'."
+                    )
+                )
             }
-        }
 
-        /// Extracts the JSON text from a GeneratedContent, in a deterministic format.
-        private static func textContent(of content: GeneratedContent) -> String {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-
-            let encodable = GeneratedContentEncodable(content: content)
-            do {
-                let data = try encoder.encode(encodable)
-                return String(decoding: data, as: UTF8.self)
-            } catch {
-                return content.jsonString
-            }
+            return canonicalJSON
         }
 
         /// Tool call entry for the assistant message's `tool_calls` array.
@@ -671,21 +681,21 @@ public struct CoreAILanguageModel: LanguageModel {
             toolCallDetection: ToolCallDetection? = nil,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
-        ) -> [Int] {
+        ) throws(LanguageModelError) -> [Int] {
             var messages: [Message] = []
 
             for entry in entries {
                 switch entry {
                 case .instructions(let instructions):
-                    let text = textContent(of: instructions.segments, separator: "\n")
+                    let text = try textContent(of: instructions.segments, in: entry, separator: "\n")
                     if !text.isEmpty { messages.append(["role": "system", "content": text]) }
 
                 case .prompt(let prompt):
-                    let text = textContent(of: prompt.segments)
+                    let text = try textContent(of: prompt.segments, in: entry)
                     if !text.isEmpty { messages.append(["role": "user", "content": text]) }
 
                 case .response(let response):
-                    let text = textContent(of: response.segments)
+                    let text = try textContent(of: response.segments, in: entry)
                     if !text.isEmpty { messages.append(["role": "assistant", "content": text]) }
 
                 case .toolCalls(let toolCalls):
@@ -700,7 +710,7 @@ public struct CoreAILanguageModel: LanguageModel {
 
                 case .toolOutput(let output):
                     // Tool result turn.
-                    let content = textContent(of: output.segments)
+                    let content = try textContent(of: output.segments, in: entry)
                     messages.append([
                         "role": "tool",
                         "tool_call_id": output.id,
@@ -846,51 +856,6 @@ public struct CoreAILanguageModel: LanguageModel {
                 return SamplingConfiguration(temperature: temperature, backend: base.backend)
             }
             return base
-        }
-    }
-}
-
-/// A container for `GeneratedContent` suitable for encoding to an external representation.
-///
-/// `GeneratedContent` itself does not conform to `Encodable` yet its fixed `Kind` values
-/// can be resolved into `Encodable` types; this allows us to use an `Encoder` to encode the
-/// content as needed.
-///
-/// This allows us to leverage `JSONEncoder` for generating a deterministic JSON string, as
-/// opposed to round-tripping the content's `jsonString` from a String to a JSON object and
-/// back to a String (via `JSONSerialization`) which is inherently lossy.
-private struct GeneratedContentEncodable: Encodable, Equatable, Sendable {
-    let content: GeneratedContent
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self.content.kind {
-        case .null:
-            try container.encodeNil()
-        case .bool(let bool):
-            try container.encode(bool)
-        case .number(let number):
-            // attempt to encode large numerics as their integer representation,
-            // not their scientific notation.
-            if let integer = Int64(exactly: number) {
-                try container.encode(integer)
-            } else if let unsignedInteger = UInt64(exactly: number) {
-                try container.encode(unsignedInteger)
-            } else {
-                try container.encode(number)
-            }
-        case .string(let string):
-            try container.encode(string)
-        case .array(let array):
-            try container.encode(array.map(GeneratedContentEncodable.init))
-        case .structure(let properties, _):
-            try container.encode(properties.mapValues(GeneratedContentEncodable.init))
-        @unknown default:
-            let context = EncodingError.Context(
-                codingPath: encoder.codingPath,
-                debugDescription: "Unknown GeneratedContent.Kind: \(self.content.kind)"
-            )
-            throw EncodingError.invalidValue(self.content, context)
         }
     }
 }
