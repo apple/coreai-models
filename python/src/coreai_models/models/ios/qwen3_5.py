@@ -598,13 +598,12 @@ class Qwen3_5Extend(nn.Module):
         )
 
         if self.prefill_mode:
-            # Prefill skips the LM head; touch all four states so their in-place updates are kept.
-            return (
-                self.kv_cache.k_cache[0, 0, 0, 0, 0]
-                + self.kv_cache.v_cache[0, 0, 0, 0, 0]
-                + self.delta_state.recurrent_state[0, 0, 0, 0]
-                + self.delta_state.conv_state[0, 0, 0, 0]
-            )
+            # Prefill skips the LM head and the runner ignores this output. The state writes are
+            # kept as graph mutations whatever is returned, so return an input element: reading
+            # the updated states back here makes the macOS AOT Neural Engine compile for h14
+            # abort in its interleave assignment, and an element of `out` would keep the last
+            # layer's attention output, MLP and final norm live in every prefill call.
+            return transformer_input[0, 0, 0, 0]
 
         if embedding_table.dtype == torch.int8:
             embedding_table = dequantize_per_tensor(
