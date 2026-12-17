@@ -294,7 +294,7 @@ struct BatchSchedulerTests {
     func exclusiveLeasePausesPump() async throws {
         let step = CountUpDecodeStep(capacity: 2)
         let scheduler = makeScheduler(step, maxConcurrent: 2)
-        let lease = await scheduler.acquireExclusiveAccess()
+        let lease = try await scheduler.acquireExclusiveAccess()
         let stream = try scheduler.submit(req(prompt: [5], maxTokens: 3))
 
         try await Task.sleep(for: .milliseconds(50))

@@ -233,7 +233,7 @@ final class ServerState: @unchecked Sendable {
     /// ```
     func acquireAccess(lane: BatchServingLane) async throws -> RequestAccess {
         let permit = needsServerPermit(lane: lane) ? try await queue.acquire() : nil
-        let lease = lane == .fallbackBatchOne ? await batchScheduler?.acquireExclusiveAccess() : nil
+        let lease = lane == .fallbackBatchOne ? try await batchScheduler?.acquireExclusiveAccess() : nil
         return try admittedForMemory(RequestAccess(permit: permit, lease: lease))
     }
 
