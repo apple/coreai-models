@@ -5,6 +5,7 @@
 
 """Logit parity for the macOS Mistral model against HuggingFace."""
 
+import pytest
 import torch
 from transformers.models.mistral.modeling_mistral import MistralConfig
 from transformers.models.mistral.modeling_mistral import (
@@ -63,3 +64,10 @@ def test_sliding_window_none_matches_hf():
     input_ids = torch.randint(0, 100, (1, 16))
     ours, hf = _logits(config, input_ids)
     torch.testing.assert_close(ours, hf, atol=1e-5, rtol=1e-5)
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _config(rope_scaling={"rope_type": "yarn", "factor": 4.0})
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        MistralForCausalLM(config, model_device="cpu")

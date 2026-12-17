@@ -5,6 +5,7 @@
 
 """Tests for macOS OLMo 2 model parity with HuggingFace."""
 
+import pytest
 import torch
 from transformers.models.olmo2.configuration_olmo2 import Olmo2Config
 from transformers.models.olmo2.modeling_olmo2 import (
@@ -185,3 +186,10 @@ class TestOlmo2ForCausalLM:
 
         incremental_logits = torch.cat(step_logits, dim=1)
         torch.testing.assert_close(incremental_logits, full_logits, atol=1e-5, rtol=1e-5)
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_olmo2_config(rope_scaling={"rope_type": "yarn", "factor": 4.0})
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        Olmo2ForCausalLM(config, model_device="cpu")
