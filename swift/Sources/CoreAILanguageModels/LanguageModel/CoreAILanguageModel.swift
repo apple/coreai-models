@@ -262,16 +262,25 @@ public struct CoreAILanguageModel: LanguageModel {
             if #available(FoundationModels 2.0, *) {
                 reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
             }
-            let promptTokens = Self.makeTokens(
-                from: Array(request.transcript),
-                using: model.tokenizer,
-                tools: request.enabledToolDefinitions,
-                toolCallDetection: model.toolCallDetection,
-                reasoningEffort: reasoningEffort,
-                component: "CoreAIExecutor"
-            )
-            guard !promptTokens.isEmpty else {
+
+            let promptTokens: [Int]
+            do {
+                promptTokens = try Self.makeTokens(
+                    from: Array(request.transcript),
+                    using: model.tokenizer,
+                    tools: request.enabledToolDefinitions,
+                    toolCallDetection: model.toolCallDetection,
+                    reasoningEffort: reasoningEffort,
+                    component: "CoreAIExecutor"
+                )
+
                 tokenizationSpan.end()
+            } catch {
+                tokenizationSpan.end()
+                throw error
+            }
+
+            guard !promptTokens.isEmpty else {
                 throw LanguageModelError.unsupportedTranscriptContent(
                     .init(
                         unsupportedContent: Array(request.transcript),
@@ -279,7 +288,6 @@ public struct CoreAILanguageModel: LanguageModel {
                     )
                 )
             }
-            tokenizationSpan.end()
 
             CLILogger.log("Tokenized \(promptTokens.count) tokens", component: "CoreAIExecutor")
 
@@ -610,12 +618,41 @@ public struct CoreAILanguageModel: LanguageModel {
         /// Extracts plain text from a segment collection, joining with `separator`.
         private static func textContent(
             of segments: some Collection<Transcript.Segment>,
+            in entry: Transcript.Entry,
             separator: String = ""
-        ) -> String {
-            segments.compactMap {
-                if case .text(let t) = $0 { return t.content }
-                return nil
-            }.joined(separator: separator)
+        ) throws(LanguageModelError) -> String {
+            var textContents: [String] = []
+            for segment in segments {
+                switch segment {
+                case .attachment:
+                    continue  // CoreAILanguageModel is text-only; use CoreAIVisionLanguageModel for images
+                case .structure(let structure):
+                    textContents.append(try textContent(of: structure, in: entry))
+                case .text(let text):
+                    textContents.append(text.content)
+                @unknown default:
+                    continue
+                }
+            }
+            return textContents.joined(separator: separator)
+        }
+
+        /// Extracts the JSON text from a StructuredSegment, in a deterministic format.
+        private static func textContent(
+            of segment: Transcript.StructuredSegment,
+            in entry: Transcript.Entry
+        ) throws(LanguageModelError) -> String {
+            let jsonString = segment.content.jsonString
+            guard let canonicalJSON = TemplateValues.canonicalJSON(jsonString) else {
+                throw LanguageModelError.unsupportedTranscriptContent(
+                    LanguageModelError.UnsupportedTranscriptContent(
+                        unsupportedContent: [entry],
+                        debugDescription: "Unable to parse structured segment '\(segment.schemaName)'."
+                    )
+                )
+            }
+
+            return canonicalJSON
         }
 
         /// Tool call entry for the assistant message's `tool_calls` array.
@@ -644,21 +681,21 @@ public struct CoreAILanguageModel: LanguageModel {
             toolCallDetection: ToolCallDetection? = nil,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
-        ) -> [Int] {
+        ) throws(LanguageModelError) -> [Int] {
             var messages: [Message] = []
 
             for entry in entries {
                 switch entry {
                 case .instructions(let instructions):
-                    let text = textContent(of: instructions.segments, separator: "\n")
+                    let text = try textContent(of: instructions.segments, in: entry, separator: "\n")
                     if !text.isEmpty { messages.append(["role": "system", "content": text]) }
 
                 case .prompt(let prompt):
-                    let text = textContent(of: prompt.segments)
+                    let text = try textContent(of: prompt.segments, in: entry)
                     if !text.isEmpty { messages.append(["role": "user", "content": text]) }
 
                 case .response(let response):
-                    let text = textContent(of: response.segments)
+                    let text = try textContent(of: response.segments, in: entry)
                     if !text.isEmpty { messages.append(["role": "assistant", "content": text]) }
 
                 case .toolCalls(let toolCalls):
@@ -673,7 +710,7 @@ public struct CoreAILanguageModel: LanguageModel {
 
                 case .toolOutput(let output):
                     // Tool result turn.
-                    let content = textContent(of: output.segments)
+                    let content = try textContent(of: output.segments, in: entry)
                     messages.append([
                         "role": "tool",
                         "tool_call_id": output.id,

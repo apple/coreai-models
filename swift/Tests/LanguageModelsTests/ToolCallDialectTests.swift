@@ -177,12 +177,12 @@ struct ToolCallDialectTests {
 
     // FM path: a Phi-style detection folds tools into a synthesized system message.
     @Test("FM makeTokens injects tools into the system message for Phi")
-    func fmInjectsToolsForPhi() {
+    func fmInjectsToolsForPhi() throws {
         let tok = CapturingTokenizer()
         let detection = ToolCallDetection(
             openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json,
             toolsInSystemMessage: true)
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
@@ -195,12 +195,12 @@ struct ToolCallDialectTests {
 
     // FM path: a Qwen3-style detection leaves tools at the top level only.
     @Test("FM makeTokens keeps tools top-level for Qwen3")
-    func fmTopLevelForQwen3() {
+    func fmTopLevelForQwen3() throws {
         let tok = CapturingTokenizer()
         let detection = ToolCallDetection(
             openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json,
             toolsInSystemMessage: false)
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
@@ -212,9 +212,9 @@ struct ToolCallDialectTests {
 
     // FM path: a reasoning effort reaches the template as `additionalContext`.
     @Test("FM makeTokens threads a reasoning effort into additionalContext")
-    func fmThreadsReasoningEffort() {
+    func fmThreadsReasoningEffort() throws {
         let tok = CapturingTokenizer()
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             reasoningEffort: "high")
@@ -224,9 +224,9 @@ struct ToolCallDialectTests {
 
     // FM path: "none" disables thinking and omits reasoning_effort.
     @Test("FM makeTokens maps none to enable_thinking false")
-    func fmThreadsNoneReasoning() {
+    func fmThreadsNoneReasoning() throws {
         let tok = CapturingTokenizer()
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             reasoningEffort: "none")
@@ -236,9 +236,9 @@ struct ToolCallDialectTests {
 
     // FM path: no reasoning effort passes no additionalContext.
     @Test("FM makeTokens passes nil additionalContext without a reasoning effort")
-    func fmNoReasoningNoContext() {
+    func fmNoReasoningNoContext() throws {
         let tok = CapturingTokenizer()
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok)
         #expect(tok.capturedAdditionalContext == nil)

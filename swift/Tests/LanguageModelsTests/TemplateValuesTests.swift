@@ -91,7 +91,7 @@ struct TemplateValuesTests {
         let tokenizer = CapturingTokenizer()
         let call = Transcript.ToolCall(
             id: "c1", toolName: "lookup", arguments: try GeneratedContent(json: #"{"q":"swift"}"#))
-        _ = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.toolCalls(Transcript.ToolCalls([call]))], using: tokenizer)
 
         let assistant = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "assistant" })
@@ -119,7 +119,7 @@ struct TemplateValuesTests {
             // A fresh GeneratedContent each time, whose own key order varies from one to the next.
             let arguments = try GeneratedContent(json: #"{"zeta":"z","alpha":2,"mid":{"b":true,"a":null}}"#)
             let call = Transcript.ToolCall(id: "c1", toolName: "lookup", arguments: arguments)
-            let tokens = CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
                 from: [.toolCalls(Transcript.ToolCalls([call]))], using: tokenizer)
             renderings.insert(tokenizer.decode(tokens: tokens))
         }
@@ -128,6 +128,108 @@ struct TemplateValuesTests {
                 #"{"name": "lookup", "arguments": {"alpha": 2, "mid": {"a": null, "b": true}, "zeta": "z"}}"#
                     + "<alpha><mid><zeta>"
             ])
+    }
+
+    @Test("A tool output's structured segment reaches the template as JSON")
+    func structuredToolOutputIsRendered() throws {
+        let tokenizer = CapturingTokenizer()
+        let content = try GeneratedContent(json: #"[{"title":"Alpha"},{"title":"Beta"}]"#)
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "list_items",
+            segments: [.structure(.init(schemaName: "Item", content: content))])
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+
+        let tool = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "tool" })
+        let text = try #require(tool["content"] as? String)
+        let decoded = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: String]]
+        #expect(decoded == [["title": "Alpha"], ["title": "Beta"]])
+    }
+
+    @Test("A guided-generation response stays in the history")
+    func structuredResponseIsRendered() throws {
+        let tokenizer = CapturingTokenizer()
+        let content = try GeneratedContent(json: #"{"title":"Alpha"}"#)
+        let response = Transcript.Response(
+            assetIDs: [], segments: [.structure(.init(schemaName: "Item", content: content))])
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.response(response)], using: tokenizer)
+
+        let assistant = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "assistant" })
+        #expect(assistant["content"] as? String == #"{"title":"Alpha"}"#)
+    }
+
+    @Test("Structured content renders the same way every time")
+    func structuredContentIsDeterministic() throws {
+        var renderings = Set<String>()
+        for _ in 0..<20 {
+            let tokenizer = CapturingTokenizer()
+            // A fresh instance each time; its own key order varies.
+            let content = try GeneratedContent(json: #"{"zeta":"z","alpha":2,"mid":{"b":true,"a":null}}"#)
+            let output = Transcript.ToolOutput(
+                id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: content))])
+            _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+            renderings.insert(tokenizer.capturedMessages.last?["content"] as? String ?? "")
+        }
+        #expect(renderings == [#"{"alpha":2,"mid":{"a":null,"b":true},"zeta":"z"}"#])
+    }
+
+    @Test(
+        "Canonical JSON sorts keys",
+        arguments: [
+            (#"{"b":1,"a":2}"#, #"{"a":2,"b":1}"#),
+            (#"{"b": 1, "a": 2}"#, #"{"a":2,"b":1}"#),
+        ]
+    )
+    func canonicalJSONSortsKeys(inputJSON: String, expectedJSON: String) {
+        #expect(TemplateValues.canonicalJSON(inputJSON) == expectedJSON)
+    }
+
+    @Test(
+        "Canonical JSON removes whitespace",
+        arguments: [
+            (#"{ }"#, #"{}"#),
+            (#"{  }"#, #"{}"#),
+            (#"{ "a" : 2 , "b" : 1 }"#, #"{"a":2,"b":1}"#),
+        ]
+    )
+    func canonicalJSONRemovesWhitespace(inputJSON: String, expectedJSON: String) {
+        #expect(TemplateValues.canonicalJSON(inputJSON) == expectedJSON)
+    }
+
+    @Test("Canonical JSON is nil for invalid JSON", arguments: ["not json", "NaN", #"{"x": Infinity}"#])
+    func canonicalJSONFailsForInvalidJSON(invalidJSON: String) {
+        #expect(TemplateValues.canonicalJSON(invalidJSON) == nil)
+    }
+
+    @Test("Canonical JSON is nil for JSON that nests too deep")
+    func canonicalJSONFailsForNestingTooDeep() throws {
+        let nestedValue = "\(String(repeating: "[", count: 129)) 1 \(String(repeating: "]", count: 129))"
+        // sanity check the input JSON (JSONSerialization will accept the nesting)
+        try #require(try JSONSerialization.jsonObject(with: Data(nestedValue.utf8)))
+        // ensure TemplateValues rejects the nesting
+        #expect(TemplateValues.canonicalJSON(nestedValue) == nil)
+    }
+
+    @Test("A structured segment that nests too deep is refused, not rendered")
+    func deepStructuredContentThrows() {
+        // Built in Swift: GeneratedContent(json:) itself refuses more than 128 levels.
+        var deep = GeneratedContent(1)
+        for _ in 0..<129 { deep = GeneratedContent(elements: [deep]) }
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: deep))])
+        #expect(throws: LanguageModelError.self) {
+            try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+                from: [.toolOutput(output)], using: CapturingTokenizer())
+        }
+    }
+
+    @Test("A large integer renders as an integer, not in exponent form")
+    func largeIntegerRendersAsInteger() throws {
+        let tokenizer = CapturingTokenizer()
+        let content = try GeneratedContent(json: #"{"id":9007199254740992}"#)
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: content))])
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+        #expect(tokenizer.capturedMessages.last?["content"] as? String == #"{"id":9007199254740992}"#)
     }
 
     @Test("A past call's function is written name first, as Mistral's template tojsons it")
