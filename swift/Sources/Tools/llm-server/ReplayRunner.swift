@@ -73,7 +73,8 @@ enum ReplayRunner {
     {
         let sessionID = req.session ?? "default"
         let lane = BatchServingRouter.lane(
-            hasResponseSchema: chatRequest.responseFormat?.extractedSchema != nil, hasImages: chatRequest.hasImageInput)
+            hasResponseSchema: replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode()) != nil,
+            hasImages: chatRequest.hasImageInput)
         let access = try await state.acquireAccess(lane: lane)
         defer { access.release() }
 

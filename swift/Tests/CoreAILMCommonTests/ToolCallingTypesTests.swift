@@ -115,4 +115,26 @@ struct ToolCallingTypesTests {
         #expect(calls?.count == 1)
         #expect(calls?[0]["index"] as? Int == 0)
     }
+
+    @Test("tool_choice refuses unknown strings and objects that are not a function")
+    func toolChoiceRefusesUnknown() {
+        let cases = [
+            #""sometimes""#,
+            #"{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[]}}"#,
+            #"{"type":"function"}"#,
+            #"{"type":"custom","custom":{"name":"x"}}"#,
+        ]
+        for json in cases {
+            #expect(throws: DecodingError.self) {
+                try JSONDecoder().decode(ToolChoice.self, from: Data(json.utf8))
+            }
+        }
+    }
+
+    @Test("tool_choice object without a type is a function choice")
+    func toolChoiceTypeDefaultsToFunction() throws {
+        let decoded = try JSONDecoder().decode(
+            ToolChoice.self, from: Data(#"{"function":{"name":"x"}}"#.utf8))
+        #expect(decoded == .function(name: "x"))
+    }
 }

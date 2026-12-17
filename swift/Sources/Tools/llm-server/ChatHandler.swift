@@ -119,8 +119,13 @@ private func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState,
             body: .init(byteBuffer: ByteBuffer(data: data)))
     }
 
-    let lane = BatchServingRouter.lane(
-        hasResponseSchema: chatRequest.responseFormat?.extractedSchema != nil, hasImages: chatRequest.hasImageInput)
+    let outputSchema: String?
+    do {
+        outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
+    } catch let error as ServerError {
+        return try badRequestResponse(error.localizedDescription)
+    }
+    let lane = BatchServingRouter.lane(hasResponseSchema: outputSchema != nil, hasImages: chatRequest.hasImageInput)
     let access: RequestAccess
     do {
         access = try await state.acquireAccess(lane: lane)
@@ -233,63 +238,20 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
     let totalSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
     let genSeconds = totalSeconds - promptSeconds
 
-    // Raw mode: return unprocessed model output (no thinking strip, no tool parsing)
-    var responseContent: String? = text
-    var responseReasoningContent: String? = nil
-    var responseToolCalls: [ToolCall]? = nil
-    var finishReason = try reportedFinishReason(of: stream, generated: genTokenCount, maxTokens: requestMaxTokens)
-
-    if chatRequest.raw != true {
-        // Separate reasoning from text using the streaming parser on the full output
-        var thinkParser = ThinkTagParser(
-            format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning,
-            exitMarker: state.reasoningExitMarker(for: chatRequest))
-        let events = thinkParser.consume(text) + thinkParser.flush()
-        var textParts: [String] = []
-        var reasoningParts: [String] = []
-        for event in events {
-            switch event {
-            case .text(let t):
-                textParts.append(t)
-            case .reasoning(let r):
-                reasoningParts.append(r)
-            }
-        }
-        let cleaned = textParts.joined()
-        responseContent = cleaned
-        if !reasoningParts.isEmpty {
-            responseReasoningContent = reasoningParts.joined()
-        }
-
-        if var parser = state.makeToolCallParser(for: chatRequest) {
-            let events = parser.consume(cleaned) + parser.flush()
-            var textParts: [String] = []
-            var toolCalls: [ToolCall] = []
-            for event in events {
-                switch event {
-                case .text(let t):
-                    textParts.append(t)
-                case .toolCall(let id, let name, let argsJSON):
-                    toolCalls.append(ToolCall(id: id, function: .init(name: name, arguments: argsJSON)))
-                }
-            }
-            if !toolCalls.isEmpty {
-                responseToolCalls = toolCalls
-                if finishReason != "length" {
-                    finishReason = "tool_calls"
-                }
-                let remaining = textParts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                responseContent = remaining.isEmpty ? nil : remaining
-                state.recordToolCalls(toolCalls.map(\.function.name))
-            }
-        }
-    }
+    let reply = chatReply(
+        text: text,
+        finishReason: try reportedFinishReason(of: stream, generated: genTokenCount, maxTokens: requestMaxTokens),
+        raw: chatRequest.raw == true, toolCallMode: prepared.toolCallMode, thinkingFormat: state.thinkingFormat,
+        promptOpensReasoning: prepared.promptOpensReasoning,
+        exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode),
+        toolCallParser: state.makeToolCallParser(in: prepared.toolCallMode))
+    if let calls = reply.toolCalls { state.recordToolCalls(calls.map(\.function.name)) }
 
     let prefillTps = promptSeconds > 0 ? Double(promptTokens.count) / promptSeconds : 0
     let genTps = genSeconds > 0 ? Double(genTokenCount) / genSeconds : 0
     var logLine =
         "\(ts()) [\(requestID)] \(promptTokens.count)t prefill \(String(format: "%.1f", prefillTps)) t/s, \(genTokenCount)t gen \(String(format: "%.1f", genTps)) t/s (\(String(format: "%.2f", totalSeconds))s)"
-    if let calls = responseToolCalls {
+    if let calls = reply.toolCalls {
         logLine += " → \(calls.count) tool call(s)"
         if CLILogger.level > 0 {
             logLine += ": \(calls.map(\.function.name).joined(separator: ", "))"
@@ -298,7 +260,7 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
     logSummary(logLine)
     state.stats.record(
         promptTokens: promptTokens.count, genTokens: genTokenCount, promptSeconds: promptSeconds,
-        genSeconds: genSeconds, totalSeconds: totalSeconds, toolCalls: responseToolCalls?.count ?? 0)
+        genSeconds: genSeconds, totalSeconds: totalSeconds, toolCalls: reply.toolCalls?.count ?? 0)
     state.recordPromptTokens(promptTokens)
     state.recordImageEmbeddings(prepared.images?.byKey ?? [:], sessionID: sessionID)
 
@@ -311,11 +273,11 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
             .init(
                 index: 0,
                 message: .init(
-                    role: "assistant", content: responseContent,
-                    reasoningContent: responseReasoningContent,
-                    toolCalls: responseToolCalls
+                    role: "assistant", content: reply.content,
+                    reasoningContent: reply.reasoningContent,
+                    toolCalls: reply.toolCalls
                 ),
-                finishReason: finishReason,
+                finishReason: reply.finishReason,
                 tokenIds: generatedIds
             )
         ],
@@ -336,6 +298,96 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
         genTokenCount: genTokenCount,
         promptTokenCount: promptTokens.count
     )
+}
+
+/// The assistant message of a finished chat generation.
+struct ChatReply {
+    var content: String?
+    var reasoningContent: String?
+    var toolCalls: [ToolCall]?
+    var finishReason: String
+}
+
+/// Splits `text` into content, reasoning and tool calls as `raw` and `toolCallMode` say, and makes
+/// `finishReason` `tool_calls` when there are calls and it was not `length`.
+func chatReply(
+    text: String, finishReason: String, raw: Bool, toolCallMode: ToolCallMode,
+    thinkingFormat: ThinkTagParser.Format, promptOpensReasoning: Bool,
+    exitMarker: ThinkTagParser.ExitMarker? = nil, toolCallParser: ToolCallParser?
+) -> ChatReply {
+    if raw { return ChatReply(content: text, reasoningContent: nil, toolCalls: nil, finishReason: finishReason) }
+    switch toolCallMode {
+    case .forced:
+        let calls = forcedToolCalls(in: text)
+        guard !calls.isEmpty else {
+            return ChatReply(content: text, reasoningContent: nil, toolCalls: nil, finishReason: finishReason)
+        }
+        return ChatReply(
+            content: nil, reasoningContent: nil, toolCalls: calls,
+            finishReason: finishReason == "length" ? "length" : "tool_calls")
+    case .noTools, .disabled, .auto:
+        break
+    }
+
+    // Separate reasoning from text using the streaming parser on the full output
+    var thinkParser = ThinkTagParser(
+        format: thinkingFormat, startsInReasoning: promptOpensReasoning, exitMarker: exitMarker)
+    let thinkEvents = thinkParser.consume(text) + thinkParser.flush()
+    var textParts: [String] = []
+    var reasoningParts: [String] = []
+    for event in thinkEvents {
+        switch event {
+        case .text(let t):
+            textParts.append(t)
+        case .reasoning(let r):
+            reasoningParts.append(r)
+        }
+    }
+    let cleaned = textParts.joined()
+    var reply = ChatReply(
+        content: cleaned, reasoningContent: reasoningParts.isEmpty ? nil : reasoningParts.joined(),
+        toolCalls: nil, finishReason: finishReason)
+
+    if var parser = toolCallParser {
+        let events = parser.consume(cleaned) + parser.flush()
+        var textParts: [String] = []
+        var toolCalls: [ToolCall] = []
+        for event in events {
+            switch event {
+            case .text(let t):
+                textParts.append(t)
+            case .toolCall(let id, let name, let argsJSON):
+                toolCalls.append(ToolCall(id: id, function: .init(name: name, arguments: argsJSON)))
+            }
+        }
+        if !toolCallMode.allowsParallelCalls, toolCalls.count > 1 {
+            CLILogger.log(
+                "parallel_tool_calls false: dropped \(toolCalls.dropFirst().map(\.function.name).joined(separator: ", "))",
+                component: "Server")
+            toolCalls = [toolCalls[0]]
+        }
+        if !toolCalls.isEmpty {
+            reply.toolCalls = toolCalls
+            if finishReason != "length" {
+                reply.finishReason = "tool_calls"
+            }
+            let remaining = textParts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            reply.content = remaining.isEmpty ? nil : remaining
+        }
+    }
+    return reply
+}
+
+/// The tool calls a forced `tool_choice` reply holds, or none when it is not complete JSON.
+func forcedToolCalls(in text: String) -> [ToolCall] {
+    ToolCallParser.parseJSONToolCalls(from: text).compactMap { event in
+        switch event {
+        case .toolCall(let id, let name, let argsJSON):
+            return ToolCall(id: id, function: .init(name: name, arguments: argsJSON))
+        case .text:
+            return nil
+        }
+    }
 }
 
 private func handleNonStreamingRequest(chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil)
@@ -369,6 +421,10 @@ struct PreparedStream {
     let prefixReuseTokens: Int
     /// The chat template ended the prompt inside a reasoning block.
     let promptOpensReasoning: Bool
+    /// How the request's tools are handled.
+    let toolCallMode: ToolCallMode
+    /// The JSON schema the reply is constrained to (forced tool call or `response_format`), or nil.
+    let outputSchema: String?
 }
 
 /// Instrumented outcome of a streaming chat generation.
@@ -393,9 +449,11 @@ func prepareStreaming(
     guard requestMaxTokens > 0 else {
         throw ServerError.badRequest("max_tokens must be positive")
     }
+    let toolCallMode = try chatRequest.toolCallMode()
+    let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
 
-    let samplingConfig = try makeSamplingConfig(for: chatRequest, state: state)
+    let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
     let reasoningEffort = ReasoningEffort.resolve(
         request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort)
@@ -407,7 +465,7 @@ func prepareStreaming(
         tokenizer: state.tokenizer,
         additionalEosTokenIds: state.config.additionalEosTokenIds
     )
-    try requireSchemaSupport(chatRequest, state: state)
+    try requireSchemaSupport(outputSchema, forTools: toolCallMode.forcedSchema != nil, state: state)
     let input: Input = .tokens(promptTokens)
 
     guard promptTokens.count < state.config.maxContextLength else {
@@ -432,7 +490,8 @@ func prepareStreaming(
             stopSequences: stopSequences, recordTokenIds: chatRequest.returnTokenIds == true),
         requestMaxTokens: requestMaxTokens, prefixReuseTokens: prefixReused,
         promptOpensReasoning: ThinkTagParser.promptOpensReasoning(
-            promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat))
+            promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat),
+        toolCallMode: toolCallMode, outputSchema: outputSchema)
 }
 
 /// Token stream and start time of a streaming decode. On the batched lane the request is already in
@@ -454,6 +513,10 @@ func startStreamingDecode(
         return try await startDecode(prepared: prepared, chatRequest: chatRequest, state: state)
     } catch InferenceRuntimeError.unsupportedDecoderOption(let reason) {
         throw ServerError.badRequest(reason)
+    } catch XGrammarError.schemaCompilationFailed(let reason) {
+        // The schema comes from the client (response_format, or a forced call's tool parameters), so a
+        // schema that does not compile is a bad request.
+        throw ServerError.badRequest("the reply's JSON schema does not compile: \(reason)")
     }
 }
 
@@ -470,9 +533,10 @@ private func startDecode(
     }
 
     let strategy: any DecodingStrategy
-    let schema = chatRequest.responseFormat?.extractedSchema
+    let schema = prepared.outputSchema
     if let schema {
-        CLILogger.log("[\(prepared.requestID)] constrained generation (json_schema)", component: "Server")
+        let source = prepared.toolCallMode.forcedSchema != nil ? "tool_choice" : "json_schema"
+        CLILogger.log("[\(prepared.requestID)] constrained generation (\(source))", component: "Server")
         strategy = jsonSchemaStrategy(schema, state: state)
     } else {
         strategy = VanillaDecodingStrategy()
@@ -502,14 +566,16 @@ func runStreamingLoop(
 
     var thinkParser = ThinkTagParser(
         format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning,
-        exitMarker: state.reasoningExitMarker(for: chatRequest))
-    var toolParser = state.makeToolCallParser(for: chatRequest)
+        exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode))
+    var toolParser = state.makeToolCallParser(in: prepared.toolCallMode)
     var tokenCount = 0
     var hasToolCalls = false
     var toolCallIndex = 0
     var toolCallNames: [String] = []
     var promptSeconds: Double = 0
     let isRaw = chatRequest.raw == true
+    let isForced = prepared.toolCallMode.forcedSchema != nil
+    var forcedText = ""
 
     // Process tool parser events: emit text as content, tool calls as deltas
     func emitToolEvents(_ events: [ToolCallParser.Event]) async throws {
@@ -518,6 +584,12 @@ func runStreamingLoop(
             case .text(let t) where !t.isEmpty:
                 try await emit(.init(role: nil, content: t))
             case .toolCall(let id, let name, let argsJSON):
+                guard prepared.toolCallMode.allowsParallelCalls || toolCallIndex == 0 else {
+                    CLILogger.log(
+                        "[\(prepared.requestID)] parallel_tool_calls false: dropped tool call \(name)",
+                        component: "Server")
+                    continue
+                }
                 hasToolCalls = true
                 toolCallNames.append(name)
                 let tcDelta = ToolCallDelta(
@@ -550,6 +622,8 @@ func runStreamingLoop(
         tokenCount += 1
         if isRaw {
             try await emit(.init(role: nil, content: result.text))
+        } else if isForced {
+            forcedText += result.text
         } else {
             for event in thinkParser.consume(result.text) {
                 switch event {
@@ -564,7 +638,12 @@ func runStreamingLoop(
         }
     }
 
-    if !isRaw {
+    if isForced {
+        // The whole reply is the JSON of one call or of an array of them: no content until it is complete,
+        // and the text itself when it is not a call (cut off by max_tokens).
+        let calls = ToolCallParser.parseJSONToolCalls(from: forcedText)
+        try await emitToolEvents(calls.isEmpty ? [.text(forcedText)] : calls)
+    } else if !isRaw {
         for event in thinkParser.flush() {
             switch event {
             case .text(let delta):
@@ -685,6 +764,20 @@ private func handleStreamingRequest(
 }
 
 // MARK: - Helpers
+
+/// The JSON schema a chat request's reply is constrained to: a forced tool call's, else
+/// `response_format`'s; nil when the reply is free.
+func replySchema(_ chatRequest: ChatCompletionRequest, toolCallMode: ToolCallMode) -> String? {
+    toolCallMode.forcedSchema ?? chatRequest.responseFormat?.extractedSchema
+}
+
+/// A 400 `invalid_request_error` response with `message`.
+func badRequestResponse(_ message: String) throws -> Response {
+    let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: nil))
+    return Response(
+        status: .badRequest, headers: [.contentType: "application/json"],
+        body: .init(byteBuffer: ByteBuffer(data: try JSONEncoder().encode(err))))
+}
 
 /// A chat request's prompt tokens and the images in them.
 struct ChatPrompt {
@@ -963,12 +1056,13 @@ func jsonSchemaStrategy(_ schema: String, state: ServerState) -> any DecodingStr
 /// Throws a 400 for a `json_schema` the engine can't serve: one that neither returns logits nor masks
 /// them on the GPU. Checked before any generation, so a streaming request is refused before its
 /// response starts rather than after.
-func requireSchemaSupport(_ chatRequest: ChatCompletionRequest, state: ServerState) throws {
-    guard chatRequest.responseFormat?.extractedSchema != nil,
+func requireSchemaSupport(_ schema: String?, forTools: Bool, state: ServerState) throws {
+    guard schema != nil,
         !state.engineForRequest(lane: .fallbackBatchOne).supportsGuidedGeneration
     else { return }
+    let source = forTools ? #"tool_choice "required" or a named function"# : "response_format json_schema"
     throw ServerError.badRequest(
-        "response_format json_schema needs an engine that returns logits or masks them on the GPU, and this "
+        "\(source) needs an engine that returns logits or masks them on the GPU, and this "
             + "server's does neither; serve the model with --variant coreai-sequential for guided generation")
 }
 
@@ -1005,10 +1099,14 @@ func buildStopSequences(
 
 /// Builds the sampling configuration from a chat request, validating the additive-penalty and
 /// logit-bias parameters and mapping logit-bias string keys to token ids.
-private func makeSamplingConfig(
-    for chatRequest: ChatCompletionRequest, state: ServerState
+func makeSamplingConfig(
+    for chatRequest: ChatCompletionRequest, toolCallMode: ToolCallMode, state: ServerState
 ) throws -> SamplingConfiguration {
-    let logitBias = try parseLogitBias(chatRequest.logitBias, vocabSize: state.config.vocabSize)
+    var logitBias = try parseLogitBias(chatRequest.logitBias, vocabSize: state.config.vocabSize)
+    if toolCallMode.suppressesToolCallMarker, let marker = state.toolCallOpenMarkerTokenId {
+        // tool_choice "none": the model cannot start a tool call (-100 is OpenAI's ban).
+        logitBias = (logitBias ?? [:]).merging([marker: -100]) { _, ban in ban }
+    }
     return try state.makeSamplingConfig(
         temperature: chatRequest.temperature,
         topP: chatRequest.topP,

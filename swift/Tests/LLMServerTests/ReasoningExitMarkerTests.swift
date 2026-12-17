@@ -98,20 +98,22 @@ struct ReasoningExitMarkerTests {
     func markerFollowsTheRequestsTools() async throws {
         let state = try await Self.state()
         let toolCall = ThinkTagParser.ExitMarker(open: "<tool_call>", close: "</tool_call>", format: .json)
-        #expect(state.reasoningExitMarker(for: try Self.request(tools: Self.bash)) == toolCall)
-        #expect(state.reasoningExitMarker(for: try Self.request(tools: Self.bash, toolChoice: #""auto""#)) == toolCall)
-        #expect(state.reasoningExitMarker(for: try Self.request(tools: nil)) == nil)
+        func mode(_ tools: String?, _ choice: String? = nil) throws -> ToolCallMode {
+            try Self.request(tools: tools, toolChoice: choice).toolCallMode()
+        }
+        #expect(state.reasoningExitMarker(in: try mode(Self.bash)) == toolCall)
+        #expect(state.reasoningExitMarker(in: try mode(Self.bash, #""auto""#)) == toolCall)
+        #expect(state.reasoningExitMarker(in: try mode(nil)) == nil)
         // An empty list offers no tool, as in the library, and `none` asks for no call.
-        #expect(state.reasoningExitMarker(for: try Self.request(tools: "[]")) == nil)
-        #expect(state.reasoningExitMarker(for: try Self.request(tools: Self.bash, toolChoice: #""none""#)) == nil)
+        #expect(state.reasoningExitMarker(in: try mode("[]")) == nil)
+        #expect(state.reasoningExitMarker(in: try mode(Self.bash, #""none""#)) == nil)
         // The marker goes with the parsing, streaming or not.
         let cases: [(tools: String?, choice: String?)] = [
             (Self.bash, nil), ("[]", nil), (nil, nil), (Self.bash, #""none""#),
         ]
         for (tools, choice) in cases {
-            let request = try Self.request(tools: tools, toolChoice: choice)
-            #expect(state.parsesToolCalls(for: request) == (state.reasoningExitMarker(for: request) != nil))
-            #expect((state.makeToolCallParser(for: request) != nil) == state.parsesToolCalls(for: request))
+            let mode = try mode(tools, choice)
+            #expect(state.parsesToolCalls(in: mode) == (state.reasoningExitMarker(in: mode) != nil))
         }
     }
 
