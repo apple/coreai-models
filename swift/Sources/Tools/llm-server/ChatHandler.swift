@@ -270,7 +270,8 @@ func runChatCompletion(
         text: text,
         finishReason: try timedOut
             ? "length" : reportedFinishReason(of: stream, generated: genTokenCount, maxTokens: requestMaxTokens),
-        raw: chatRequest.raw == true, toolCallMode: prepared.toolCallMode, thinkingFormat: state.thinkingFormat,
+        raw: chatRequest.raw == true, toolCallMode: prepared.toolCallMode,
+        hasOutputSchema: prepared.outputSchema != nil, thinkingFormat: state.thinkingFormat,
         promptOpensReasoning: prepared.promptOpensReasoning,
         exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode),
         toolCallParser: state.makeToolCallParser(in: prepared.toolCallMode))
@@ -341,7 +342,7 @@ struct ChatReply {
 /// Splits `text` into content, reasoning and tool calls as `raw` and `toolCallMode` say, and makes
 /// `finishReason` `tool_calls` when there are calls and it was not `length`.
 func chatReply(
-    text: String, finishReason: String, raw: Bool, toolCallMode: ToolCallMode,
+    text: String, finishReason: String, raw: Bool, toolCallMode: ToolCallMode, hasOutputSchema: Bool = false,
     thinkingFormat: ThinkTagParser.Format, promptOpensReasoning: Bool,
     exitMarker: ThinkTagParser.ExitMarker? = nil, toolCallParser: ToolCallParser?
 ) -> ChatReply {
@@ -356,7 +357,10 @@ func chatReply(
             content: nil, reasoningContent: nil, toolCalls: calls,
             finishReason: finishReason == "length" ? "length" : "tool_calls")
     case .noTools, .disabled, .auto:
-        break
+        // A reply constrained to response_format's schema is that JSON, with nothing to split out of it.
+        if hasOutputSchema {
+            return ChatReply(content: text, reasoningContent: nil, toolCalls: nil, finishReason: finishReason)
+        }
     }
 
     // Separate reasoning from text using the streaming parser on the full output
@@ -545,8 +549,13 @@ func prepareStreaming(
 
     let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
-    let reasoningEffort = ReasoningEffort.resolve(
+    let requestedEffort = ReasoningEffort.resolve(
         request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort)
+    let reasoningEffort = promptReasoningEffort(requestedEffort, hasOutputSchema: outputSchema != nil)
+    if let requestedEffort, reasoningEffort != requestedEffort {
+        CLILogger.log(
+            "[\(requestID)] constrained reply: reasoning_effort \(requestedEffort) ignored", component: "Server")
+    }
     let prompt = try await makeChatPrompt(
         chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID)
     let promptTokens = prompt.tokens
@@ -582,6 +591,13 @@ func prepareStreaming(
         promptOpensReasoning: ThinkTagParser.promptOpensReasoning(
             promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat),
         toolCallMode: toolCallMode, outputSchema: outputSchema)
+}
+
+/// The reasoning effort a request's prompt renders with: `requested`, except that a reply constrained to a
+/// schema is JSON from its first token and cannot reason, so its prompt turns thinking off instead of
+/// opening a reasoning block the reply never closes.
+func promptReasoningEffort(_ requested: String?, hasOutputSchema: Bool) -> String? {
+    hasOutputSchema && !ReasoningEffort.disablesThinking(requested) ? ReasoningEffort.none : requested
 }
 
 /// Token stream and start time of a streaming decode. On the batched lane the request is already in
@@ -681,8 +697,9 @@ func runStreamingLoop(
     var toolCallIndex = 0
     var toolCallNames: [String] = []
     var promptSeconds: Double = 0
-    let isRaw = chatRequest.raw == true
     let isForced = prepared.toolCallMode.forcedSchema != nil
+    // A reply constrained to response_format's schema streams as is, like a raw one: it is that JSON.
+    let isRaw = chatRequest.raw == true || (prepared.outputSchema != nil && !isForced)
     var forcedText = ""
     var timedOut = false
 
