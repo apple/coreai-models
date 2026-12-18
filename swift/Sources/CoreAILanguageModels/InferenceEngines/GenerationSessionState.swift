@@ -65,7 +65,7 @@ package final class NDArraySessionStore: SessionStateStore {
 /// sessions from another isolation domain, revisit its concurrency story then rather
 /// than reaching for `@unchecked` now.
 ///
-/// It is a reference type on purpose: `processedTokenCount` and `history` are mutated
+/// It is a reference type on purpose: its `SessionCursor` fields are mutated
 /// by the generation `Iterator` and observed by the engine's `generate()` shim across
 /// calls. A value type would give the iterator its own copy and break prefix reuse.
 package final class GenerationSessionState: IdempotentSession {

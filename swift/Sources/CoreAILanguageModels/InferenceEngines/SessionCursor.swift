@@ -12,10 +12,13 @@
 package final class SessionCursor {
     /// Tokens processed so far (incremental-inference cursor).
     var processedTokenCount: Int = 0
+
     /// Token history backing implicit prefix caching.
     var history = TokenHistory()
+
     /// This session's in-flight generation. A new generation cancels only this session's previous one.
     let tokenBox = GenerationTokenBox()
+
     /// Prefix-cache hit count of this session's last generation.
     var lastPrefixHitCount: Int = 0
 }
