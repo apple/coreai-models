@@ -591,3 +591,11 @@ class TestQwen3iOSForCausalLM(ForCausalLMTestBase):
     _toy_model_id = "yujiepan/qwen3-tiny-random"
     _model_class = Qwen3ForCausalLMForiOS
     _test_kv_cache = False
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_ne_qwen3_config()
+    config.rope_scaling = {"rope_type": "yarn", "factor": 4.0}
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        Qwen3ForCausalLMForiOS(config, model_device="cpu")
