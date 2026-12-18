@@ -117,6 +117,23 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
+    @Test("Roles match in any case: System and DEVELOPER render as system")
+    func rolesIgnoreCase() async throws {
+        let request = #"""
+            {"model": "m", "messages": [
+               {"role": "System", "content": "Be terse."},
+               {"role": "DEVELOPER", "content": "Use lists."},
+               {"role": "User", "content": "Hi"}]}
+            """#
+        #expect(
+            try await render(request) == """
+                [system]Be terse.
+                [system]Use lists.
+                [user]Hi
+
+                """)
+    }
+
     @Test("A message with an unknown role is a bad request")
     func unknownRoleRefused() async throws {
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: ImageInputTests.textTemplate)
