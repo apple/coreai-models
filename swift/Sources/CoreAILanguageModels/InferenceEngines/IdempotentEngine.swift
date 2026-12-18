@@ -55,7 +55,7 @@ package protocol IdempotentEngine: InferenceEngine {
     func makeSessionState() throws -> Session
 
     /// Generate over the given session: resolve any reusable prefix from the
-    /// session's `history`, run the model, and advance the session's cursor and
+    /// session cursor's `history`, run the model, and advance the session's cursor and
     /// history as generation proceeds. Returns the output sequence, which yields
     /// each generated token and, when `inferenceOptions` requests it, its logits.
     func generate(

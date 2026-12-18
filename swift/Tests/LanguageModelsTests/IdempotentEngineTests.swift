@@ -457,10 +457,27 @@ private enum ParityFixture {
 enum OnDeviceEngineTests {}
 
 extension OnDeviceEngineTests {
-    @Suite("Idempotent engine parity (Phase 2, on-device)")
-    struct IdempotentEngineParityTests {
-        /// Builds a sequential (idempotent) engine from the fixture asset.
-        private func makeSequentialEngine() async throws -> CoreAISequentialEngine {
+    /// The idempotent engines the parity suite runs. A new conformer adds a case; the exhaustive switches below
+    /// then refuse to compile until it says how to build its engine and what it expects.
+    enum EngineKind: String, CaseIterable, CustomTestStringConvertible {
+        case sequential
+
+        var testDescription: String { rawValue }
+
+        var hasFixture: Bool {
+            switch self {
+            case .sequential: ParityFixture.isAvailable
+            }
+        }
+
+        func makeEngine() async throws -> any IdempotentEngine {
+            switch self {
+            case .sequential: try await Self.makeSequential()
+            }
+        }
+
+        /// Builds the sequential engine from the fixture; `makeEngine()` and the reset tests share it.
+        fileprivate static func makeSequential() async throws -> CoreAISequentialEngine {
             let configData = try Data(contentsOf: URL(fileURLWithPath: ParityFixture.configPath!))
             let modelURL = URL(fileURLWithPath: ParityFixture.modelPath!)
             let engine = try await EngineFactory.createEngine(
@@ -468,84 +485,67 @@ extension OnDeviceEngineTests {
                 modelURL: modelURL,
                 options: EngineOptions(variant: "coreai-sequential")
             )
-            let sequential = try #require(
+            return try #require(
                 engine as? CoreAISequentialEngine,
                 "Fixture must resolve to CoreAISequentialEngine")
-            return sequential
         }
 
-        private func collect(_ sequence: CoreAISequentialEngine.GenerationSequence) async throws -> [Int32] {
-            var tokens: [Int32] = []
-            for try await output in sequence {
-                tokens.append(output.tokenId)
-            }
-            return tokens
+        /// Kinds whose fixture is set; the parameterized tests run only these.
+        static var withFixtures: [EngineKind] { allCases.filter(\.hasFixture) }
+    }
+
+    /// Expected prefix hit count after a divergent follow-up that shares `shared` tokens.
+    static func expectedDivergenceHitCount(_ kind: EngineKind, recurrent: Bool, shared: Int) -> Int {
+        switch kind {
+        case .sequential: recurrent ? 0 : shared
+        }
+    }
+}
+
+/// Token IDs of a generation, in order.
+private func collectTokens<S: AsyncSequence>(_ sequence: S) async throws -> [Int32]
+where S.Element == InferenceOutput {
+    var tokens: [Int32] = []
+    for try await output in sequence {
+        tokens.append(output.tokenId)
+    }
+    return tokens
+}
+
+extension OnDeviceEngineTests {
+    @Suite("Idempotent engine parity (Phase 2, on-device)")
+    struct IdempotentEngineParityTests {
+        /// The sequential engine, for the Sequential-only reset contract.
+        private func makeSequentialEngine() async throws -> CoreAISequentialEngine {
+            try await EngineKind.makeSequential()
         }
 
-        @Test("idempotent generate(with:sessionState:) matches the engine-owned shim bit-for-bit")
-        func idempotentMatchesShim() async throws {
-            let engine = try await makeSequentialEngine()
-            let options = InferenceOptions(maxTokens: ParityFixture.halfTokens)
-
-            // Engine-owned shim path (pre-refactor behavior).
-            let shimTokens = try await collect(
-                engine.generate(
-                    with: ParityFixture.prompt,
-                    samplingConfiguration: .greedy,
-                    inferenceOptions: options))
-
-            // Idempotent path over a caller-owned, freshly minted session.
-            let session = try engine.makeSessionState()
-            let idempotentTokens = try await collect(
-                engine.generate(
-                    with: ParityFixture.prompt,
-                    sessionState: session,
-                    samplingConfiguration: .greedy,
-                    inferenceOptions: options))
-
-            #expect(idempotentTokens == shimTokens)
-            #expect(!idempotentTokens.isEmpty)
+        @Test(
+            "the default generate(with:) matches a fresh session, bit-for-bit",
+            arguments: EngineKind.withFixtures)
+        func sessionMatchesDefault(kind: EngineKind) async throws {
+            try await checkSessionMatchesDefault(try await kind.makeEngine())
         }
 
-        @Test("snapshot → restore → continue equals an uninterrupted run")
-        func snapshotRestoreContinueEqualsUninterrupted() async throws {
-            let engine = try await makeSequentialEngine()
-            let n = ParityFixture.halfTokens
+        @Test(
+            "snapshot → restore → continue equals an uninterrupted run",
+            arguments: EngineKind.withFixtures)
+        func snapshotRestoreContinue(kind: EngineKind) async throws {
+            try await checkSnapshotRestoreContinue(try await kind.makeEngine())
+        }
 
-            // Uninterrupted reference: one session generates 2N tokens straight through.
-            let referenceSession = try engine.makeSessionState()
-            let reference = try await collect(
-                engine.generate(
-                    with: ParityFixture.prompt,
-                    sessionState: referenceSession,
-                    samplingConfiguration: .greedy,
-                    inferenceOptions: InferenceOptions(maxTokens: 2 * n)))
-            #expect(reference.count == 2 * n)
+        @Test(
+            "divergent follow-up matches a fresh session",
+            arguments: EngineKind.withFixtures)
+        func divergentFollowUpMatchesFresh(kind: EngineKind) async throws {
+            try await checkDivergentFollowUp(try await kind.makeEngine(), kind: kind)
+        }
 
-            // Interrupted: generate the first N, then "restore" by replaying the exact
-            // prefix (prompt + firstHalf) against the same session — implicit prefix
-            // caching rewinds the KV to the checkpoint — and continue for N more.
-            let session = try engine.makeSessionState()
-            let firstHalf = try await collect(
-                engine.generate(
-                    with: ParityFixture.prompt,
-                    sessionState: session,
-                    samplingConfiguration: .greedy,
-                    inferenceOptions: InferenceOptions(maxTokens: n)))
-            #expect(firstHalf == Array(reference.prefix(n)))
-
-            let continuationInput = ParityFixture.prompt + firstHalf
-            let secondHalf = try await collect(
-                engine.generate(
-                    with: continuationInput,
-                    sessionState: session,
-                    samplingConfiguration: .greedy,
-                    inferenceOptions: InferenceOptions(maxTokens: n)))
-
-            // Prefix reuse must have kicked in on the continue (at least the prompt).
-            #expect(engine.lastPrefixHitCount >= ParityFixture.prompt.count)
-
-            #expect(firstHalf + secondHalf == reference)
+        @Test(
+            "two sessions on one engine do not interfere",
+            arguments: EngineKind.withFixtures)
+        func sessionsDoNotInterfere(kind: EngineKind) async throws {
+            try await checkSessionsDoNotInterfere(try await kind.makeEngine())
         }
 
         /// `reset(to:)` contract. Gated with the rest of the parity suite because it
@@ -557,7 +557,7 @@ extension OnDeviceEngineTests {
             let engine = try await makeSequentialEngine()
 
             // Advance the session so the cursor is non-zero.
-            _ = try await collect(
+            _ = try await collectTokens(
                 engine.generate(
                     with: ParityFixture.prompt,
                     samplingConfiguration: .greedy,
@@ -581,14 +581,81 @@ extension OnDeviceEngineTests {
             }
         }
 
-        @Test("divergent follow-up matches a fresh session")
-        func divergentFollowUpMatchesFreshSession() async throws {
-            let engine = try await makeSequentialEngine()
+        private func checkSessionMatchesDefault<E: IdempotentEngine>(_ engine: E) async throws {
+            let options = InferenceOptions(maxTokens: ParityFixture.halfTokens)
+
+            // Default path: the engine-owned session behind the plain `generate(with:)` shim.
+            let defaultTokens = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt,
+                    samplingConfiguration: .greedy,
+                    inferenceOptions: options))
+
+            // Explicit path over a caller-owned, freshly minted session.
+            let session = try engine.makeSessionState()
+            let sessionTokens = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt,
+                    sessionState: session,
+                    samplingConfiguration: .greedy,
+                    inferenceOptions: options))
+
+            #expect(sessionTokens == defaultTokens)
+            #expect(!sessionTokens.isEmpty)
+        }
+
+        private func checkSnapshotRestoreContinue<E: IdempotentEngine>(_ engine: E) async throws {
+            let n = ParityFixture.halfTokens
+
+            // Uninterrupted reference: one session generates 2N tokens straight through.
+            let referenceSession = try engine.makeSessionState()
+            let reference = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt,
+                    sessionState: referenceSession,
+                    samplingConfiguration: .greedy,
+                    inferenceOptions: InferenceOptions(maxTokens: 2 * n)))
+            #expect(reference.count == 2 * n)
+
+            // Interrupted: generate the first N, then "restore" by replaying the exact
+            // prefix (prompt + firstHalf) against the same session — implicit prefix
+            // caching rewinds the KV to the checkpoint — and continue for N more.
+            let session = try engine.makeSessionState()
+            let firstHalf = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt,
+                    sessionState: session,
+                    samplingConfiguration: .greedy,
+                    inferenceOptions: InferenceOptions(maxTokens: n)))
+            #expect(firstHalf == Array(reference.prefix(n)))
+
+            let continuationInput = ParityFixture.prompt + firstHalf
+            let secondHalf = try await collectTokens(
+                engine.generate(
+                    with: continuationInput,
+                    sessionState: session,
+                    samplingConfiguration: .greedy,
+                    inferenceOptions: InferenceOptions(maxTokens: n)))
+
+            // Prefix reuse must have kicked in on the continue (at least the prompt).
+            // A recurrent (hybrid) session replays on a pure extension and reports 0 hits.
+            if session.store.hasNonTruncatableStates {
+                #expect(session.cursor.lastPrefixHitCount == 0)
+                #expect(engine.lastPrefixHitCount == 0)
+            } else {
+                #expect(session.cursor.lastPrefixHitCount >= ParityFixture.prompt.count)
+                #expect(engine.lastPrefixHitCount >= ParityFixture.prompt.count)
+            }
+
+            #expect(firstHalf + secondHalf == reference)
+        }
+
+        private func checkDivergentFollowUp<E: IdempotentEngine>(_ engine: E, kind: EngineKind) async throws {
             let options = InferenceOptions(maxTokens: ParityFixture.halfTokens)
 
             // Warm a session on `prompt` + `halfTokens` generated tokens.
             let reusedSession = try engine.makeSessionState()
-            _ = try await collect(
+            _ = try await collectTokens(
                 engine.generate(
                     with: ParityFixture.prompt,
                     sessionState: reusedSession,
@@ -600,20 +667,21 @@ extension OnDeviceEngineTests {
             let sharedCount = ParityFixture.prompt.count / 2
             let divergentPrompt = Array(ParityFixture.prompt.prefix(sharedCount)) + [8, 7, 6, 5]
 
-            let reusedTokens = try await collect(
+            let reusedTokens = try await collectTokens(
                 engine.generate(
                     with: divergentPrompt,
                     sessionState: reusedSession,
                     samplingConfiguration: .greedy,
                     inferenceOptions: options))
 
-            let expectedHitCount = engine.hasRecurrentState ? 0 : sharedCount
-            #expect(reusedSession.lastPrefixHitCount == expectedHitCount)
+            let expectedHitCount = OnDeviceEngineTests.expectedDivergenceHitCount(
+                kind, recurrent: reusedSession.store.hasNonTruncatableStates, shared: sharedCount)
+            #expect(reusedSession.cursor.lastPrefixHitCount == expectedHitCount)
             #expect(engine.lastPrefixHitCount == expectedHitCount)
 
             // Compare against a freshly minted session with no cached history.
             let freshSession = try engine.makeSessionState()
-            let freshTokens = try await collect(
+            let freshTokens = try await collectTokens(
                 engine.generate(
                     with: divergentPrompt,
                     sessionState: freshSession,
@@ -621,6 +689,50 @@ extension OnDeviceEngineTests {
                     inferenceOptions: options))
 
             #expect(reusedTokens == freshTokens)
+        }
+
+        private func checkSessionsDoNotInterfere<E: IdempotentEngine>(_ engine: E) async throws {
+            let n = ParityFixture.halfTokens
+            let options = InferenceOptions(maxTokens: n)
+            let otherPrompt: [Int32] = [8, 7, 6, 5, 4, 3, 2, 1]
+
+            // Session A takes turn one, session B runs in between, then A takes turn two.
+            let a = try engine.makeSessionState()
+            let aTurnOne = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt, sessionState: a,
+                    samplingConfiguration: .greedy, inferenceOptions: options))
+
+            let b = try engine.makeSessionState()
+            _ = try await collectTokens(
+                engine.generate(
+                    with: otherPrompt, sessionState: b,
+                    samplingConfiguration: .greedy, inferenceOptions: options))
+
+            let aTurnTwo = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt + aTurnOne, sessionState: a,
+                    samplingConfiguration: .greedy, inferenceOptions: options))
+            // A recurrent session reports 0 hits on a pure extension, so its count cannot show shared history; the output checks below cover that.
+            if a.store.hasNonTruncatableStates {
+                #expect(a.cursor.lastPrefixHitCount == 0)
+            } else {
+                #expect(a.cursor.lastPrefixHitCount >= ParityFixture.prompt.count)
+            }
+
+            // Reference: one fresh session runs A's two turns with nothing in between.
+            let reference = try engine.makeSessionState()
+            let referenceTurnOne = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt, sessionState: reference,
+                    samplingConfiguration: .greedy, inferenceOptions: options))
+            let referenceTurnTwo = try await collectTokens(
+                engine.generate(
+                    with: ParityFixture.prompt + referenceTurnOne, sessionState: reference,
+                    samplingConfiguration: .greedy, inferenceOptions: options))
+
+            #expect(aTurnOne == referenceTurnOne)
+            #expect(aTurnTwo == referenceTurnTwo)
         }
     }
 }
