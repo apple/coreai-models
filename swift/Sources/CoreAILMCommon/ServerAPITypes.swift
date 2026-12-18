@@ -235,6 +235,9 @@ public enum JSONValue: Codable, Sendable {
 // MARK: - Chat Message
 
 public struct ChatMessage: Decodable, Sendable {
+    /// The roles a chat request may use; the server refuses any other.
+    public static let roles: Set<String> = ["system", "developer", "user", "assistant", "tool"]
+
     public let role: String
     public let content: MessageContent
     public let toolCalls: [ToolCall]?
@@ -246,6 +249,9 @@ public struct ChatMessage: Decodable, Sendable {
         case toolCalls = "tool_calls"
         case toolCallId = "tool_call_id"
     }
+
+    /// The role a chat template sees: `developer`, the newer name for `system`, renders as `system`.
+    public var templateRole: String { role == "developer" ? "system" : role }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)

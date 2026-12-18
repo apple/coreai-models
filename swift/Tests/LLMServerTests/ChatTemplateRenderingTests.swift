@@ -28,13 +28,14 @@ struct ChatTemplateRenderingTests {
         """
 
     /// The prompt llm-server sends for `requestJSON`, as text.
-    private func render(_ requestJSON: String) async throws -> String {
+    private func render(_ requestJSON: String, reasoningEffort: String? = nil) async throws -> String {
         let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(requestJSON.utf8))
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: Self.template)
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = tokenizeMessages(
-            request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: nil)
+            request.messages, tools: request.tools, reasoningEffort: reasoningEffort, tokenizer: tokenizer,
+            toolCallDetection: nil)
         return tokenizer.decode(tokens: tokens)
     }
 
@@ -88,5 +89,51 @@ struct ChatTemplateRenderingTests {
             request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
         // swift-jinja 3 prints a boolean as Python Jinja does.
         #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=False")
+    }
+
+    private static let developerRequest = #"""
+        {"model": "m", "messages": [
+           {"role": "developer", "content": "Be terse."},
+           {"role": "user", "content": "Hi"}]}
+        """#
+
+    @Test("A developer message renders as a system message")
+    func developerRendersAsSystem() async throws {
+        #expect(
+            try await render(Self.developerRequest) == """
+                [system]Be terse.
+                [user]Hi
+
+                """)
+    }
+
+    @Test("Reasoning effort none leaves a developer message as sent, with no extra system message")
+    func developerWithReasoningEffortNone() async throws {
+        #expect(
+            try await render(Self.developerRequest, reasoningEffort: "none") == """
+                [system]Be terse.
+                [user]Hi
+
+                """)
+    }
+
+    @Test("A message with an unknown role is a bad request")
+    func unknownRoleRefused() async throws {
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: ImageInputTests.textTemplate)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"messages":[{"role":"function","content":"x"},{"role":"user","content":"hi"}]}"#.utf8))
+        let error = await #expect(throws: ServerError.self) {
+            _ = try await prepareStreaming(chatRequest: request, state: state)
+        }
+        #expect(error?.isBadRequest == true)
+        #expect(error?.localizedDescription.contains("'function'") == true)
     }
 }

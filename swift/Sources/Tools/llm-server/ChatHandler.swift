@@ -543,6 +543,11 @@ func prepareStreaming(
     if !streaming, chatRequest.includeUsage != nil {
         throw ServerError.badRequest("stream_options is only allowed when stream is true")
     }
+    if let message = chatRequest.messages.first(where: { !ChatMessage.roles.contains($0.role) }) {
+        throw ServerError.badRequest(
+            "unsupported message role '\(message.role)'; expected one of: "
+                + ChatMessage.roles.sorted().joined(separator: ", "))
+    }
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -1058,12 +1063,13 @@ func tokenizeMessages(
     // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent.
     var templateMessages: [[String: any Sendable]] = []
     for msg in messages {
-        var dict: [String: any Sendable] = ["role": msg.role]
+        let role = msg.templateRole
+        var dict: [String: any Sendable] = ["role": role]
 
-        if msg.role == "tool" {
+        if role == "tool" {
             dict["content"] = render(msg.content)
             if let id = msg.toolCallId { dict["tool_call_id"] = id }
-        } else if msg.role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
+        } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
             dict["tool_calls"] = calls.map { call in
                 TemplateValues.toolCall(id: call.id, name: call.function.name, arguments: call.function.arguments)
             }
