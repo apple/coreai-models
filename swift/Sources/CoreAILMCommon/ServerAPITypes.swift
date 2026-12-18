@@ -38,9 +38,13 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// Return the prompt's token IDs and each choice's generated token IDs (vLLM's field). Off by
     /// default, and then the response has neither and generation records nothing.
     public let returnTokenIds: Bool?
+    /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
+    /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
+    public let includeUsage: Bool?
 
     enum CodingKeys: String, CodingKey {
         case model, messages, temperature, stream, stop, tools, raw, seed
+        case streamOptions = "stream_options"
         case maxTokens = "max_tokens"
         case maxCompletionTokens = "max_completion_tokens"
         case topP = "top_p"
@@ -53,6 +57,10 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
         case returnTokenIds = "return_token_ids"
+    }
+
+    enum StreamOptionsKeys: String, CodingKey {
+        case includeUsage = "include_usage"
     }
 
     public init(from decoder: Decoder) throws {
@@ -76,6 +84,12 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
         returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
+        if container.contains(.streamOptions) {
+            let options = try container.nestedContainer(keyedBy: StreamOptionsKeys.self, forKey: .streamOptions)
+            includeUsage = try options.decodeIfPresent(Bool.self, forKey: .includeUsage) ?? false
+        } else {
+            includeUsage = nil
+        }
 
         if let arr = try? container.decode([String].self, forKey: .stop) {
             stop = arr
@@ -419,12 +433,16 @@ public struct ChatCompletionChunk: Encodable, Sendable {
     public let systemFingerprint: String?
     /// The prompt's token IDs, on the first chunk of a request with `return_token_ids`.
     public let promptTokenIds: [Int32]?
+    /// The request's usage, on the last chunk of a stream with `stream_options.include_usage`; left out
+    /// otherwise.
+    public let usage: ChatCompletionResponse.Usage?
 
     public init(
         id: String, object: String = "chat.completion.chunk",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [ChunkChoice],
-        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil,
+        usage: ChatCompletionResponse.Usage? = nil
     ) {
         self.id = id
         self.object = object
@@ -433,12 +451,14 @@ public struct ChatCompletionChunk: Encodable, Sendable {
         self.choices = choices
         self.systemFingerprint = systemFingerprint
         self.promptTokenIds = promptTokenIds
+        self.usage = usage
     }
 
     enum CodingKeys: String, CodingKey {
         case id, object, created, model, choices
         case systemFingerprint = "system_fingerprint"
         case promptTokenIds = "prompt_token_ids"
+        case usage
     }
 
     public struct ChunkChoice: Encodable, Sendable {

@@ -323,4 +323,21 @@ struct ServerAPITypesTests {
         #expect(ready.cache.usedTokens == 0)
         #expect(ready.toolCalling == true)
     }
+
+    @Test("stream_options decodes into includeUsage, and a value that is not an object is refused")
+    func streamOptionsDecode() throws {
+        let on = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"messages":[],"stream":true,"stream_options":{"include_usage":true}}"#.utf8))
+        #expect(on.includeUsage == true)
+        let empty = try JSONDecoder().decode(
+            ChatCompletionRequest.self, from: Data(#"{"messages":[],"stream":true,"stream_options":{}}"#.utf8))
+        #expect(empty.includeUsage == false)
+        let absent = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(#"{"messages":[]}"#.utf8))
+        #expect(absent.includeUsage == nil)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(
+                ChatCompletionRequest.self, from: Data(#"{"messages":[],"stream_options":true}"#.utf8))
+        }
+    }
 }
