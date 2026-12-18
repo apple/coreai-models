@@ -224,7 +224,8 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         self.session = GenerationSessionState(
             kvCache: stateHandlers.kvCache,
             additionalStates: stateHandlers.additionalStates,
-            hasNonTruncatableStates: stateHandlers.hasNonTruncatableStates
+            hasNonTruncatableStates: stateHandlers.hasNonTruncatableStates,
+            ringCapacity: stateHandlers.slidingRingCapacity
         )
 
         // Load the prefill graph first: the input layout plans prefill on it only if it is loaded.
@@ -1091,12 +1092,11 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         let resetSpan = InstrumentsProfiler.beginReset(engine: "CoreAIClean")
         if tokenIndex == 0 {
             sessionState.processedTokenCount = 0
-            sessionState.history.clear()
-            sessionState.kvCache.reset()
-            sessionState.additionalStates?.reset()
+            sessionState.cursor.history.clear()
+            sessionState.store.reset()
         } else {
             sessionState.processedTokenCount = tokenIndex
-            sessionState.history.truncate(to: tokenIndex)
+            sessionState.cursor.history.truncate(to: tokenIndex)
         }
         resetSpan.end()
     }
@@ -1139,7 +1139,8 @@ extension CoreAISequentialEngine {
         let session = GenerationSessionState(
             kvCache: stateHandlers.kvCache,
             additionalStates: stateHandlers.additionalStates,
-            hasNonTruncatableStates: stateHandlers.hasNonTruncatableStates)
+            hasNonTruncatableStates: stateHandlers.hasNonTruncatableStates,
+            ringCapacity: stateHandlers.slidingRingCapacity)
         session.inputHandler = try makeInputHandler()
         return session
     }
@@ -1186,12 +1187,12 @@ extension CoreAISequentialEngine {
         // Implicit prefix caching against the session history. A fresh session reports a hit count of 0.
         let plan = try Self.generationResetPlan(
             tokens: input,
-            commonPrefix: sessionState.history.resolve(input: input).commonPrefix,
+            commonPrefix: sessionState.cursor.history.resolve(input: input).commonPrefix,
             isMultimodal: embeddedInput != nil,
             embeddedTokenCount: embeddedInput?.tokenCount,
             imageTokenId: visionConfig?.imageTokenId,
-            historyCount: sessionState.history.count,
-            historyTokens: sessionState.history.tokens,
+            historyCount: sessionState.cursor.history.count,
+            historyTokens: sessionState.cursor.history.tokens,
             processedTokenCount: sessionState.processedTokenCount,
             hasNonTruncatableStates: sessionState.hasNonTruncatableStates,
             ringCapacity: slidingRingCapacity)
@@ -1478,7 +1479,7 @@ extension CoreAISequentialEngine.GenerationSequence {
 
                 // Update history with newly processed tokens
                 let processedSlice = inputTokens[oldProcessedCount..<sessionState.processedTokenCount]
-                sessionState.history.append(contentsOf: processedSlice)
+                sessionState.cursor.history.append(contentsOf: processedSlice)
                 return logitBuffer
             }
         }
@@ -1523,7 +1524,7 @@ extension CoreAISequentialEngine.GenerationSequence {
             }
             batchedLogitsBuffer = buffer
 
-            sessionState.history.append(contentsOf: newTokens)
+            sessionState.cursor.history.append(contentsOf: newTokens)
 
             // Yield first result
             let logits = buffer[loop.step]
