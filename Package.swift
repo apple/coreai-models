@@ -438,7 +438,7 @@ let package = Package(
             ],
             path: "swift/Tests/EmbeddingsTests",
             resources: [
-                .copy("Resources/Bundles"),
+                .copy("Resources/Bundles")
             ]
         ),
         .testTarget(
