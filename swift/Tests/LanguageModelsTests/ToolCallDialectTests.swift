@@ -136,6 +136,20 @@ struct ToolCallDialectTests {
         #expect(call?.args == #"{"count":5,"enabled":true,"ratio":1.5,"tags":["a","b"]}"#)
     }
 
+    // A decimal too large for Double used to coerce to infinity, and serializing it raised an
+    // uncaught NSException that ended the process. It must stay a string instead.
+    @Test("XML function param out of Double range stays a string")
+    func xmlFunctionParamOutOfRangeStaysString() {
+        let input =
+            "<tool_call><function=configure>"
+            + "<parameter=big>1.5e400</parameter>"
+            + "<parameter=ratio>1.5</parameter>"
+            + "</function></tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(call?.name == "configure")
+        #expect(call?.args == #"{"big":"1.5e400","ratio":1.5}"#)
+    }
+
     // JSON-first routing: a JSON call whose argument text contains `<function=` must parse as
     // JSON, not be misrouted to the XML fallback.
     @Test("JSON call with <function= in arg text parses as JSON (not misrouted)")

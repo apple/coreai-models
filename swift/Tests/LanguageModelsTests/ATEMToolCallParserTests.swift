@@ -97,6 +97,22 @@ struct ATEMToolCallParserTests {
         #expect(args["verbose"] as? Bool == false)
     }
 
+    @Test("Value out of Double range stays a string")
+    func valueOutOfRangeStaysString() {
+        var parser = makeParser()
+        let input = """
+            <atem:function_calls>
+            <atem:invoke name="configure">
+            <atem:parameter name="big">-9.9e999</atem:parameter>
+            </atem:invoke>
+            </atem:function_calls>
+            """
+        let events = parser.consume(input) + parser.flush()
+        let calls = extractToolCalls(events)
+        #expect(calls.count == 1)
+        #expect(parseJSON(calls[0].argsJSON)["big"] as? String == "-9.9e999")
+    }
+
     @Test("No parameters yields empty args")
     func noParameters() {
         var parser = makeParser()

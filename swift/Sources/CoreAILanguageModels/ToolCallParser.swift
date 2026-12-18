@@ -199,7 +199,9 @@ public struct ToolCallParser: Sendable {
         if trimmed == "true" { return true }
         if trimmed == "false" { return false }
         if let intVal = Int(trimmed) { return intVal }
-        if let doubleVal = Double(trimmed), trimmed.contains(".") { return doubleVal }
+        // A value too large for Double parses as infinity, which JSONSerialization rejects
+        // by raising an Objective-C exception that `try?` can't catch. Keep it a string.
+        if let doubleVal = Double(trimmed), doubleVal.isFinite, trimmed.contains(".") { return doubleVal }
         return trimmed
     }
 
