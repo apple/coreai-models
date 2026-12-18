@@ -31,6 +31,8 @@ dependencies = [
     "coreai-torch==0.4.3",
     "coreai-opt[flash-kmeans]==0.5.0",
     "torch==2.9.0",
+    "torchvision==0.24.0",
+    "einops>=0.8,<1.0",
     "torchao<0.18.0",
     "setuptools>=42",
     "numpy>=2.2,<3.0",
