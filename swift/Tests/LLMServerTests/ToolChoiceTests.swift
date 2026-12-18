@@ -12,29 +12,6 @@ import Tokenizers
 
 @testable import llm_server
 
-/// A finished stream of `pieces`, one result per piece, that ended on end-of-sequence.
-private struct ScriptedStream: AsyncSequence, DecodeOutcomeReporting {
-    typealias Element = GenerationResult
-    typealias Failure = Error
-    let pieces: [String]
-
-    var stopReason: StopReason? { .eos }
-    var tokensGenerated: Int { pieces.count + 1 }
-    func generatedTokenIds(from start: Int) -> [Int32]? { nil }
-
-    struct AsyncIterator: AsyncIteratorProtocol {
-        let pieces: [String]
-        var index = 0
-        mutating func next() async throws -> GenerationResult? {
-            guard index < pieces.count else { return nil }
-            defer { index += 1 }
-            return GenerationResult(text: pieces[index], tokenId: 1, rawLogits: nil)
-        }
-    }
-
-    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(pieces: pieces) }
-}
-
 private let weatherTool =
     #"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#
 private let timeTool =
