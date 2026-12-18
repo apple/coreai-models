@@ -131,6 +131,23 @@ struct LLMServer: AsyncParsableCommand {
     var maxQueueDepth: Int = 16
 
     @Option(
+        name: .customLong("request-timeout"),
+        help: ArgumentHelp(
+            "End a chat reply after this many seconds holding the engine (queue time not counted), with the text so far and finish_reason length. Default: no limit.",
+            valueName: "seconds"))
+    var requestTimeout: Double?
+
+    @Flag(
+        name: .customLong("pad-slow-replies"),
+        help: ArgumentHelp(
+            "Pad a non-streamed reply that is not ready within \(nonStreamedGracePeriod.components.seconds) s "
+                + "with spaces, so a client that hangs up "
+                + "cancels it. An error after that arrives as a 200 with an error body."
+        )
+    )
+    var padSlowReplies: Bool = false
+
+    @Option(
         name: .customLong("batch-prefill-chunk"),
         help: ArgumentHelp(
             "With --concurrent-requests above 1, the most prompt tokens of a new request to prefill between "
@@ -172,6 +189,10 @@ struct LLMServer: AsyncParsableCommand {
         try prefixCache.validate(defaultMB: Self.defaultPrefixCacheMB)
         guard maxQueueDepth >= 0 else {
             throw ValidationError("--max-queue-depth must be >= 0 (got \(maxQueueDepth))")
+        }
+        // The upper bound keeps the Duration conversion from overflowing.
+        if let requestTimeout, !(requestTimeout > 0 && requestTimeout <= 1_000_000) {
+            throw ValidationError("--request-timeout must be in (0, 1000000] seconds (got \(requestTimeout))")
         }
         guard batchPrefillChunk >= 1 else {
             throw ValidationError("--batch-prefill-chunk must be >= 1 (got \(batchPrefillChunk))")
@@ -280,7 +301,9 @@ struct LLMServer: AsyncParsableCommand {
             maxContextLength: bundle.maxContextLength,
             vocabSize: bundle.vocabSize,
             additionalEosTokenIds: additionalEosTokenIds,
-            maxQueueDepth: maxQueueDepth
+            maxQueueDepth: maxQueueDepth,
+            requestTimeout: requestTimeout.map { .seconds($0) },
+            padsSlowReplies: padSlowReplies
         )
 
         // The scheduler holds up to --concurrent-requests plus --max-queue-depth requests, then rejects.
@@ -346,6 +369,8 @@ struct LLMServer: AsyncParsableCommand {
             print("  Image input: \(state.vision != nil ? "supported" : "not supported")")
             print("  Default reasoning effort: \(config.defaultReasoningEffort ?? "template default")")
             print("  Max queue depth: \(maxQueueDepth)")
+            if let requestTimeout { print("  Request timeout: \(requestTimeout) s") }
+            if padSlowReplies { print("  Slow non-streamed replies: padded") }
             let topKStr = topK.map { "\($0)" } ?? "nil"
             let topPStr = topP.map { "\($0)" } ?? "nil"
             print("  Sampling: temperature=\(temperature), topK=\(topKStr), topP=\(topPStr)")

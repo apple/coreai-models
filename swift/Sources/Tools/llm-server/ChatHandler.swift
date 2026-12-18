@@ -140,16 +140,22 @@ private func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState,
             status: .tooManyRequests, headers: [.contentType: "application/json"],
             body: .init(byteBuffer: ByteBuffer(data: data)))
     }
+    // Queue time does not count: the limit bounds how long one request holds the engine.
+    let deadline = state.config.requestTimeout.map { SuspendingClock().now + $0 }
 
     do {
         let shouldStream = chatRequest.stream ?? false
         if shouldStream {
             // Ownership of the access passes to the streaming body closure.
             return try await handleStreamingRequest(
-                chatRequest: chatRequest, state: state, sessionID: sessionID, access: access)
+                chatRequest: chatRequest, state: state, sessionID: sessionID, access: access, deadline: deadline)
+        } else if state.config.padsSlowReplies {
+            // The generation releases the access when it ends.
+            return try await handlePaddedNonStreamingRequest(
+                chatRequest: chatRequest, state: state, sessionID: sessionID, access: access, deadline: deadline)
         } else {
             let response = try await handleNonStreamingRequest(
-                chatRequest: chatRequest, state: state, sessionID: sessionID)
+                chatRequest: chatRequest, state: state, sessionID: sessionID, deadline: deadline)
             access.release()
             return response
         }
@@ -204,9 +210,10 @@ struct ChatCompletionOutcome {
 
 /// The full non-streaming chat generation core, shared by the HTTP handler and `--replay`.
 /// Returns the assembled response plus per-request instrumentation.
-func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil)
-    async throws -> ChatCompletionOutcome
-{
+func runChatCompletion(
+    chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil,
+    deadline: SuspendingClock.Instant? = nil
+) async throws -> ChatCompletionOutcome {
     let prepared = try await prepareStreaming(
         chatRequest: chatRequest, state: state, sessionID: sessionID, streaming: false)
     let requestID = prepared.requestID
@@ -221,6 +228,7 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
     var genTokenCount = 0
     var parts: [String] = []
     var promptSeconds: Double = 0
+    var timedOut = false
     for try await result in stream {
         if genTokenCount == 0 {
             let ttft = SuspendingClock().now - t0
@@ -228,6 +236,12 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
         }
         parts.append(result.text)
         genTokenCount += 1
+        // Leaving the loop drops the decode iterator, which ends generation between tokens (as a stop
+        // sequence does).
+        if let deadline, SuspendingClock().now >= deadline {
+            timedOut = true
+            break
+        }
     }
     genTokenCount = reportedTokenCount(of: stream, results: genTokenCount)
     let generatedIds = try generatedTokenIds(
@@ -238,9 +252,11 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
     let totalSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
     let genSeconds = totalSeconds - promptSeconds
 
+    // An early exit reports no stop reason, so it would otherwise read as `stop`.
     let reply = chatReply(
         text: text,
-        finishReason: try reportedFinishReason(of: stream, generated: genTokenCount, maxTokens: requestMaxTokens),
+        finishReason: try timedOut
+            ? "length" : reportedFinishReason(of: stream, generated: genTokenCount, maxTokens: requestMaxTokens),
         raw: chatRequest.raw == true, toolCallMode: prepared.toolCallMode, thinkingFormat: state.thinkingFormat,
         promptOpensReasoning: prepared.promptOpensReasoning,
         exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode),
@@ -257,6 +273,7 @@ func runChatCompletion(chatRequest: ChatCompletionRequest, state: ServerState, s
             logLine += ": \(calls.map(\.function.name).joined(separator: ", "))"
         }
     }
+    if timedOut { logLine += " [timeout]" }
     logSummary(logLine)
     state.stats.record(
         promptTokens: promptTokens.count, genTokens: genTokenCount, promptSeconds: promptSeconds,
@@ -390,16 +407,73 @@ func forcedToolCalls(in text: String) -> [ToolCall] {
     }
 }
 
-private func handleNonStreamingRequest(chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil)
+private func handleNonStreamingRequest(
+    chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil,
+    deadline: SuspendingClock.Instant? = nil
+)
     async throws -> Response
 {
-    let outcome = try await runChatCompletion(chatRequest: chatRequest, state: state, sessionID: sessionID)
+    let outcome = try await runChatCompletion(
+        chatRequest: chatRequest, state: state, sessionID: sessionID, deadline: deadline)
     let data = try JSONEncoder().encode(outcome.response)
     return Response(
         status: .ok,
         headers: [.contentType: "application/json"],
         body: .init(byteBuffer: ByteBuffer(data: data))
     )
+}
+
+/// With `--pad-slow-replies`, runs a non-streamed chat completion.
+///
+/// The server learns that a client hung up only when a write fails. So a reply that is not ready within
+/// `nonStreamedGracePeriod` starts its 200 early and writes a space (valid leading JSON whitespace) every
+/// `nonStreamedHeartbeat` until the JSON is ready:
+///
+///     ready in time:     ...wait... 200 {json}
+///     slower:            ...wait... 200 ' ' ' ' ' ' {json}
+///     client hangs up:   ...wait... 200 ' ' ' ' x  -> generation cancelled
+///
+/// The generation task releases `access` (the request slot) when it ends, so no other request starts
+/// while the engine still runs, even if the response body never runs.
+private func handlePaddedNonStreamingRequest(
+    chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil, access: RequestAccess,
+    deadline: SuspendingClock.Instant? = nil
+) async throws -> Response {
+    let generation = Task {
+        defer { access.release() }
+        return try await runChatCompletion(
+            chatRequest: chatRequest, state: state, sessionID: sessionID, deadline: deadline)
+    }
+    let early: ChatCompletionOutcome?
+    do {
+        early = try await value(of: generation, within: nonStreamedGracePeriod)
+    } catch {
+        generation.cancel()
+        _ = try? await generation.value
+        throw error
+    }
+    if let early {
+        return Response(
+            status: .ok, headers: [.contentType: "application/json"],
+            body: .init(byteBuffer: ByteBuffer(data: try JSONEncoder().encode(early.response))))
+    }
+
+    let body = ResponseBody { writer in
+        do {
+            let outcome = try await value(of: generation, heartbeatEvery: nonStreamedHeartbeat) {
+                try await writer.write(ByteBuffer(string: " "))
+            }
+            try await writer.write(ByteBuffer(data: try JSONEncoder().encode(outcome.response)))
+        } catch is ClientDisconnected {
+            print("\(ts()) non-streamed request: client disconnected, generation cancelled")
+        } catch {
+            // The status is already sent, so the error goes in the body.
+            let err = ErrorResponse(error: .init(message: "\(error)", type: "server_error", code: nil))
+            if let data = try? JSONEncoder().encode(err) { try? await writer.write(ByteBuffer(data: data)) }
+        }
+        try? await writer.finish(nil)
+    }
+    return Response(status: .ok, headers: [.contentType: "application/json"], body: body)
 }
 
 // MARK: - Streaming (SSE)
@@ -559,7 +633,8 @@ private func startDecode(
 /// timing, token counts and finish reason. Emits no role chunk, finish chunk or `[DONE]` frame.
 func runStreamingLoop(
     started: StartedDecode, prepared: PreparedStream, chatRequest: ChatCompletionRequest,
-    state: ServerState, emit: (ChatCompletionChunk.Delta) async throws -> Void
+    state: ServerState, deadline: SuspendingClock.Instant? = nil,
+    emit: (ChatCompletionChunk.Delta) async throws -> Void
 ) async throws -> StreamingOutcome {
     let genStart = started.start
     let tokenStream = started.tokens
@@ -576,6 +651,7 @@ func runStreamingLoop(
     let isRaw = chatRequest.raw == true
     let isForced = prepared.toolCallMode.forcedSchema != nil
     var forcedText = ""
+    var timedOut = false
 
     // Process tool parser events: emit text as content, tool calls as deltas
     func emitToolEvents(_ events: [ToolCallParser.Event]) async throws {
@@ -636,6 +712,12 @@ func runStreamingLoop(
                 }
             }
         }
+        // Leaving the loop drops the decode iterator, which ends generation between tokens (as a stop
+        // sequence does).
+        if let deadline, SuspendingClock().now >= deadline {
+            timedOut = true
+            break
+        }
     }
 
     if isForced {
@@ -662,7 +744,10 @@ func runStreamingLoop(
     }
 
     tokenCount = reportedTokenCount(of: tokenStream, results: tokenCount)
-    let ended = try reportedFinishReason(of: tokenStream, generated: tokenCount, maxTokens: prepared.requestMaxTokens)
+    let ended =
+        timedOut
+        ? "length"
+        : try reportedFinishReason(of: tokenStream, generated: tokenCount, maxTokens: prepared.requestMaxTokens)
     let finishReason = hasToolCalls && ended == "stop" ? "tool_calls" : ended
 
     let elapsed = SuspendingClock().now - genStart
@@ -678,6 +763,7 @@ func runStreamingLoop(
             logLine += ": \(toolCallNames.joined(separator: ", "))"
         }
     }
+    if timedOut { logLine += " [timeout]" }
     logSummary(logLine)
     state.stats.record(
         promptTokens: prepared.promptTokenCount, genTokens: tokenCount, promptSeconds: promptSeconds,
@@ -703,7 +789,8 @@ func runStreamingLoop(
 /// the stream ends. On a throw the caller still owns `access`. Throws `ServerError.badRequest` for
 /// a bad request and `InferenceRuntimeError.queueFull` when the batch scheduler is full.
 private func handleStreamingRequest(
-    chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil, access: RequestAccess
+    chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil, access: RequestAccess,
+    deadline: SuspendingClock.Instant? = nil
 )
     async throws -> Response
 {
@@ -738,7 +825,7 @@ private func handleStreamingRequest(
             try await writeDelta(.init(role: "assistant", content: nil))
 
             let outcome = try await runStreamingLoop(
-                started: started, prepared: prepared, chatRequest: chatRequest, state: state,
+                started: started, prepared: prepared, chatRequest: chatRequest, state: state, deadline: deadline,
                 emit: { try await writeDelta($0) })
 
             try await writeDelta(.init(role: nil, content: nil), finishReason: outcome.finishReason)
