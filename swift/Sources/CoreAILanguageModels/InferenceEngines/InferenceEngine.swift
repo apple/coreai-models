@@ -398,6 +398,9 @@ public enum InferenceRuntimeError: Error, LocalizedError {
     case queueFull(depth: Int)
     /// The decoding strategy cannot honor a `DecoderOptions` setting the caller asked for.
     case unsupportedDecoderOption(String)
+    /// The request asks for something this engine cannot do (for example a seed on the GPU pipelined engine);
+    /// servers answer it with 400. Internal faults use `invalidArgument`/`invalidState`.
+    case requestRefused(String)
     case genericError(String)
 
     /// True for `.queueFull`.
@@ -443,6 +446,8 @@ public enum InferenceRuntimeError: Error, LocalizedError {
             return "Request queue full (depth: \(depth))"
         case .unsupportedDecoderOption(let description):
             return "Unsupported decoder option: \(description)"
+        case .requestRefused(let description):
+            return "Request refused: \(description)"
         case .genericError(let message):
             return message
         }

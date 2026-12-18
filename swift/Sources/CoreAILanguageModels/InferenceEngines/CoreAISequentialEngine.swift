@@ -1232,18 +1232,18 @@ extension CoreAISequentialEngine {
         if resumeAt > 0, resumeAt < historyTokens.count,
             historyTokens[resumeAt - 1] == imageTokenId, historyTokens[resumeAt] == imageTokenId
         {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "The prompt matches the cached history only partway through an image, at position \(resumeAt). "
                     + "Its image placeholders must match the cached image's.")
         }
         let newPlaceholders = tokens.dropFirst(resumeAt).count(where: { $0 == imageTokenId })
         if !isMultimodal, newPlaceholders > 0 {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "The prompt has image placeholder tokens from position \(resumeAt) on that are not in the KV cache. "
                     + "Pass the image with generate(with:tokens:samplingConfiguration:inferenceOptions:).")
         }
         if let embeddedTokenCount, newPlaceholders != embeddedTokenCount {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "The prompt has \(newPlaceholders) image placeholder tokens from position \(resumeAt) on, "
                     + "but the embeddings cover \(embeddedTokenCount).")
         }

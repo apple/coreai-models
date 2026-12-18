@@ -157,11 +157,15 @@ struct SeededSamplingTests {
 
     /// The GPU pipelined engine samples on-GPU and cannot honor the seed, so it must reject
     /// seeded requests loudly rather than silently ignoring reproducibility.
-    @Test("Pipelined engine guard throws when a seed is set")
+    @Test("Pipelined engine guard throws requestRefused when a seed is set")
     func pipelinedGuardThrowsOnSeed() {
         let seeded = SamplingConfiguration(temperature: 1.0, seed: 7)
-        #expect(throws: InferenceRuntimeError.self) {
+        let error = #expect(throws: InferenceRuntimeError.self) {
             try CoreAIPipelinedEngine.rejectSeedIfUnsupported(seeded)
+        }
+        guard case .requestRefused = error else {
+            Issue.record("expected requestRefused, got \(String(describing: error))")
+            return
         }
     }
 

@@ -148,16 +148,36 @@ public final class QueuePermit: Sendable {
 public enum ServerError: Error, LocalizedError {
     case badRequest(String)
     case queueFull(depth: Int)
+    /// A prompt of `promptTokens` tokens leaves no room to generate within `maxContextLength`.
+    case contextLengthExceeded(promptTokens: Int, maxContextLength: Int)
 
     public var isBadRequest: Bool {
-        if case .badRequest = self { return true }
-        return false
+        switch self {
+        case .badRequest, .contextLengthExceeded: return true
+        case .queueFull: return false
+        }
+    }
+
+    /// The `error.code` of the response body.
+    public var code: String? {
+        switch self {
+        case .badRequest: return nil
+        case .queueFull: return "queue_full"
+        case .contextLengthExceeded: return "context_length_exceeded"
+        }
     }
 
     public var errorDescription: String? {
         switch self {
         case .badRequest(let msg): return msg
         case .queueFull(let depth): return "Queue full (depth: \(depth))"
+        case .contextLengthExceeded(let promptTokens, let maxContextLength):
+            // The chat-completions API's wording, which agent clients match to compact the conversation
+            // and retry.
+            return
+                "This model's maximum context length is \(maxContextLength) tokens. However, your messages "
+                + "resulted in \(promptTokens) tokens, which leaves no room to generate. Reduce the length "
+                + "of the messages."
         }
     }
 }

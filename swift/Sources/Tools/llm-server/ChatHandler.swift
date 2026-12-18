@@ -159,32 +159,45 @@ private func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState,
             access.release()
             return response
         }
-    } catch let error as InferenceRuntimeError where error.isQueueFull {
-        // Thrown by a full batch scheduler on submit, on both the streaming and non-streaming paths.
-        access.release()
-        let err = ErrorResponse(
-            error: .init(message: error.localizedDescription, type: "server_error", code: "queue_full"))
-        let data = try JSONEncoder().encode(err)
-        return Response(
-            status: .tooManyRequests, headers: [.contentType: "application/json"],
-            body: .init(byteBuffer: ByteBuffer(data: data)))
-    } catch let error as ServerError {
-        access.release()
-        let status: HTTPResponse.Status = error.isBadRequest ? .badRequest : .internalServerError
-        let err = ErrorResponse(
-            error: .init(message: error.localizedDescription, type: "invalid_request_error", code: nil))
-        let data = try JSONEncoder().encode(err)
-        return Response(
-            status: status, headers: [.contentType: "application/json"], body: .init(byteBuffer: ByteBuffer(data: data))
-        )
     } catch {
         access.release()
-        let err = ErrorResponse(error: .init(message: "\(error)", type: "server_error", code: nil))
-        let data = try JSONEncoder().encode(err)
-        return Response(
-            status: .internalServerError, headers: [.contentType: "application/json"],
-            body: .init(byteBuffer: ByteBuffer(data: data)))
+        return try chatErrorResponse(error)
     }
+}
+
+/// The response for a chat request that failed after its access was granted: 429 for a full batch
+/// scheduler (`queueFull`, thrown on submit by both paths), 400 for a request the server or engine
+/// refuses, 500 for anything else. See `chatErrorStatus`.
+func chatErrorResponse(_ error: any Error) throws -> Response {
+    let mapped = badRequestIfRefused(error)
+    let data = try JSONEncoder().encode(chatErrorBody(mapped))
+    return Response(
+        status: chatErrorStatus(mapped), headers: [.contentType: "application/json"],
+        body: .init(byteBuffer: ByteBuffer(data: data)))
+}
+
+/// The body of `chatErrorResponse` for an already mapped `error`: a server error's `code`, and its
+/// description as the message.
+func chatErrorBody(_ error: any Error) -> ErrorResponse {
+    if let error = error as? InferenceRuntimeError, error.isQueueFull {
+        return ErrorResponse(
+            error: .init(message: error.localizedDescription, type: "server_error", code: "queue_full"))
+    }
+    if let error = error as? ServerError {
+        return ErrorResponse(
+            error: .init(message: error.localizedDescription, type: "invalid_request_error", code: error.code))
+    }
+    return ErrorResponse(error: .init(message: errorMessage(error), type: "server_error", code: nil))
+}
+
+/// The HTTP status of a chat request that failed with `error` after its access was granted. An engine's
+/// refusal is mapped first (see `badRequestIfRefused`), so it is a 400 wherever it is thrown: on the
+/// decode start, or in the preflight (a zero-size client image).
+func chatErrorStatus(_ error: any Error) -> HTTPResponse.Status {
+    let error = badRequestIfRefused(error)
+    if let error = error as? InferenceRuntimeError, error.isQueueFull { return .tooManyRequests }
+    if let error = error as? ServerError, error.isBadRequest { return .badRequest }
+    return .internalServerError
 }
 
 // MARK: - Route Handler
@@ -546,8 +559,8 @@ func prepareStreaming(
     let input: Input = .tokens(promptTokens)
 
     guard promptTokens.count < state.config.maxContextLength else {
-        throw ServerError.badRequest(
-            "Prompt (\(promptTokens.count) tokens) exceeds context length (\(state.config.maxContextLength))")
+        throw ServerError.contextLengthExceeded(
+            promptTokens: promptTokens.count, maxContextLength: state.config.maxContextLength)
     }
 
     CLILogger.log(
@@ -588,12 +601,29 @@ func startStreamingDecode(
 ) async throws -> StartedDecode {
     do {
         return try await startDecode(prepared: prepared, chatRequest: chatRequest, state: state)
-    } catch InferenceRuntimeError.unsupportedDecoderOption(let reason) {
-        throw ServerError.badRequest(reason)
     } catch XGrammarError.schemaCompilationFailed(let reason) {
         // The schema comes from the client (response_format, or a forced call's tool parameters), so a
         // schema that does not compile is a bad request.
         throw ServerError.badRequest("the reply's JSON schema does not compile: \(reason)")
+    } catch {
+        throw badRequestIfRefused(error)
+    }
+}
+
+/// `error` as the client should see it. An engine or strategy that refuses what the client asked for
+/// (`requestRefused`, such as a seed on the pipelined engine, or `unsupportedDecoderOption`) becomes
+/// `ServerError.badRequest` (HTTP 400). `invalidArgument` and `invalidState` are internal or
+/// configuration faults and stay 500. Any other error is returned as it is.
+func badRequestIfRefused(_ error: any Error) -> any Error {
+    guard let runtimeError = error as? InferenceRuntimeError else { return error }
+    switch runtimeError {
+    case .requestRefused(let reason), .unsupportedDecoderOption(let reason):
+        return ServerError.badRequest(reason)
+    case .functionNotFound, .modelNotFound, .modelLoadingFailed, .invalidState, .invalidArgument,
+        .logitsExtractionFailed, .invalidInputType, .invalidOutputType, .unsupportedLogitsType,
+        .unsupportedTokenType, .contextLengthExceeded, .unsupportedEngine, .unsupportedEngineVariant,
+        .bufferAllocationFailed, .queueFull, .genericError:
+        return error
     }
 }
 
@@ -1176,9 +1206,16 @@ func usageChunk(id: String, created: Int, model: String, outcome: StreamingOutco
 /// An SSE frame carrying `error`, for a stream that fails after its response has started, so the
 /// client sees the failure instead of a reply that just stops.
 func streamErrorFrame(_ error: any Error) -> String {
-    let err = ErrorResponse(error: .init(message: "\(error)", type: "server_error", code: nil))
+    let err = ErrorResponse(
+        error: .init(message: errorMessage(error), type: "server_error", code: (error as? ServerError)?.code))
     let json = (try? JSONEncoder().encode(err)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     return "data: \(json)\n\n"
+}
+
+/// The text a client sees for `error`: its `errorDescription` when it has one, not Swift's dump of the
+/// value.
+func errorMessage(_ error: any Error) -> String {
+    (error as? LocalizedError)?.errorDescription ?? "\(error)"
 }
 
 /// Encodes the request's `stop` strings without special tokens, as llm-runner does: with them,

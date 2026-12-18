@@ -224,7 +224,7 @@ extension StaticShapeEngine: MultimodalInferenceEngine {
         let srcW = CGFloat(cgImage.width)
         let srcH = CGFloat(cgImage.height)
         guard srcW > 0, srcH > 0 else {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "encodeImage: source image has zero width or height")
         }
         let longSide = max(srcW, srcH)

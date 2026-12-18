@@ -154,13 +154,13 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
         inferenceOptions: InferenceOptions
     ) async throws -> GenerationSequence {
         if inferenceOptions.returnsLogits {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "CoreAI pipelined engine does not support logits (GPU-side sampling). "
                     + "Use a sequential engine for constrained generation or evaluation."
             )
         }
         if inferenceOptions.forcedContinuation != nil {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "CoreAI pipelined engine does not support forcedContinuation (GPU-side sampling). "
                     + "Use a sequential engine for evaluation."
             )
@@ -495,7 +495,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
     /// and returning non-reproducible tokens.
     static func rejectSeedIfUnsupported(_ config: SamplingConfiguration) throws {
         if config.seed != nil {
-            throw InferenceRuntimeError.invalidArgument(
+            throw InferenceRuntimeError.requestRefused(
                 "Seeded/reproducible generation is not supported on the GPU pipelined engine "
                     + "(sampling runs on-GPU and cannot honor the seed). "
                     + "Use a sequential or static-shape engine for reproducible generation."
