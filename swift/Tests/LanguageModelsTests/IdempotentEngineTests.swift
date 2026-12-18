@@ -8,6 +8,90 @@ import Testing
 
 @testable import CoreAILanguageModels
 
+// MARK: - Fixtures
+
+/// Builds a `GenerationSessionState` backed by the in-module `MockStateHandler`
+/// (defined in `StateHandlerTests.swift`), so state round-trip and prefix-cache
+/// behavior can be exercised without a compiled model asset.
+private func makeSessionState(
+    hasNonTruncatableStates: Bool = false, ringCapacity: Int? = nil
+) -> GenerationSessionState {
+    let kv = MockStateHandler(names: ["key_cache", "value_cache"], shape: [1, 8, 16, 32])
+    return GenerationSessionState(
+        kvCache: kv,
+        additionalStates: nil,
+        hasNonTruncatableStates: hasNonTruncatableStates,
+        ringCapacity: ringCapacity
+    )
+}
+
+// MARK: - Session State Round-Trip (model-free)
+
+@Suite("GenerationSessionState round-trip")
+struct GenerationSessionStateTests {
+    @Test("two sessions are independent and do not alias")
+    func sessionsDoNotAlias() {
+        // Distinct sessions must carry their own cursor + history. Mutating one
+        // leaves the other untouched, so one engine can serve them sequentially.
+        let first = makeSessionState()
+        let second = makeSessionState()
+
+        first.processedTokenCount = 5
+        first.cursor.history.append(contentsOf: [1, 2, 3, 4, 5][...])
+
+        #expect(first !== second)
+        #expect(first.cursor !== second.cursor)
+        #expect(second.processedTokenCount == 0)
+        #expect(second.cursor.history.count == 0)
+        #expect(second.cursor.history.tokens.isEmpty)
+    }
+
+    @Test("the NDArray store refuses partial rewinds of recurrent state and into an overwritten ring")
+    func storeRefusesUnsafeRewinds() {
+        // (hybrid, ringCapacity, processed, target) -> expected
+        let rows: [(Bool, Int?, Int, Int, Bool)] = [
+            (false, nil, 10, 3, true),
+            (true, nil, 10, 3, false),
+            (true, nil, 10, 0, true),
+            (true, nil, 10, 10, true),
+            (false, 2048, 2600, 2100, false),
+            (false, 2048, 2000, 1500, true),
+            (false, 2048, 3000, 2999, true),
+        ]
+        for (hybrid, ring, processed, target, expected) in rows {
+            let session = makeSessionState(hasNonTruncatableStates: hybrid, ringCapacity: ring)
+            #expect(
+                session.store.canRewind(from: processed, to: target, alignment: 1) == expected,
+                "hybrid=\(hybrid) ring=\(String(describing: ring)) processed=\(processed) target=\(target)")
+        }
+    }
+}
+
+// MARK: - Single-Active-Generation Contract (model-free)
+
+/// A `GenerationSessionState` is single-owner: only one active generation may drive
+/// it at a time. The shim enforces this with a `GenerationTokenBox`, cancelling any
+/// prior token before installing a new one (see generate(with:sessionState:)).
+@Suite("Single-active-generation contract")
+struct SingleActiveGenerationTests {
+    @Test("shim supersede sequence cancels the previous generation")
+    func supersedeCancelsPrevious() {
+        // Mirrors generate(with:sessionState:): cancelActive() then install(newToken).
+        let box = GenerationTokenBox()
+        let first = GenerationToken()
+        box.install(first)
+
+        // New generation supersedes.
+        box.cancelActive()
+        let second = GenerationToken()
+        box.install(second)
+
+        #expect(first.isCancelled)
+        #expect(!second.isCancelled)
+        #expect(box.isBusy)
+    }
+}
+
 // MARK: - Prefix Reset Plan (model-free)
 
 /// `CoreAISequentialEngine.prefixResetPlan` is the pure decision shared by the text
@@ -318,17 +402,10 @@ struct IdempotentEngineRoutingTests {
 /// engine cannot cancel or overwrite each other.
 @Suite("Per-session generation state")
 struct PerSessionStateTests {
-    private func makeSession() -> GenerationSessionState {
-        GenerationSessionState(
-            kvCache: MockStateHandler(names: ["k"], shape: [1, 1, 1, 1, 1]),
-            additionalStates: nil,
-            hasNonTruncatableStates: false)
-    }
-
     @Test("each session owns an independent in-flight token box")
     func independentTokenBoxes() {
-        let a = makeSession()
-        let b = makeSession()
+        let a = makeSessionState()
+        let b = makeSessionState()
         let tokenA = GenerationToken()
         a.tokenBox.install(tokenA)
         #expect(a.tokenBox.isBusy)
@@ -339,8 +416,8 @@ struct PerSessionStateTests {
 
     @Test("each session tracks its own prefix hit count")
     func independentPrefixHitCount() {
-        let a = makeSession()
-        let b = makeSession()
+        let a = makeSessionState()
+        let b = makeSessionState()
         a.lastPrefixHitCount = 7
         #expect(a.lastPrefixHitCount == 7)
         #expect(b.lastPrefixHitCount == 0)
