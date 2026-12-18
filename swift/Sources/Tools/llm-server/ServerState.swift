@@ -28,6 +28,11 @@ struct ServerConfig: Sendable {
     let vocabSize: Int?
     let additionalEosTokenIds: Set<Int32>
     let maxQueueDepth: Int
+    /// The longest a chat request may hold its slot, from acquiring it; nil for no limit
+    /// (`--request-timeout`).
+    var requestTimeout: Duration? = nil
+    /// Whether a slow non-streamed reply pads with spaces so a hang-up cancels it (`--pad-slow-replies`).
+    var padsSlowReplies = false
 }
 
 // MARK: - Server Stats

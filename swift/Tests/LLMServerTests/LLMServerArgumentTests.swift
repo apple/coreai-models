@@ -23,4 +23,21 @@ struct LLMServerArgumentTests {
             try LLMServer.parse(["--model", "bundle", "--prefill-graph", "skip"])
         }
     }
+
+    @Test("--request-timeout and --pad-slow-replies are off by default, parse, and refuse a timeout out of range")
+    func parsesSlowRequestOptions() throws {
+        let plain = try LLMServer.parse(["--model", "bundle"])
+        #expect(plain.requestTimeout == nil)
+        #expect(!plain.padSlowReplies)
+
+        let set = try LLMServer.parse(["--model", "bundle", "--request-timeout", "30", "--pad-slow-replies"])
+        #expect(set.requestTimeout == 30)
+        #expect(set.padSlowReplies)
+
+        for bad in ["0", "-5", "1e12", "inf"] {
+            #expect(throws: (any Error).self) {
+                try LLMServer.parseAsRoot(["--model", "bundle", "--request-timeout=\(bad)"])
+            }
+        }
+    }
 }
