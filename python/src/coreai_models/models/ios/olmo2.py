@@ -10,7 +10,7 @@ from transformers.models.olmo2.modeling_olmo2 import (
     Olmo2ForCausalLM as HFOlmo2ForCausalLM,
 )
 
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLMForiOS
 from coreai_models.primitives.ios.cache import KVCacheHandler
 from coreai_models.primitives.ios.mlp import MLP
@@ -181,6 +181,7 @@ class Olmo2Extend(nn.Module):
         head_dim = (
             getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         )
+        assert is_default_rope_scaling(config), f"unsupported rope_scaling: {config.rope_scaling}"
         rope_theta = resolve_rope_theta(config)
         self.rope = RoPECache(head_dim, config.max_position_embeddings, rope_theta)
 

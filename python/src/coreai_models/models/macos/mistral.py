@@ -11,7 +11,7 @@ from transformers.models.mistral.modeling_mistral import (
 )
 from typing_extensions import Self, override
 
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.mlp import MLP
@@ -50,6 +50,7 @@ class Attention(nn.Module):
             self.sdpa = SDPA(is_causal=True, window_size=sliding_window)
         else:
             self.sdpa = SDPA(is_causal=True)
+        assert is_default_rope_scaling(config), f"unsupported rope_scaling: {config.rope_scaling}"
         self.rope = initialize_rope(base=resolve_rope_theta(config))
 
     def forward(

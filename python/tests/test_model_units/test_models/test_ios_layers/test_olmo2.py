@@ -5,6 +5,7 @@
 
 """Tests for iOS OLMo 2 model parity with HuggingFace."""
 
+import pytest
 import torch
 from transformers.models.olmo2.configuration_olmo2 import Olmo2Config
 from transformers.models.olmo2.modeling_olmo2 import (
@@ -177,3 +178,10 @@ class TestNEOlmo2ForCausalLM:
 
         # Embedding table is relocated under load_embeddings.
         assert "load_embeddings.embedding_table" in sd
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_olmo2_config(rope_scaling={"rope_type": "yarn", "factor": 4.0})
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        Olmo2ForCausalLMForiOS(config, model_device="cpu")
