@@ -97,7 +97,7 @@ struct AgenticThinkTagParserTests {
 
     @Test(
         "A reply cut off inside a routing header leaves no markup in the text",
-        arguments: ["<|start|>", "<|start|>assistant", "<|start|>assistant to=user", "<|start|>assistant to=self"])
+        arguments: ["<|start|>assistant", "<|start|>assistant to=user", "<|start|>assistant to=self"])
     func cutOffInsideRoutingHeader(header: String) {
         var parser = makeParser()
         let events = parser.consume(" to=self<|message|>Thinking.<|eom|>" + header) + parser.flush()
@@ -107,6 +107,15 @@ struct AgenticThinkTagParserTests {
         var afterText = makeParser()
         let replied = afterText.consume(" to=user<|message|>Hi.<|eot|>" + header) + afterText.flush()
         #expect(text(replied) == "Hi.")
+    }
+
+    @Test("A reply that starts with <|start|> but no assistant header keeps it as text")
+    func startTokenWithoutHeaderStaysText() {
+        var parser = makeParser()
+        // Short enough that the parser still holds all of it when the stream ends.
+        let reply = "<|start|> hi"
+        let events = parser.consume(" to=user<|message|>" + reply) + parser.flush()
+        #expect(text(events) == reply)
     }
 
     @Test("stripReasoning extracts only user-facing text")
