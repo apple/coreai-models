@@ -89,7 +89,7 @@ struct ChatTemplateRenderingTests {
         #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=false")
     }
 
-    @Test("A request the chat template refuses is a 400 naming the template's error, not a plain-text prompt")
+    @Test("A request the chat template refuses with raise_exception is a 400 with its message, not a plain-text prompt")
     func templateFailureIsBadRequest() async throws {
         // As Qwen4's template does for a reasoning_effort it does not know.
         let template = """
@@ -111,6 +111,6 @@ struct ChatTemplateRenderingTests {
             try tokenizeMessages(request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil)
         }
         #expect(error?.isBadRequest == true)
-        #expect(error?.localizedDescription.contains("Unknown reasoning_effort: off") == true)
+        #expect(error?.localizedDescription == "the chat template refused the request: Unknown reasoning_effort: off")
     }
 }

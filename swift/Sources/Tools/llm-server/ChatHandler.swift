@@ -10,6 +10,7 @@ import CoreGraphics
 import Foundation
 import HTTPTypes
 import Hummingbird
+import Jinja
 import NIOCore
 import NIOFoundationCompat
 import Tokenizers
@@ -941,7 +942,7 @@ struct PromptImages {
 /// Renders `chatRequest` through the chat template. For a request with images, encodes each image
 /// that `sessionID` has not cached and expands its placeholder to the image's tokens. Throws
 /// `ServerError.badRequest` for images the model does not accept or the server cannot read, and for a
-/// request the chat template fails to render.
+/// request the chat template refuses.
 func makeChatPrompt(
     _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?
 ) async throws -> ChatPrompt {
@@ -1009,9 +1010,8 @@ enum ImagePartRendering {
 /// A chat request's messages and tools rendered through the model's chat template, as tokens, with
 /// image parts passed as `images` says.
 ///
-/// Throws `ServerError.badRequest` naming the error when the template fails to render the request,
-/// rather than sending the model a prompt it was not trained on. A tokenizer with no chat template
-/// gets the messages as plain `role: content` lines.
+/// Throws `ServerError.badRequest` with the template's message when the template refuses the request
+/// with `raise_exception`, rather than sending the model a prompt it was not trained on.
 ///
 /// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
@@ -1107,16 +1107,27 @@ func tokenizeMessages(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)
         return tokens
-    } catch TokenizerError.missingChatTemplate {
-        // Shown without --verbose, once: a model with no chat template gets a plain-text prompt.
+    } catch let error as TemplateException {
+        // `makeChatPrompt` renders the request again with the image token in the text.
+        if case .parts = images { return [] }
+        // The template refused the request (`raise_exception`), e.g. a reasoning_effort it does not
+        // know. A plain-text prompt would not be what the model was trained on, so the client gets a
+        // 400 with the template's message.
+        let message = Mirror(reflecting: error).descendant("message") as? String ?? "raise_exception"
         CLILogger.warnOnce(
-            "chat template: missing",
-            "Warning: the tokenizer has no chat template; using a plain-text prompt instead",
+            "chat template: \(message)",
+            "Warning: the chat template refused the request (\(message))",
             component: "Server")
+        throw ServerError.badRequest("the chat template refused the request: \(message)")
     } catch {
         // `makeChatPrompt` renders the request again with the image token in the text.
         if case .parts = images { return [] }
-        throw ServerError.badRequest("the chat template failed to render the request: \(error)")
+        // Shown without --verbose, once per kind of failure: the plain-text prompt below is not what
+        // the model was trained on.
+        CLILogger.warnOnce(
+            "chat template: \(error)",
+            "Warning: the chat template failed (\(error)); using a plain-text prompt instead",
+            component: "Server")
     }
 
     let text = templateMessages.map { "\($0["role"] ?? "user"): \($0["content"] ?? "")" }
