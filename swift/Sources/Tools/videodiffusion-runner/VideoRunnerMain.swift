@@ -55,7 +55,7 @@ struct VideoDiffusionRunner: AsyncParsableCommand {
     @Option(help: "Video duration in seconds (alternative to --num-frames, max 5s)")
     var duration: Double?
 
-    @Option(help: "Quality preset: fast (12 steps, ~2s), balanced (25 steps, 5s), best (50 steps, 5s)")
+    @Option(help: "Quality preset: fast (12 steps, ~2s), balanced (30 steps, 5s), best (50 steps, 5s)")
     var quality: QualityPreset?
 
     @Option(help: "Output FPS (default: 16)")
