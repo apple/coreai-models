@@ -594,7 +594,8 @@ extension CoreAIPipelinedEngine {
 final class PipelineGate: Sendable {
     private struct State: Sendable {
         var inFlight: Int = 0
-        var waiters: [CheckedContinuation<Void, Never>] = []
+        var waiters: [(id: UInt64, cont: CheckedContinuation<Void, any Error>)] = []
+        var nextID: UInt64 = 0
     }
 
     private let capacity: Int
@@ -605,7 +606,14 @@ final class PipelineGate: Sendable {
     }
 
     /// Take a slot; suspend if all slots are busy.
-    func acquire() async {
+    ///
+    /// Cancellable: a task cancelled while parked throws `CancellationError`
+    /// promptly instead of hanging until a slot frees, and does not consume
+    /// a slot. A cancelled caller always throws, even if a slot was free.
+    func acquire() async throws {
+        // Check before taking a slot, so a cancelled task never consumes one.
+        try Task.checkCancellation()
+
         // Fast path: take a slot without suspending.
         let takenImmediately = state.withLock { state -> Bool in
             guard state.inFlight < capacity else { return false }
@@ -614,19 +622,58 @@ final class PipelineGate: Sendable {
         }
         if takenImmediately { return }
 
-        // Slow path: enqueue a waiter. Re-check under the lock in case a slot
-        // opened between the fast path and now.
-        await withCheckedContinuation { cont in
-            let runImmediately = state.withLock { state -> Bool in
-                if state.inFlight < capacity {
-                    state.inFlight += 1
-                    return true
-                }
-                state.waiters.append(cont)
-                return false
-            }
-            if runImmediately { cont.resume() }
+        let id = state.withLock { state -> UInt64 in
+            let id = state.nextID
+            state.nextID &+= 1
+            return id
         }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                // Re-check under the lock: a slot may have opened between the
+                // fast path and now, and cancellation may have landed before
+                // the waiter was installed (onCancel would find nothing).
+                enum Outcome { case cancelled, granted, parked }
+                let outcome = state.withLock { state -> Outcome in
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    if state.inFlight < capacity {
+                        state.inFlight += 1
+                        return .granted
+                    }
+                    state.waiters.append((id, cont))
+                    return .parked
+                }
+                switch outcome {
+                case .cancelled:
+                    cont.resume(throwing: CancellationError())
+                case .granted:
+                    cont.resume()
+                case .parked:
+                    break
+                }
+            }
+        } onCancel: {
+            cancelWaiter(id: id)
+        }
+
+        // Granted a slot, then cancelled before resuming: hand the slot
+        // back rather than encoding a step for a cancelled generation.
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
+        }
+    }
+
+    private func cancelWaiter(id: UInt64) {
+        let waiter = state.withLock { state -> CheckedContinuation<Void, any Error>? in
+            guard let index = state.waiters.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            return state.waiters.remove(at: index).cont
+        }
+        waiter?.resume(throwing: CancellationError())
     }
 
     /// Give back a slot. Called from the sampler's GPU-completion callback on a
@@ -636,10 +683,10 @@ final class PipelineGate: Sendable {
     /// The waiter is resumed *outside* the lock so a rescheduled task can't
     /// re-enter `acquire` while we still hold it.
     func release() {
-        let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
+        let waiter = state.withLock { state -> CheckedContinuation<Void, any Error>? in
             if !state.waiters.isEmpty {
                 // Slot transferred to the woken waiter — inFlight count unchanged.
-                return state.waiters.removeFirst()
+                return state.waiters.removeFirst().cont
             }
             state.inFlight -= 1
             return nil
@@ -1159,7 +1206,7 @@ struct EngineImpl: ~Copyable {
         prepareSpan.end()
 
         // Backpressure: cap outstanding encode calls
-        await inFlightGate.acquire()
+        try await inFlightGate.acquire()
 
         // Encode inference using the public encode() API.
         // This commits + uses runAfterSyncPoint (no stream wait) — enables true pipelining.
