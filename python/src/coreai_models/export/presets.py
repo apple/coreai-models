@@ -301,6 +301,20 @@ IOS_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+#: The macOS LLM compression that imports a checkpoint's own quantization-aware-trained weights
+#: unchanged (no coreai-opt pass): the stored codes, scales and offsets become the exported
+#: constants. For checkpoints whose config.json declares a quantization_config.quant_method the
+#: model class lists in `checkpoint_quantizations` (Muse Glimmer 1.5 INT4: fractional_q4). Only
+#: the LLM export (`coreai.llm.export`, export/pipeline.py) reads it, so it is kept out of
+#: MACOS_PRESETS and get_preset(): every other exporter refuses it as an unknown preset instead
+#: of exporting float weights under this name. The name matches the Gemma 4 QAT export's bundle
+#: suffix (models/gemma4/export.py).
+NATIVE_QUANTIZED_COMPRESSION = "native_quantized"
+NATIVE_QUANTIZED_DESCRIPTION = (
+    "The checkpoint's own quantization-aware-trained weights, imported without re-quantization "
+    "(Muse Glimmer 1.5 INT4: fractional_q4, group 256)"
+)
+
 # Default preset when --model is used without explicit --compression
 DEFAULT_MACOS_COMPRESSION_PRESET = "4bit"
 DEFAULT_IOS_COMPRESSION_PRESET = "4bit_weight_palettized_group32"

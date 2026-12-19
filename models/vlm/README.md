@@ -11,6 +11,7 @@ supported models are registered in its `SUPPORTED_MODELS` table.
 |------------|---------------------------|------------------------------------------|
 | `qwen3-vl` | `Qwen/Qwen3-VL-2B-Instruct` | 448×448 vision encoder, f16 text decoder |
 | `muse-glimmer-vl` | `meta-models/Muse-Glimmer-30B` | ViT-G/14 vision encoder, f16 text decoder |
+| `muse-glimmer-1.5-vl` | `meta-models/Muse-Glimmer-1.5-30B` | ViT-G/14 vision encoder (448×448), f16 text decoder |
 
 ## Exporting
 

@@ -33,6 +33,7 @@ from coreai_models._constants import (
     MAX_GATHER_CONSTANT_ELEMENTS,
     TRACE_KV_CACHE_SEQ_LEN,
 )
+from coreai_models._hf import IMPORT_ONLY_QUANT_METHODS, checkpoint_quant_method
 from coreai_models.export.bundle import bundle_llm_asset
 from coreai_models.export.compression import (
     get_c4,
@@ -48,10 +49,12 @@ from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.phases import log_export_phase
 from coreai_models.export.presets import (
     DEFAULT_MACOS_COMPRESSION_PRESET,
+    NATIVE_QUANTIZED_COMPRESSION,
     get_preset,
 )
 from coreai_models.hub import FULL_PATTERNS, SNAPSHOT_PATTERNS, BackendName, resolve_local
 from coreai_models.model_registry import ModelPreset
+from coreai_models.models.macos.muse_glimmer import truncate_layer_lists
 from coreai_models.models.registry import ModelEntry, get_model_entry
 
 logger = logging.getLogger(__name__)
@@ -238,6 +241,8 @@ class ResolvedModel:
     max_context_length: int | None
     quantization_config: dict | None
     palettization_config: Any
+    # The checkpoint quantization the loader imports unchanged (`native_quantized`), else None.
+    checkpoint_quantization: str | None = None
 
 
 class BuiltModel(NamedTuple):
@@ -245,6 +250,53 @@ class BuiltModel(NamedTuple):
 
     model: Any
     externalized_model: torch.nn.Module | None
+
+
+def _resolve_checkpoint_quantization(
+    config: ExportConfig, model_class: Any, declared: str | None, imports: bool
+) -> str | None:
+    """The checkpoint quantization the loader imports unchanged, or None to read float weights.
+
+    ``declared`` is the checkpoint's ``quantization_config.quant_method``; ``imports`` is true
+    for the ``native_quantized`` compression.
+
+    Raises:
+        ValueError: for a packed checkpoint under a preset that would read it as float weights,
+            for ``native_quantized`` on a checkpoint the model class cannot import, and for an
+            option that does not apply to imported weights.
+    """
+    if not imports:
+        if declared in IMPORT_ONLY_QUANT_METHODS:
+            raise ValueError(
+                f"{config.hf_model_id} stores packed {declared!r} weights (quantization_config "
+                f"in config.json); compression {config.compression!r} cannot read them. Export "
+                "it with --compression native_quantized, which imports them unchanged."
+            )
+        return None
+    supported = getattr(model_class, "checkpoint_quantizations", ())
+    if declared not in supported:
+        raise ValueError(
+            f"Compression {config.compression!r} imports a checkpoint's own quantized weights: "
+            f"{config.hf_model_id} declares quant_method {declared!r}, and "
+            f"{model_class.__name__} imports {', '.join(supported) or 'none'}."
+        )
+    if config.variant != "macOS":
+        raise ValueError(f"Compression {config.compression!r} is macOS only.")
+    if config.compute_precision not in ("float16", "float32"):
+        raise ValueError(
+            f"Compression {config.compression!r} exports in float16 or float32, not "
+            f"{config.compute_precision}: the checkpoint's float16 scales are not exact in it."
+        )
+    if config.quantization_mode is not None:
+        raise ValueError(
+            f"--quantization-mode does not apply to compression {config.compression!r}: it "
+            "imports the checkpoint's quantized weights and runs no quantizer."
+        )
+    if config.with_drafter:
+        raise ValueError(
+            f"--with-drafter is not supported with compression {config.compression!r} yet."
+        )
+    return declared
 
 
 def resolve_model(config: ExportConfig) -> ResolvedModel:
@@ -256,6 +308,9 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
     hf_config = AutoConfig.from_pretrained(
         resolve_local(config.hf_model_id, config.backend, SNAPSHOT_PATTERNS)
     )
+    # Read before the text sub-config is unwrapped below: a multimodal checkpoint declares its
+    # quantization on the top-level config only.
+    declared_quant_method = checkpoint_quant_method(hf_config)
     model_type = config.model_type_override or getattr(hf_config, "model_type", None)
     if model_type is None:
         raise ValueError(
@@ -266,6 +321,7 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
 
     # Unwrap the per-modality sub-config (e.g. Gemma-3 wraps the text
     # model under `text_config`)
+    full_hf_config = hf_config
     if entry.hf_config_attr:
         hf_config = getattr(hf_config, entry.hf_config_attr)
 
@@ -284,6 +340,16 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
             raise ValueError(
                 f"Model '{model_type}' does not have a registered drafter. "
                 "--with-drafter is not supported for this model."
+            )
+        unsupported = (
+            entry.drafter_unsupported_reason(full_hf_config)
+            if entry.drafter_unsupported_reason is not None
+            else None
+        )
+        if unsupported is not None:
+            raise ValueError(
+                f"The registered drafter {entry.drafter_model_id} does not apply to "
+                f"{unsupported}. --with-drafter is not supported for this checkpoint."
             )
 
     model_class = entry.macos_class if config.variant == "macOS" else entry.ios_class
@@ -324,12 +390,19 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
         hf_config.max_position_embeddings = max_context_length
     if config.num_layers is not None:
         hf_config.num_hidden_layers = config.num_layers
+        if model_type in ("muse_glimmer", "muse_glimmer_text"):
+            truncate_layer_lists(hf_config, config.num_layers)
 
     # ---- 3. Resolve compression preset ----
+    imports_checkpoint_quantization = False
     if config.compression_config_object is not None:
         torch_quantization_config, torch_palettization_config = split_compression_config(
             config.compression_config_object
         )
+    elif config.compression == NATIVE_QUANTIZED_COMPRESSION:
+        # Not a preset: the loader imports the checkpoint's quantized weights; nothing quantizes.
+        torch_quantization_config = torch_palettization_config = None
+        imports_checkpoint_quantization = True
     else:
         preset = get_preset(config.compression)
         torch_quantization_config = preset.get("torch_quantization_config")
@@ -337,6 +410,9 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
 
     assert not (torch_quantization_config is not None and torch_palettization_config is not None), (
         "Both a quantization and a palettization config were provided, this should never happen."
+    )
+    checkpoint_quantization = _resolve_checkpoint_quantization(
+        config, model_class, declared_quant_method, imports_checkpoint_quantization
     )
 
     return ResolvedModel(
@@ -349,6 +425,7 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
         max_context_length=max_context_length,
         quantization_config=torch_quantization_config,
         palettization_config=torch_palettization_config,
+        checkpoint_quantization=checkpoint_quantization,
     )
 
 
@@ -418,6 +495,11 @@ def build_model(
             layer_mmap_dir = os.path.join(temp_dir, "layers")
             os.makedirs(layer_mmap_dir, exist_ok=True)
         stream_weights_kw = _stream_weights_kwargs(config, model_class)
+        checkpoint_quantization_kw = (
+            {"checkpoint_quantization": resolved.checkpoint_quantization}
+            if resolved.checkpoint_quantization is not None
+            else {}
+        )
         log_export_phase("load_start")
         model = model_class.from_hf_memory_efficient(
             config.hf_model_id,
@@ -430,6 +512,7 @@ def build_model(
             backend=config.backend,
             **attn_mask_kw,
             **stream_weights_kw,
+            **checkpoint_quantization_kw,
         )
         log_export_phase("load_end")
     else:

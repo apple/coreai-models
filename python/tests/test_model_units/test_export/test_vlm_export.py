@@ -5,11 +5,15 @@
 
 """Tests for StaticVisionEncoder grid_t / num_frames handling."""
 
+import json
+
 import pytest
 import torch
 import torch.nn as nn
 
-from coreai_models.vlm.export import StaticVisionEncoder
+from coreai_models.vlm.export import SUPPORTED_MODELS, StaticVisionEncoder
+
+from ..test_models._tiny_muse_glimmer import MUSE_GLIMMER_1_5_DIR
 
 
 class _FakeVisualModel(nn.Module):
@@ -73,3 +77,30 @@ class TestStaticVisionEncoderGridT:
         pixels = torch.randn(1, 3 * 4, 32, 32)
         patches = enc._patchify(pixels)
         assert patches.shape == (enc.num_patches, enc.patch_dim)
+
+
+class TestMuseGlimmerVLMSpecs:
+    def test_both_releases_use_the_muse_glimmer_recipe(self):
+        assert SUPPORTED_MODELS["muse-glimmer-vl"].family == "muse_glimmer"
+        assert SUPPORTED_MODELS["muse-glimmer-1.5-vl"].family == "muse_glimmer"
+        assert SUPPORTED_MODELS["qwen3-vl"].family == "qwen3_vl"
+
+    def test_1_5_spec_matches_the_published_configs(self):
+        spec = SUPPORTED_MODELS["muse-glimmer-1.5-vl"]
+        config = json.loads((MUSE_GLIMMER_1_5_DIR / "config.json").read_text())
+        processor = json.loads((MUSE_GLIMMER_1_5_DIR / "processor_config.json").read_text())[
+            "image_processor"
+        ]
+        vision = config["vision_config"]
+        assert spec.hf_model_id == "meta-models/Muse-Glimmer-1.5-30B"
+        assert spec.image_token_id == config["image_token_id"]
+        assert spec.patch_size == vision["patch_size"] == processor["patch_size"]
+        assert spec.spatial_merge_size == vision["merge_size"]
+        assert spec.temporal_patch_size == vision["patch_temporal"]
+        # One attention window: the vision export has no window partitioning.
+        assert spec.image_size == vision["pos_emb_height"] * vision["patch_size"]
+        assert spec.num_visual_tokens == 256
+        assert list(spec.image_mean) == processor["image_mean"]
+        assert list(spec.image_std) == processor["image_std"]
+        # The runner divides by 255 itself, so 1.0 here is the processor's 1/255.
+        assert spec.rescale_factor / 255 == pytest.approx(processor["rescale_factor"])

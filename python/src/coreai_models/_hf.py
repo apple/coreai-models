@@ -85,3 +85,40 @@ def is_default_rope_scaling(config: Any) -> bool:
     if scaling is None:
         return True
     return isinstance(scaling, dict) and scaling.get("rope_type", "default") == "default"
+
+
+#: ``quantization_config.quant_method`` values of checkpoints whose weights are packed in a form
+#: only an import path reads (the ``native_quantized`` LLM compression). Read as ordinary
+#: weights they would fail to load, or load as garbage.
+IMPORT_ONLY_QUANT_METHODS: frozenset[str] = frozenset({"fractional_q4"})
+
+
+def checkpoint_quant_method(config: Any) -> str | None:
+    """The ``quantization_config.quant_method`` a Hugging Face config declares, else None.
+
+    ``config`` is a parsed ``config.json`` dict or a config object. For a multimodal checkpoint
+    pass the top-level config: the text sub-config does not carry ``quantization_config``.
+    """
+    if isinstance(config, dict):
+        quantization = config.get("quantization_config")
+    else:
+        quantization = getattr(config, "quantization_config", None)
+    if quantization is None:
+        return None
+    if isinstance(quantization, dict):
+        return quantization.get("quant_method")
+    return getattr(quantization, "quant_method", None)
+
+
+def refuse_import_only_checkpoint(config: Any, reader: str) -> None:
+    """Raise if ``config`` declares packed weights that ``reader`` cannot read.
+
+    Raises:
+        ValueError: if the checkpoint's quant_method is in ``IMPORT_ONLY_QUANT_METHODS``.
+    """
+    method = checkpoint_quant_method(config)
+    if method in IMPORT_ONLY_QUANT_METHODS:
+        raise ValueError(
+            f"{reader} cannot read this checkpoint: its config.json declares packed {method!r} "
+            "weights (quantization_config). Use the full-precision checkpoint."
+        )

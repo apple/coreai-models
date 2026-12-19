@@ -252,6 +252,36 @@ LLM_PRESETS: list[ModelPreset] = [
         131072,
     ),
     ModelPreset(
+        "muse-glimmer-1.5-30b",
+        "meta-models/Muse-Glimmer-1.5-30B",
+        "muse_glimmer",
+        "llm",
+        "macOS",
+        "4bit",
+        "float16",
+        131072,
+        notes=(
+            "Text decoder of the BF16 checkpoint, quantized to int4 per block of 32; the "
+            "quantization-aware-trained INT4 checkpoint is muse-glimmer-1.5-30b-int4. "
+            "Context capped "
+            "at 131072 of the checkpoint's 1048576. No 1.5 drafter (--with-drafter is refused). "
+            "Image input: uv run coreai.vlm.export muse-glimmer-1.5-vl."
+        ),
+    ),
+    ModelPreset(
+        "muse-glimmer-1.5-30b-int4",
+        "meta-models/Muse-Glimmer-1.5-30B-INT4",
+        "muse_glimmer",
+        "llm",
+        "macOS",
+        "native_quantized",
+        "float16",
+        131072,
+        notes=(
+            "Quantization-aware-trained INT4 checkpoint; its 4-bit weights are imported unchanged."
+        ),
+    ),
+    ModelPreset(
         "smollm2-1.7b-instruct",
         "HuggingFaceTB/SmolLM2-1.7B-Instruct",
         "smollm2",

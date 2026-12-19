@@ -506,12 +506,14 @@ def load_tensors_for_keys(
     key_to_file: dict[str, str],
     target_dtype: torch.dtype,
     mmap_views: FileBackedTensors | None = None,
+    *,
+    keep_uncast: Callable[[str], bool] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Load the tensors in ``key_to_file`` (tensor name -> safetensors path), keyed by name.
 
     Tensors are cast to ``target_dtype`` except those whose names contain ``embedding_table`` or
-    ``zero_point``. A tensor that is returned uncast is a view of the file's pages; when
-    ``mmap_views`` is given, it is registered there.
+    ``zero_point``, and those for which ``keep_uncast(name)`` is true. A tensor that is returned
+    uncast is a view of the file's pages; when ``mmap_views`` is given, it is registered there.
     """
     file_to_keys: dict[str, list[str]] = {}
     for key, path in key_to_file.items():
@@ -526,6 +528,7 @@ def load_tensors_for_keys(
                     tensor.dtype != target_dtype
                     and "embedding_table" not in key
                     and "zero_point" not in key
+                    and not (keep_uncast is not None and keep_uncast(key))
                 ):
                     tensor = tensor.to(target_dtype)
                 elif mmap_views is not None:
@@ -571,6 +574,10 @@ class BaseForCausalLM(torch.nn.Module):
     supports_num_layers: bool = True
     # Whether coreai-opt can quantize this model in graph mode (`execution_mode: graph`).
     supports_graph_quantization: bool = True
+    #: ``quantization_config.quant_method`` values whose packed checkpoint weights this model's
+    #: ``from_hf_memory_efficient`` imports unchanged (``checkpoint_quantization=``), for the
+    #: ``native_quantized`` LLM compression. Empty: the model reads float checkpoints only.
+    checkpoint_quantizations: ClassVar[tuple[str, ...]] = ()
     #: The KV cache length the macOS export traces at (capped at the context), and so the
     #: minimum of the caches' sequence Dims.
     trace_kv_cache_seq_len: ClassVar[int] = TRACE_KV_CACHE_SEQ_LEN

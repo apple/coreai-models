@@ -17,7 +17,9 @@ Meta's 30B on-device agentic model (Apache 2.0). Architecture features:
 
 KV cache: split into sliding (ring buffer, fixed size) and global (growing).
 Sliding layers use RingKVCache at window_size capacity; global layers use
-standard KVCache with dynamic sequence length.
+standard KVCache with dynamic sequence length. A sliding query at position p
+attends keys [p - sliding_window + 1, p] (window includes the query), as HF
+transformers, llama.cpp and vLLM do.
 
 Sliding attention is guarded by ``prefill_mode``: prefill reads before writing
 (concat, correct for any query_len); decode writes first (fast; a multi-token
@@ -42,6 +44,7 @@ from coreai_models._constants import (
     SLIDING_VALUE_CACHE_NAME,
     VALUE_CACHE_NAME,
 )
+from coreai_models._hf import checkpoint_quant_method, refuse_import_only_checkpoint
 from coreai_models.hub import BackendName, get_backend, resolve_download_id
 from coreai_models.models.base import (
     BaseForCausalLM,
@@ -54,6 +57,12 @@ from coreai_models.primitives.macos.cache import (
     RingKVCache,
     concat_window_causal_mask,
     ring_window_causal_mask,
+)
+from coreai_models.primitives.macos.fractional_q4 import (
+    FRACTIONAL_Q4,
+    fractional_q4_state_dict,
+    is_fractional_q4_key,
+    replace_with_fractional_q4,
 )
 from coreai_models.primitives.macos.mlp import MLP
 from coreai_models.primitives.macos.rms_norm import RMSNorm, RMSNormPlusOne
@@ -80,6 +89,88 @@ def _sliding_window_mask(
     if prefill_mode:
         return concat_window_causal_mask(query_len, capacity, offset, window_size, device)
     return ring_window_causal_mask(query_len, capacity, offset, window_size, device)
+
+
+_SUPPORTED_LAYER_TYPES = frozenset({"sliding_attention", "full_attention"})
+
+
+def truncate_layer_lists(config, num_layers: int) -> None:
+    """Cut a Muse Glimmer text config's per-layer lists to its first ``num_layers`` entries.
+
+    A ``--num-layers`` export sets ``num_hidden_layers`` to ``num_layers``; the per-layer lists
+    must follow it, or ``_check_supported_text_config`` refuses the config. A list already no
+    longer than ``num_layers`` (or absent) is left alone.
+    """
+    for name in ("layer_types", "layer_rope_theta"):
+        values = getattr(config, name, None)
+        if values is not None and len(values) > num_layers:
+            setattr(config, name, list(values[:num_layers]))
+
+
+def _check_supported_text_config(config) -> None:
+    """Refuse text-config values this decoder would otherwise ignore.
+
+    The decoder reads ``layer_rope_theta`` per layer (0 is NoPE) and builds bias-free
+    projections and a SiLU MLP. It treats every layer that is not ``sliding_attention`` as full
+    attention. A config outside that would export without an error and produce wrong logits.
+    ``rope_parameters.rope_theta`` is only checked, never read: a layer whose RoPE base
+    differs from it is refused rather than silently using the per-layer value.
+
+    Raises:
+        ValueError: on an unsupported ``rope_parameters.rope_type``, ``attention_bias``,
+            ``hidden_activation`` or layer type; on a ``layer_rope_theta`` that is missing or
+            not ``num_hidden_layers`` long; on a 0 (NoPE) entry on a sliding layer or a nonzero
+            entry on a full-attention layer (full layers are NoPE in the published checkpoint);
+            or on a nonzero layer base that differs from ``rope_parameters.rope_theta``.
+    """
+    rope_parameters = getattr(config, "rope_parameters", None) or {}
+    rope_type = rope_parameters.get("rope_type", "default")
+    if rope_type != "default":
+        raise ValueError(
+            f"Muse Glimmer: rope_parameters.rope_type {rope_type!r} is not supported; "
+            "only 'default' RoPE is implemented."
+        )
+    if getattr(config, "attention_bias", False):
+        raise ValueError("Muse Glimmer: attention_bias=True is not supported.")
+    activation = getattr(config, "hidden_activation", "silu")
+    if activation != "silu":
+        raise ValueError(f"Muse Glimmer: hidden_activation {activation!r} is not supported.")
+    layer_types = list(config.layer_types[: config.num_hidden_layers])
+    if len(layer_types) < config.num_hidden_layers:
+        raise ValueError(
+            f"Muse Glimmer: layer_types has {len(layer_types)} entries for "
+            f"{config.num_hidden_layers} layers."
+        )
+    unknown = sorted(set(layer_types) - _SUPPORTED_LAYER_TYPES)
+    if unknown:
+        raise ValueError(
+            f"Muse Glimmer: unsupported layer types {unknown}; "
+            f"expected {sorted(_SUPPORTED_LAYER_TYPES)}."
+        )
+    layer_thetas = getattr(config, "layer_rope_theta", None)
+    if layer_thetas is None or len(layer_thetas) != config.num_hidden_layers:
+        found = "no" if layer_thetas is None else len(layer_thetas)
+        raise ValueError(
+            f"Muse Glimmer: layer_rope_theta has {found} entries for "
+            f"{config.num_hidden_layers} layers."
+        )
+    rope_theta = rope_parameters.get("rope_theta")
+    for layer_idx, (layer_type, theta) in enumerate(zip(layer_types, layer_thetas, strict=True)):
+        if layer_type == "sliding_attention" and not theta:
+            raise ValueError(
+                f"Muse Glimmer: layer {layer_idx} is sliding_attention with layer_rope_theta 0; "
+                "only full_attention layers are NoPE."
+            )
+        if layer_type == "full_attention" and theta:
+            raise ValueError(
+                f"Muse Glimmer: layer {layer_idx} is full_attention with layer_rope_theta "
+                f"{theta}; full_attention layers are NoPE (layer_rope_theta 0)."
+            )
+        if theta and rope_theta is not None and theta != rope_theta:
+            raise ValueError(
+                f"Muse Glimmer: layer {layer_idx} RoPE base {theta} differs from "
+                f"rope_parameters.rope_theta {rope_theta}; only one base is supported."
+            )
 
 
 class Attention(nn.Module):
@@ -244,6 +335,7 @@ class TransformerBlock(nn.Module):
 class MuseGlimmerModel(nn.Module):
     def __init__(self, config) -> None:
         super().__init__()
+        _check_supported_text_config(config)
         self.config = config
         hidden_size = config.hidden_size
         self.sliding_window = config.sliding_window
@@ -312,6 +404,19 @@ class MuseGlimmerModel(nn.Module):
         return h
 
 
+def _fractional_q4_module_names(num_layers: int) -> list[str]:
+    """This model's names for the modules a fractional_q4 checkpoint quantizes: the token
+    embedding, the LM head, and every attention (with its gate) and MLP projection."""
+    names = ["model.embed_tokens", "lm_head"]
+    for i in range(num_layers):
+        names += [
+            f"model.layers.{i}.self_attn.{p}"
+            for p in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")
+        ]
+        names += [f"model.layers.{i}.mlp.{p}" for p in ("gate_proj", "up_proj", "down_proj")]
+    return names
+
+
 class MuseGlimmerForCausalLM(BaseForCausalLM):
     _HF_MODEL_CLASS = None
 
@@ -320,6 +425,8 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
     # A flattened module derives ``prefill`` by trimming ``main``, which writes the ring
     # before attending; the ring needs prefill traced on its own (read before write).
     supports_graph_quantization = False
+    # Packed checkpoint formats `from_hf_memory_efficient` imports unchanged (`native_quantized`).
+    checkpoint_quantizations = (FRACTIONAL_Q4,)
 
     @classmethod
     def _get_reauthored_config(cls, hf_config, max_context_length=None, num_layers=None):
@@ -328,6 +435,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
             text_config.max_position_embeddings = max_context_length
         if num_layers is not None:
             text_config.num_hidden_layers = num_layers
+            truncate_layer_lists(text_config, num_layers)
         return text_config
 
     @override
@@ -341,6 +449,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         num_layers: int | None = None,
         disable_embedding_quantization: bool = False,
         backend: BackendName = "huggingface",
+        checkpoint_quantization: str | None = None,
     ) -> Self:
         return cls.from_hf_memory_efficient(
             huggingface_model_id_or_path,
@@ -351,6 +460,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
             hf_config_attr="text_config",
             hf_state_dict_prefix="model.language_model.",
             backend=backend,
+            checkpoint_quantization=checkpoint_quantization,
         )
 
     @override
@@ -366,8 +476,17 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         hf_state_dict_prefix: str = "model.language_model.",
         disable_embedding_quantization: bool = False,
         backend: BackendName = "huggingface",
+        checkpoint_quantization: str | None = None,
     ) -> Self:
-        """Load text decoder weights shard-by-shard, skipping the vision encoder."""
+        """Load text decoder weights shard-by-shard, skipping the vision encoder.
+
+        ``checkpoint_quantization`` (``fractional_q4``) imports a packed checkpoint's 4-bit
+        weights unchanged instead of reading float weights; it must match the checkpoint's
+        ``quantization_config.quant_method``.
+
+        Raises:
+            ValueError: if ``checkpoint_quantization`` and the checkpoint disagree.
+        """
         import re
 
         model_dir = get_backend(backend).snapshot(
@@ -377,12 +496,40 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
 
         with open(os.path.join(model_dir, "config.json")) as f:
             raw = json.load(f)
+        declared = checkpoint_quant_method(raw)
+        if declared != checkpoint_quantization:
+            raise ValueError(
+                f"{huggingface_model_id_or_path} declares quantization_config.quant_method "
+                f"{declared!r}, but the loader was asked for {checkpoint_quantization!r}. A packed "
+                "fractional_q4 checkpoint exports with --compression native_quantized, any other "
+                "Muse Glimmer checkpoint with a preset that reads float weights."
+            )
         cfg_dict = raw.get(hf_config_attr, raw) if hf_config_attr else raw
         hf_config = SimpleNamespace(**cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
 
         config = cls._get_reauthored_config(hf_config, max_context_length, num_layers=num_layers)
         model = cls(config=config, model_device="meta")
         model.to(dtype=target_dtype)
+        if checkpoint_quantization is not None:
+            if getattr(config, "tie_word_embeddings", False):
+                raise NotImplementedError("fractional_q4 import of tied embeddings")
+            replace_with_fractional_q4(
+                model, _fractional_q4_module_names(config.num_hidden_layers), target_dtype
+            )
+
+        def read(key_to_file: dict[str, str]) -> dict[str, torch.Tensor]:
+            """Tensors for ``key_to_file``: float tensors cast to ``target_dtype``, and each packed
+            module's three tensors as its ``quantized_data`` / ``scale`` / ``minval`` buffers."""
+            if checkpoint_quantization is None:
+                return load_tensors_for_keys(key_to_file, target_dtype)
+            packed = {k: p for k, p in key_to_file.items() if is_fractional_q4_key(k)}
+            plain = {k: p for k, p in key_to_file.items() if k not in packed}
+            tensors = load_tensors_for_keys(plain, target_dtype)
+            packed_tensors = load_tensors_for_keys(
+                packed, target_dtype, keep_uncast=is_fractional_q4_key
+            )
+            tensors.update(fractional_q4_state_dict(packed_tensors, target_dtype))
+            return tensors
 
         safetensors_files = resolve_safetensors_files(model_dir)
 
@@ -411,7 +558,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
                         shared[key] = path
 
         # Load shared params (embed_tokens, norm, lm_head)
-        shared_dict = load_tensors_for_keys(shared, target_dtype)
+        shared_dict = read(shared)
         # Normalize keys: strip "model.language_model." prefix where present
         normalized: dict[str, torch.Tensor] = {}
         prefix = "model.language_model."
@@ -428,7 +575,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         # Load one layer at a time
         for layer_idx in sorted(per_layer.keys()):
             layer_key_to_file = per_layer.pop(layer_idx)
-            layer_sd = load_tensors_for_keys(layer_key_to_file, target_dtype)
+            layer_sd = read(layer_key_to_file)
             del layer_key_to_file
             # Strip prefix → "layers.N.*", then add "model." → "model.layers.N.*"
             remapped: dict[str, torch.Tensor] = {}
@@ -446,6 +593,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
             )
 
         meta_params = [n for n, p in model.named_parameters() if p.is_meta]
+        meta_params += [n for n, b in model.named_buffers() if b.is_meta]
         if meta_params:
             raise RuntimeError(f"Parameters not loaded: {meta_params}")
 
@@ -691,6 +839,9 @@ class MuseGlimmerForCausalLMWithDrafter(MuseGlimmerForCausalLM):
         features = encoder_norm(encoder_fc(cat(h_layer1, h_layer13, ...)))
     """
 
+    # The fused DFlash encoder has no packed weights: the fractional_q4 import is target-only.
+    checkpoint_quantizations = ()
+
     @override
     def _init_model(self, config) -> None:
         super()._init_model(config)
@@ -757,6 +908,7 @@ class MuseGlimmerModelEmbeddings(nn.Module):
 
     def __init__(self, config) -> None:
         super().__init__()
+        _check_supported_text_config(config)
         self.config = config
         hidden_size = config.hidden_size
         self.output_multiplier = getattr(config, "output_multiplier", 1.0)
@@ -769,9 +921,11 @@ class MuseGlimmerModelEmbeddings(nn.Module):
             attention = layer.self_attn
             attention.cache_slot_idx = idx
             if attention.is_sliding:
-                # This variant uses the global cache without a sliding mask. Keep
-                # multi-token prefill causal after disabling the sliding path.
-                attention.sdpa = SDPA(is_causal=True)
+                # This variant keeps every layer's K/V in one linear cache, so the ring path
+                # is off. SDPA's causal window keeps a sliding layer to the last
+                # `sliding_window` keys, the query included (q - k < window), as the ring
+                # masks, HF transformers, llama.cpp and vLLM do.
+                attention.sdpa = SDPA(is_causal=True, window_size=config.sliding_window)
                 attention.is_sliding = False
 
     def forward(
@@ -804,12 +958,14 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
     _HF_MODEL_CLASS = None
 
     @classmethod
+    @override
     def _get_reauthored_config(cls, hf_config, max_context_length=None, num_layers=None):
         text_config = hf_config.text_config if hasattr(hf_config, "text_config") else hf_config
         if max_context_length is not None:
             text_config.max_position_embeddings = max_context_length
         if num_layers is not None:
             text_config.num_hidden_layers = num_layers
+            truncate_layer_lists(text_config, num_layers)
         return text_config
 
     @override
@@ -859,6 +1015,7 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
 
         with open(os.path.join(model_dir, "config.json")) as f:
             raw = json.load(f)
+        refuse_import_only_checkpoint(raw, f"{cls.__name__} (the VLM text decoder)")
         cfg_dict = raw.get(hf_config_attr, raw) if hf_config_attr else raw
         hf_config = SimpleNamespace(**cfg_dict) if isinstance(cfg_dict, dict) else cfg_dict
 

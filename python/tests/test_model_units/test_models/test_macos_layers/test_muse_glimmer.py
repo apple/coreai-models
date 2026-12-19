@@ -14,8 +14,21 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import AutoConfig
 
-from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
+from coreai_models.models.macos.muse_glimmer import (
+    MuseGlimmerForCausalLM,
+    MuseGlimmerForCausalLMEmbeddings,
+    _sliding_window_mask,
+)
+from coreai_models.models.registry import _register_novel_configs
+from coreai_models.primitives.macos.cache import KVCache, RingKVCache
+
+from .._tiny_muse_glimmer import (
+    MUSE_GLIMMER_1_5_DIR,
+    muse_glimmer_1_5_text_config,
+    tiny_muse_glimmer_1_5_config,
+)
 
 
 def _make_glimmer_config(**overrides) -> SimpleNamespace:
@@ -192,7 +205,9 @@ class TestMuseGlimmerForCausalLM:
 
     def test_mutate_state_dict_normalizes_keys(self):
         """_mutate_state_dict should handle both raw and stripped key forms."""
-        config = _make_glimmer_config(num_hidden_layers=1)
+        config = _make_glimmer_config(
+            num_hidden_layers=1, layer_types=["sliding_attention"], layer_rope_theta=[500000]
+        )
         model = MuseGlimmerForCausalLM(config, model_device="cpu")
 
         # Simulate raw checkpoint keys
@@ -216,7 +231,9 @@ class TestMuseGlimmerForCausalLM:
 
     def test_mutate_state_dict_stripped_keys(self):
         """_mutate_state_dict should handle already-stripped keys."""
-        config = _make_glimmer_config(num_hidden_layers=1)
+        config = _make_glimmer_config(
+            num_hidden_layers=1, layer_types=["sliding_attention"], layer_rope_theta=[500000]
+        )
         model = MuseGlimmerForCausalLM(config, model_device="cpu")
 
         sd = {}
@@ -239,3 +256,212 @@ class TestMuseGlimmerForCausalLM:
         attn = model.model.layers[0].self_attn
         assert attn.qk_scale_factor == pytest.approx(3.87, rel=1e-5)
         assert hasattr(attn, "qk_norm")
+
+
+class TestMuseGlimmer15Config:
+    """The published 1.5 config loads, builds the 1.0 decoder, and refuses unsupported values."""
+
+    def test_published_config_loads_through_the_shims(self):
+        _register_novel_configs()
+        config = AutoConfig.from_pretrained(MUSE_GLIMMER_1_5_DIR)
+        text = config.text_config
+        assert config.model_type == "muse_glimmer"
+        assert text.model_type == "muse_glimmer_text"
+        assert text.num_hidden_layers == len(text.layer_types) == len(text.layer_rope_theta) == 52
+        assert text.layer_types == (["sliding_attention"] * 3 + ["full_attention"]) * 13
+        # NoPE exactly on the full-attention layers.
+        assert [theta == 0 for theta in text.layer_rope_theta] == [
+            kind == "full_attention" for kind in text.layer_types
+        ]
+        assert text.sliding_window == 2048
+        assert text.max_position_embeddings == 1048576
+        vision = config.vision_config
+        use_ij = (
+            vision["use_ij_pos_encoding"]
+            if isinstance(vision, dict)
+            else vision.use_ij_pos_encoding
+        )
+        assert use_ij is True
+        assert config.image_token_id == 200092
+
+    def test_tiny_decoder_from_the_published_text_config(self):
+        config = tiny_muse_glimmer_1_5_config()
+        model = MuseGlimmerForCausalLM(config, model_device="cpu")
+        attentions = [layer.self_attn for layer in model.model.layers]
+        assert [a.is_sliding for a in attentions] == [True, True, True, False] * 2
+        assert [a.has_rope for a in attentions] == [True, True, True, False] * 2
+        assert (model.model.n_sliding_layers, model.model.n_global_layers) == (6, 2)
+        assert attentions[0].qk_scale_factor == 3.87
+        assert model.model.output_multiplier == pytest.approx(0.19611613513818404)
+        assert model._softcap == 20.0
+
+    def test_reauthored_config_caps_the_context(self):
+        text = SimpleNamespace(**muse_glimmer_1_5_text_config())
+        reauthored = MuseGlimmerForCausalLM._get_reauthored_config(
+            SimpleNamespace(text_config=text), max_context_length=131072
+        )
+        assert reauthored.max_position_embeddings == 131072
+
+    @pytest.mark.parametrize("num_layers", [2, 4])
+    @pytest.mark.parametrize(
+        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
+    )
+    def test_truncated_1_5_config_passes_the_checks(self, model_class, num_layers):
+        """A --num-layers override trims the per-layer lists with num_hidden_layers.
+
+        The LLM export and the VLM text decoder (vlm/export.py) both reach the config through
+        ``_get_reauthored_config``, and the decoder runs the config checks when it is built.
+        """
+        text = SimpleNamespace(**muse_glimmer_1_5_text_config())
+        config = model_class._get_reauthored_config(
+            SimpleNamespace(text_config=text), num_layers=num_layers
+        )
+        assert config.num_hidden_layers == num_layers
+        assert len(config.layer_types) == len(config.layer_rope_theta) == num_layers
+        model = model_class(config, model_device="meta")
+        assert len(model.model.layers) == num_layers
+
+    @pytest.mark.parametrize(
+        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
+    )
+    def test_1_0_config_passes_the_checks(self, model_class):
+        """The 1.0 checkpoint (`meta-models/Muse-Glimmer-30B`) still builds under the config checks.
+
+        Its config.json differs from the 1.5 fixture only in these text keys (the vision side lacks
+        `use_ij_pos_encoding` and `video_compression_ratio`); the per-layer lists are identical.
+        """
+        text_dict = muse_glimmer_1_5_text_config()
+        text_dict.update(max_position_embeddings=131072, pad_token_id=None)
+        config = model_class._get_reauthored_config(
+            SimpleNamespace(text_config=SimpleNamespace(**text_dict))
+        )
+        model = model_class(config, model_device="meta")
+        assert len(model.model.layers) == 52
+
+    @pytest.mark.parametrize(
+        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
+    )
+    @pytest.mark.parametrize(
+        "override, match",
+        [
+            ({"rope_parameters": {"rope_theta": 500000.0, "rope_type": "yarn"}}, "rope_type"),
+            ({"rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}}, "RoPE base"),
+            ({"attention_bias": True}, "attention_bias"),
+            ({"hidden_activation": "gelu_pytorch_tanh"}, "hidden_activation"),
+            (
+                {"layer_types": ["sliding_attention", "chunked_attention"] * 4},
+                "unsupported layer types",
+            ),
+            ({"layer_rope_theta": [500000.0] * 7}, "layer_rope_theta has 7 entries"),
+            (
+                {"layer_rope_theta": [0.0] + [500000.0] * 7},
+                "layer 0 is sliding_attention with layer_rope_theta 0",
+            ),
+            (
+                {"layer_rope_theta": [500000.0] * 8},
+                "layer 3 is full_attention with layer_rope_theta 500000.0",
+            ),
+        ],
+    )
+    def test_refuses_unsupported_text_config(self, model_class, override, match):
+        config = tiny_muse_glimmer_1_5_config(**override)
+        with pytest.raises(ValueError, match=match):
+            model_class(config, model_device="cpu")
+
+    @pytest.mark.parametrize(
+        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
+    )
+    def test_refuses_a_config_without_layer_rope_theta(self, model_class):
+        config = tiny_muse_glimmer_1_5_config()
+        del config.layer_rope_theta
+        with pytest.raises(ValueError, match="layer_rope_theta has no entries"):
+            model_class(config, model_device="cpu")
+
+
+class TestSlidingWindowBoundary:
+    """A sliding query at position p reads the keys at (p - W, p]: the key at p - W is outside
+    the window and the key at p - W + 1 is inside it.
+
+    Each check perturbs one cached key and value and compares the sliding layer's attention
+    output at the query row. Covers the text decoder's ring cache (prefill concat with a
+    chunk, decode write-first) and the VL decoder's linear cache with the SDPA window.
+    """
+
+    WINDOW = 8
+    # The ring has wrapped twice, so every row's p - W is a cached position.
+    OFFSET = 2 * WINDOW
+
+    @classmethod
+    def _config(cls):
+        return tiny_muse_glimmer_1_5_config(sliding_window=cls.WINDOW)
+
+    @classmethod
+    def _attend(cls, attn, x, k, v, *, ring: bool):
+        query_len = x.shape[1]
+        offset = cls.OFFSET
+        position_ids = torch.arange(offset + query_len, dtype=torch.int32).unsqueeze(0)
+        k, v = k.clone(), v.clone()
+        with torch.no_grad():
+            if ring:
+                prefill = query_len > 1
+                mask = _sliding_window_mask(
+                    prefill, query_len, k.shape[3], offset, cls.WINDOW, x.device
+                )
+                return attn(
+                    x,
+                    position_ids,
+                    offset,
+                    query_len,
+                    sliding_kv_cache=RingKVCache(k, v),
+                    sliding_mask=mask,
+                    prefill_mode=prefill,
+                )
+            return attn(x, position_ids, offset, query_len, global_cache=KVCache(k, v))
+
+    @classmethod
+    def _perturb(cls, k, v, position, *, ring: bool):
+        index = position % cls.WINDOW if ring else position
+        k, v = k.clone(), v.clone()
+        k[0, 0, :, index] += 1.0
+        v[0, 0, :, index] += 1.0
+        return k, v
+
+    @pytest.mark.parametrize(
+        "ring, query_len",
+        [(True, 1), (True, WINDOW), (False, 1), (False, WINDOW)],
+        ids=["ring-decode", "ring-prefill", "linear-decode", "linear-prefill"],
+    )
+    def test_only_keys_inside_the_window_are_read(self, ring, query_len):
+        config = self._config()
+        if ring:
+            model = MuseGlimmerForCausalLM(config, model_device="cpu").float().eval()
+        else:
+            model = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu").float().eval()
+        attn = model.model.layers[0].self_attn  # layer 0 is sliding in the 1.5 pattern
+        if ring:
+            assert attn.is_sliding
+        else:
+            # The embeddings variant keeps the layer in the linear cache, with the window in SDPA.
+            assert not attn.is_sliding
+            assert attn.sdpa.window_size == self.WINDOW
+
+        torch.manual_seed(0)
+        n_kv, head_dim = config.num_key_value_heads, config.head_dim
+        capacity = self.WINDOW if ring else self.OFFSET + query_len
+        x = torch.randn(1, query_len, config.hidden_size)
+        k = torch.randn(1, 1, n_kv, capacity, head_dim)
+        v = torch.randn(1, 1, n_kv, capacity, head_dim)
+        base = self._attend(attn, x, k, v, ring=ring)
+
+        for row in range(query_len):
+            p = self.OFFSET + row
+            outside = self._perturb(k, v, p - self.WINDOW, ring=ring)
+            out = self._attend(attn, x, *outside, ring=ring)
+            # Outside the window the key is masked to exactly zero weight, so the row is unchanged.
+            torch.testing.assert_close(out[:, row], base[:, row], rtol=0, atol=1e-6)
+
+            if p - self.WINDOW + 1 >= self.OFFSET:
+                continue  # that key is in this chunk, not the cache
+            inside = self._perturb(k, v, p - self.WINDOW + 1, ring=ring)
+            out = self._attend(attn, x, *inside, ring=ring)
+            assert (out[:, row] - base[:, row]).abs().max() > 1e-3
