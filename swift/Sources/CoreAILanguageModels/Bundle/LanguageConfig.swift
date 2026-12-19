@@ -337,6 +337,29 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
 
         return result
     }
+
+    /// The chat template source in `tokenizerDir`, from the file swift-transformers renders it from:
+    /// `chat_template.jinja`, else `chat_template.json`, else `tokenizer_config.json`'s `chat_template`.
+    /// Named templates (a list of `name`/`template` entries) are joined with newlines. Nil when there is
+    /// none or it cannot be read.
+    ///
+    /// The `Tokenizer` API does not expose the template, so this reads the files it was loaded from.
+    public static func chatTemplateSource(in tokenizerDir: URL) -> String? {
+        if let jinja = try? String(contentsOf: tokenizerDir.appending(path: "chat_template.jinja"), encoding: .utf8) {
+            return jinja
+        }
+        func template(inJSONFile name: String) -> String? {
+            guard let data = try? Data(contentsOf: tokenizerDir.appending(path: name)),
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            if let template = json["chat_template"] as? String { return template }
+            if let named = json["chat_template"] as? [[String: Any]] {
+                return named.compactMap { $0["template"] as? String }.joined(separator: "\n")
+            }
+            return nil
+        }
+        return template(inJSONFile: "chat_template.json") ?? template(inJSONFile: "tokenizer_config.json")
+    }
 }
 
 /// Vision-specific configuration for VLM bundles.
