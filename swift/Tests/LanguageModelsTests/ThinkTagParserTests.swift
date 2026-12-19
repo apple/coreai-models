@@ -293,6 +293,15 @@ struct ThinkTagParserToolCallExitTests {
         }
     }
 
+    @Test("A malformed tool call block after the close is text, not reasoning")
+    func malformedBlockAfterCloseIsText() {
+        let unread = #"<tool_call>{'name': 'write', 'arguments': {}}</tool_call>"#
+        let result = Self.runSplit("Thinking.\n</think>" + unread + "\nDone.")
+        #expect(result.reasoning == "Thinking.\n")
+        #expect(result.calls.isEmpty)
+        #expect(result.text == unread + "\nDone.")
+    }
+
     @Test("Text between a call and the close makes it a draft, which stays reasoning")
     func callFollowedByTextIsReasoning() {
         for after in [" I used <tool_call> tags.", "\nWaiting for the result.\n"] {

@@ -25,6 +25,11 @@ public struct ToolCallParser: Sendable {
     private let format: Format
     private var buffer: String = ""
     private var isInsideToolCall: Bool = false
+    /// Blocks emitted as `.text` because they held no call the format reads or the stream ended inside them.
+    public private(set) var unparsedBlockCount = 0
+    /// Calls dropped from a block that did yield calls, such as a JSON array element with no `name` or an
+    /// invoke that never closes. Counted from the block's markers, so it is an estimate.
+    public private(set) var droppedCallCount = 0
 
     public init(
         openMarker: String = "<tool_call>",
@@ -44,10 +49,11 @@ public struct ToolCallParser: Sendable {
     /// Emit any pending buffered content as final events.
     ///
     /// Required at end of stream — without it, text held back to wait for a
-    /// possible marker match is silently lost. An unclosed `<tool_call>` block
-    /// at EOS is dropped (malformed JSON is not useful to surface as text).
-    /// Exception: newline-terminated formats (e.g. Mistral's `[TOOL_CALLS]`)
-    /// have no trailing close token, so the buffered content is parsed on EOS.
+    /// possible marker match is silently lost. A block the stream ends inside
+    /// is emitted as text, open marker included. Exception: newline-terminated
+    /// formats (e.g. Mistral's `[TOOL_CALLS]`) have no trailing close token, so
+    /// the buffered content is parsed on EOS first, and is text only if no call
+    /// is read.
     public mutating func flush() -> [Event] {
         drain(isFinal: true)
     }
@@ -65,7 +71,7 @@ public struct ToolCallParser: Sendable {
     private mutating func processMarker(at range: Range<String.Index>, events: inout [Event]) {
         let before = String(buffer[buffer.startIndex..<range.lowerBound])
         if isInsideToolCall {
-            events.append(contentsOf: parseToolCalls(from: before))
+            events.append(contentsOf: blockEvents(before, close: String(buffer[range])))
         } else if !before.isEmpty {
             events.append(.text(before))
         }
@@ -75,9 +81,8 @@ public struct ToolCallParser: Sendable {
     private mutating func processRemainder(of events: inout [Event], isFinal: Bool) {
         if isInsideToolCall {
             guard isFinal else { return }
-            if closeMarker == "\n" {
-                events.append(contentsOf: parseToolCalls(from: buffer))
-            }
+            // A newline-closed block ends at the end of the reply, so it is whole; any other is cut off.
+            events.append(contentsOf: blockEvents(buffer, close: closeMarker == "\n" ? "" : nil))
             buffer = ""
         } else {
             let safe = isFinal ? buffer.endIndex : lastSafeIndex(in: buffer, forTag: openMarker)
@@ -86,6 +91,59 @@ public struct ToolCallParser: Sendable {
                 if !toEmit.isEmpty { events.append(.text(toEmit)) }
                 buffer = String(buffer[safe...])
             }
+        }
+    }
+
+    /// The events for the block `body`, closed by `close` (nil if the stream ended inside it). A block with no
+    /// call the format reads, or that never closed, is text exactly as written, markers included. If only the
+    /// part after the last open marker in `body` is a call, the part before that marker is text.
+    private mutating func blockEvents(_ body: String, close: String?) -> [Event] {
+        if let close {
+            let calls = readCalls(from: body)
+            if !calls.isEmpty { return calls }
+            if !openMarker.isEmpty, let lastOpen = body.range(of: openMarker, options: .backwards) {
+                let inner = readCalls(from: String(body[lastOpen.upperBound...]))
+                if !inner.isEmpty {
+                    let before = String(body[..<lastOpen.lowerBound])
+                    // The first marker opened a block that held no call, so it counts as unread.
+                    if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { unparsedBlockCount += 1 }
+                    return [.text(openMarker + before)] + inner
+                }
+            }
+        }
+        unparsedBlockCount += 1
+        return [.text(openMarker + body + (close ?? ""))]
+    }
+
+    /// The calls `body` holds. Calls it appears to hold but that were not read are added to `droppedCallCount`.
+    private mutating func readCalls(from body: String) -> [Event] {
+        let calls = parseToolCalls(from: body)
+        if !calls.isEmpty {
+            droppedCallCount += max(0, apparentCallCount(in: body) - calls.count)
+        }
+        return calls
+    }
+
+    /// How many calls `body` appears to hold, from its invoke, function or array markers.
+    private func apparentCallCount(in body: String) -> Int {
+        func count(_ marker: String) -> Int {
+            body.components(separatedBy: marker).count - 1
+        }
+        switch format {
+        case .atem:
+            return count("<atem:invoke")
+        case .xmlFunction:
+            return count("<function=")
+        case .json:
+            // JSON wins when it reads anything; otherwise the body is the Qwen3-Coder XML fallback.
+            if Self.parseJSONToolCalls(from: body).isEmpty { return count("<function=") }
+            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), let data = trimmed.data(using: .utf8),
+                let array = try? JSONSerialization.jsonObject(with: data) as? [Any]
+            {
+                return array.count
+            }
+            return 1
         }
     }
 
