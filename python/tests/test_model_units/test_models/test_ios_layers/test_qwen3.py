@@ -586,6 +586,20 @@ class TestQwen3iOSTransformerBlock(Qwen3iOSComponentTestBase):
         )
 
 
+class TestNEQwen3RopeScalingGuard:
+    """The iOS model refuses RoPE scaling it does not implement."""
+
+    def test_yarn_rope_scaling_is_refused(self):
+        config = _make_ne_qwen3_config()
+        config.rope_scaling = {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 32,
+        }
+        with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+            Qwen3ForCausalLMForiOS(config, model_device="cpu", disable_embedding_quantization=True)
+
+
 @pytest.mark.slow
 class TestQwen3iOSForCausalLM(ForCausalLMTestBase):
     _toy_model_id = "yujiepan/qwen3-tiny-random"

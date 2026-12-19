@@ -480,6 +480,22 @@ struct ConstrainedSessionHandleIdentityTests {
     }
 }
 
+@Suite("Constrained session jump-forward tokens")
+struct ConstrainedSessionJumpForwardTests {
+    @Test("Jump-forward text is tokenized without special tokens, so no BOS is prepended")
+    func jumpForwardTextHasNoSpecialTokens() throws {
+        // The tokenizer prepends BOS (ID 1) to whole prompts; forced text is a fragment and must not get one.
+        let tokenizer = MockTokenizer(prependsBos: true)
+        let schema = #"{"type": "object", "properties": {"a": {"type": "integer"}}}"#
+        let session = try ConstrainedGenerationSession(
+            jsonSchema: schema, tokenizer: tokenizer, vocabSize: 256, vocabType: .raw, stopTokenIds: [2],
+            maxWhitespaceCount: 32)
+        let handle = ConstrainedSessionHandle(session: session, tokenizer: tokenizer)
+        #expect(handle.tokenizeForJumpForward("ab") == [97, 98])
+        #expect(handle.tokenizeForJumpForward("") == [])
+    }
+}
+
 /// The one-session cache the pipelined engine keeps (`ConstrainedSessionSlot`), where a session was
 /// once handed to a request with other stop tokens.
 @Suite("Constrained session slot")

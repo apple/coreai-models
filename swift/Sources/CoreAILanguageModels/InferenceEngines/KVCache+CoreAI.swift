@@ -86,9 +86,8 @@ protocol CoreAIKVCache {
 enum KVCacheFactory {
     /// Detect if the model supports dynamic KV cache sizing.
     ///
-    /// Dynamic sizing is supported when the sequence dimension in the KV cache
-    /// output shape is `-1` (dynamic). This is set when the model is exported
-    /// with `--dynamic-sized-kvcache-gpu` flag.
+    /// Dynamic sizing is supported for models whose KV cache has a dynamic sequence
+    /// dimension: the sequence dimension in the KV cache output shape is `-1`.
     ///
     /// - Parameter keyReqs: Tensor requirements for key cache from graph descriptor
     /// - Returns: true if the model supports dynamic KV cache sizing
@@ -125,7 +124,7 @@ enum KVCacheFactory {
     /// Create a KV cache based on the specified options.
     ///
     /// For `.auto` strategy, this factory auto-selects:
-    /// - `GrowingKVCache` for models with dynamic seqDim (exported with `--dynamic-sized-kvcache-gpu`)
+    /// - `GrowingKVCache` for models whose KV cache has a dynamic sequence dimension
     /// - `StaticKVCache` for legacy models with fixed seqDim
     ///
     /// - Parameters:
@@ -163,7 +162,7 @@ enum KVCacheFactory {
         if options.kvCacheStrategy != .auto && options.kvCacheStrategy != .fixedSize && !isDynamic {
             throw KVCacheError.unsupportedStrategy(
                 "Strategy '\(options.kvCacheStrategy.rawValue)' requires dynamic KV cache support. "
-                    + "Model has fixed seqDim. Re-export with --dynamic-sized-kvcache-gpu flag."
+                    + "This model's KV cache has a fixed sequence length; use the auto or fixedSize strategy."
             )
         }
 
