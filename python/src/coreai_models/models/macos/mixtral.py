@@ -11,7 +11,7 @@ from transformers.models.mixtral.modeling_mixtral import (
 )
 from typing_extensions import Self, override
 
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.rms_norm import RMSNorm
@@ -67,6 +67,7 @@ class Attention(nn.Module):
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
         self.sdpa = SDPA(is_causal=True, scale=head_dim**-0.5)
+        assert is_default_rope_scaling(config), f"unsupported rope_scaling: {config.rope_scaling}"
         self.rope = initialize_rope(base=resolve_rope_theta(config))
 
     def forward(

@@ -1191,3 +1191,11 @@ class TestMixtralForCausalLM(ForCausalLMTestBase):
     _model_class = CoreaiTorchMixtralForCausalLM
     _test_weight_activation_quantization = True
     _test_eager_activation_quantization = True
+
+
+def test_rope_scaling_is_refused():
+    """The model only builds default RoPE, so a scaled config must not load."""
+    config = _make_mixtral_config()
+    config.rope_scaling = {"rope_type": "yarn", "factor": 4.0}
+    with pytest.raises(AssertionError, match="unsupported rope_scaling"):
+        MixtralForCausalLM(config, model_device="cpu")
