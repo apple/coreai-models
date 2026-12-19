@@ -33,7 +33,7 @@ struct ChatTemplateRenderingTests {
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: Self.template)
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let tokens = tokenizeMessages(
+        let tokens = try tokenizeMessages(
             request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: nil)
         return tokenizer.decode(tokens: tokens)
     }
@@ -62,5 +62,30 @@ struct ChatTemplateRenderingTests {
                 [CALL]{"name": "search", "arguments": {"limit": 3, "query": "files"}}<limit=3><query=files>[tool]a.txt
 
                 """)
+    }
+
+    @Test("A request the chat template refuses is a 400 naming the template's error, not a plain-text prompt")
+    func templateFailureIsBadRequest() async throws {
+        // As Qwen4's template does for a reasoning_effort it does not know.
+        let template = """
+            {%- if reasoning_effort == 'off' %}{{ raise_exception('Unknown reasoning_effort: off') }}{% endif -%}
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"model": "m", "messages": [{"role": "user", "content": "Hi"}]}"#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+
+        let rendered = try tokenizeMessages(
+            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil)
+        #expect(tokenizer.decode(tokens: rendered) == "[user]Hi")
+
+        let error = #expect(throws: ServerError.self) {
+            try tokenizeMessages(request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil)
+        }
+        #expect(error?.isBadRequest == true)
+        #expect(error?.localizedDescription.contains("Unknown reasoning_effort: off") == true)
     }
 }
