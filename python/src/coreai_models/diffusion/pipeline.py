@@ -383,15 +383,7 @@ def _save_tokenizer(model_id: str, output_path: Path, hf_pipe: Any, overwrite: b
 
         logger.info(f"Saving {subdir}...")
         try:
-            try:
-                model_dir = Path(
-                    snapshot_download(
-                        model_id,
-                        allow_patterns=[f"{subdir}/*"],
-                    )
-                )
-            except Exception:
-                model_dir = Path(snapshot_download(model_id, allow_patterns=[f"{subdir}/*"]))
+            model_dir = Path(snapshot_download(model_id, allow_patterns=[f"{subdir}/*"]))
 
             src_dir = model_dir / subdir
             if not src_dir.exists():
