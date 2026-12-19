@@ -206,6 +206,10 @@ struct LLMServer: AsyncParsableCommand {
         } catch {
             throw ValidationError("\(error)")
         }
+        // The startup defaults run() passes to SamplingConfiguration, which traps on these.
+        if let error = SamplingConfiguration.parameterError(temperature, topK, topP, minP) {
+            throw ValidationError(error.message(naming: error.parameter.commandLineFlag))
+        }
     }
 
     func run() async throws {
@@ -395,5 +399,23 @@ struct LLMServer: AsyncParsableCommand {
         print("")
 
         try await startServer(state: state, port: port)
+    }
+}
+
+extension SamplingParameterError.Parameter {
+    /// The `llm-server` flag that sets this startup default. The server takes only the four
+    /// sampling defaults below, so `validate()` never reports the others.
+    fileprivate var commandLineFlag: String {
+        switch self {
+        case .temperature: "--temperature"
+        case .topK: "--top-k"
+        case .topP: "--top-p"
+        case .minP: "--min-p"
+        case .repetitionPenalty: "--repetition-penalty"
+        case .repetitionPenaltyWindow: "--repetition-penalty-window"
+        case .frequencyPenalty: "--frequency-penalty"
+        case .presencePenalty: "--presence-penalty"
+        case .backend: "--sampler"
+        }
     }
 }
