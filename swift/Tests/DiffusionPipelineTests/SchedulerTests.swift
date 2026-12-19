@@ -22,6 +22,19 @@ struct DeprecatedRNGTests {
     }
 }
 
+@Suite("Noise generation")
+struct NoiseGenerationTests {
+    @Test("NVIDIA noise draws one batch, matching a whole-tensor randn")
+    func nvidiaNoiseDrawsOneBatch() {
+        let generated = generateNoise(count: 16, seed: 42, sourceType: .nvidia)
+        let expected: [Float] = {
+            var r = NvRandomSource(seed: 42)
+            return r.normalArray([16])
+        }()
+        #expect(generated == expected)
+    }
+}
+
 @Suite("Schedulers")
 struct SchedulerTests {
     @Test("DiscreteFlow timesteps constructed correctly")
