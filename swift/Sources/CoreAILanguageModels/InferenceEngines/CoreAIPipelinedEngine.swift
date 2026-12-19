@@ -694,6 +694,9 @@ struct EngineImpl: ~Copyable {
     // Descriptor layout
     let inputLayout: InputLayout
 
+    /// The `ngram_ids` input's buffers and decode kernel, for a graph that takes it.
+    let ngram: NgramPipelinedInputs?
+
     // Base descriptors for shape resolution (preferredStrides, not contiguous)
     let inputIdsBaseDesc: NDArrayDescriptor
     let positionIdsBaseDesc: NDArrayDescriptor
@@ -767,10 +770,11 @@ struct EngineImpl: ~Copyable {
                 "Cannot find function '\(config.function)' in model")
         }
 
-        // Validate: 2 inputs, 1+ output, 2+ states (KV pair + any persistent states)
-        guard descriptor.inputNames.count == 2 else {
+        // Validate: 2 inputs (3 with `ngram_ids`), 1+ output, 2+ states (KV pair + any persistent states)
+        let ngramInput = try NgramHasher.resolve(descriptor: descriptor, config: config.ngramHash)
+        guard descriptor.inputNames.count == (ngramInput == nil ? 2 : 3) else {
             throw InferenceRuntimeError.invalidInputType(
-                "Expected 2 inputs, got \(descriptor.inputNames.count): \(descriptor.inputNames)")
+                "Expected 2 inputs (3 with ngram_ids), got \(descriptor.inputNames.count): \(descriptor.inputNames)")
         }
         guard descriptor.outputNames.count >= 1 else {
             throw InferenceRuntimeError.invalidOutputType(
@@ -946,6 +950,12 @@ struct EngineImpl: ~Copyable {
             initialCapacity: logitsInitialCapacity
         )
 
+        let ngramInputs = try ngramInput.map {
+            try NgramPipelinedInputs(
+                device: device, hasher: $0.hasher, descriptor: $0.descriptor,
+                maxContextLength: config.maxContextLength)
+        }
+
         // Load inference function
         guard let fn = try model.loadFunction(named: config.function) else {
             throw InferenceRuntimeError.genericError(
@@ -981,6 +991,7 @@ struct EngineImpl: ~Copyable {
         self.keyCacheScalarType = keyCacheDesc.scalarType
         self.valueCacheScalarType = valueCacheDesc.scalarType
         self.inputLayout = layout
+        self.ngram = ngramInputs
         self.inputIdsBaseDesc = inputIdsDesc
         self.positionIdsBaseDesc = posIdsDesc
         self.logitsBaseDesc = logitsDesc
@@ -1041,7 +1052,8 @@ struct EngineImpl: ~Copyable {
     private mutating func encodeGraphStep(
         tokens: some Collection<Int32>, queryLength: Int, currentStep: Int
     ) async throws -> (logitsBuffer: MTLBuffer, logitsOffset: Int) {
-        // The strides first: they can throw, and nothing after them can until the encode.
+        // Resolve the strides first: they can throw. Before the encode, only queuing the n-gram ids
+        // kernel can also throw, and it runs before the gate slot is taken.
         let posLength = processedTokenCount + queryLength
         let tokenShape = [1, queryLength]
         let tokenStrides = try resolvedStrides(descriptor: inputIdsBaseDesc, shape: tokenShape)
@@ -1049,6 +1061,7 @@ struct EngineImpl: ~Copyable {
         let posStrides = try resolvedStrides(descriptor: positionIdsBaseDesc, shape: posShape)
         let logitsShape = [1, queryLength, vocabSize]
         let logitsStrides = try resolvedStrides(descriptor: logitsBaseDesc, shape: logitsShape)
+        let ngramStrides = try ngram?.strides(queryLength: queryLength)
 
         // PrepareStep: write tokens + build views
         let prepareSpan = InstrumentsProfiler.beginPrepareStep(
@@ -1099,10 +1112,23 @@ struct EngineImpl: ~Copyable {
             strides: posStrides
         )
 
-        let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+        var asyncInputs: [String: InferenceFunction.AsyncValue] = [
             inputIdsName: tokenValue,
             positionIdsName: posValue,
         ]
+        if let ngram, let ngramStrides {
+            if tokens.isEmpty {
+                // Decode: the token is still on the GPU, in the buffer `tokenValue` reads. The kernel
+                // follows the previous step's sampler on the queue and precedes this graph call.
+                try ngram.encodeDecodeStep(
+                    sampledTokenIn: decodeOutputBuffers[(step + pipelineDepth - 1) % pipelineDepth],
+                    at: processedTokenCount, on: pipelineQueue)
+            } else {
+                ngram.writeIDs(of: tokens, at: processedTokenCount)
+            }
+            asyncInputs[NgramHasher.inputName] = ngram.value(
+                at: processedTokenCount, queryLength: queryLength, strides: ngramStrides)
+        }
 
         // Build States as AsyncMutableValue (KV cache, in-place update)
         let keyBuffer = kvCache.keyBinding.metalBuffer
@@ -1785,10 +1811,23 @@ struct EngineImpl: ~Copyable {
             strides: posStrides
         )
 
-        let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+        var asyncInputs: [String: InferenceFunction.AsyncValue] = [
             inputIdsName: tokenValue,
             positionIdsName: posValue,
         ]
+        if let ngram {
+            let ngramStrides = try ngram.strides(queryLength: queryLength)
+            if tokens.isEmpty {
+                // Decode: the loop waited for the previous step's sample, which its sampler left at the
+                // start of the token buffer, where `tokenValue` reads it.
+                let sampled = inputTokensBuffer.contents().bindMemory(to: Int32.self, capacity: 1)[0]
+                ngram.writeIDs(of: [sampled], at: processedTokenCount)
+            } else {
+                ngram.writeIDs(of: tokens, at: processedTokenCount)
+            }
+            asyncInputs[NgramHasher.inputName] = ngram.value(
+                at: processedTokenCount, queryLength: queryLength, strides: ngramStrides)
+        }
 
         let keyBuffer = kvCache.keyBinding.metalBuffer
         let keyShape = kvCache.keyBinding.layout.shape
@@ -2014,9 +2053,15 @@ struct EngineImpl: ~Copyable {
             unsafeBuffer: cachePosBuffer, byteOffset: 0,
             scalarType: .int32, shape: posShape, strides: posStrides)
 
-        let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+        var asyncInputs: [String: InferenceFunction.AsyncValue] = [
             inputIdsName: tokenValue, positionIdsName: posValue,
         ]
+        if let ngram {
+            let ngramStrides = try ngram.strides(queryLength: queryLength)
+            ngram.writeIDs(of: tokens, at: processedTokenCount)
+            asyncInputs[NgramHasher.inputName] = ngram.value(
+                at: processedTokenCount, queryLength: queryLength, strides: ngramStrides)
+        }
 
         let keyBuffer = kvCache.keyBinding.metalBuffer
         let keyShape = kvCache.keyBinding.layout.shape
@@ -2147,9 +2192,14 @@ struct EngineImpl: ~Copyable {
             let posValue = unsafe InferenceFunction.AsyncValue(
                 unsafeBuffer: cachePosBuffer, byteOffset: 0,
                 scalarType: .int32, shape: pShape, strides: pStrides)
-            let asyncInputs: [String: InferenceFunction.AsyncValue] = [
+            var asyncInputs: [String: InferenceFunction.AsyncValue] = [
                 inputIdsName: tokenValue, positionIdsName: posValue,
             ]
+            if let ngram {
+                ngram.writeWarmupIDs(count: shape)
+                asyncInputs[NgramHasher.inputName] = ngram.value(
+                    at: 0, queryLength: shape, strides: try ngram.strides(queryLength: shape))
+            }
 
             let keyBuffer = kvCache.keyBinding.metalBuffer
             let kShape = kvCache.keyBinding.layout.shape

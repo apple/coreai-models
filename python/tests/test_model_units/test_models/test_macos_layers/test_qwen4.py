@@ -11,6 +11,7 @@ chunked decoding carries every state, and the export contract and metadata.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -551,3 +552,30 @@ def test_default_4bit_preset_prepares_the_tiny_model():
     )
     prepared = Quantizer(model, config).prepare(example_inputs=args, dynamic_shapes=None)
     assert prepared is not None
+
+
+_SWIFT_RESOURCES = Path(__file__).resolve().parents[5] / "swift/Tests/LanguageModelsTests/Resources"
+
+
+def test_language_metadata_matches_the_swift_golden():
+    """The language block a Qwen4 export adds is the golden file the Swift tests decode
+    (``NgramHashMetadataTests``); change both together."""
+    _register_novel_configs()
+    config = AutoConfig.for_model("qwen4_moe", text_config=_real_text_config().to_dict())
+    golden = json.loads((_SWIFT_RESOURCES / "qwen4_language_metadata.json").read_text())
+    assert json.loads(json.dumps(qwen4_language_metadata("unused", config))) == golden
+
+
+def test_ngram_ids_match_the_swift_golden():
+    """``hash_ids`` gives the ids of the golden file the Swift hasher tests read
+    (``NgramHasherTests``); change both together."""
+    golden = json.loads((_SWIFT_RESOURCES / "qwen4_ngram_golden.json").read_text())
+    emb = _real_embedding()
+    assert emb.hash_constants() == golden["constants"]["real"]
+    for case in golden["cases"]:
+        constants = golden["constants"][case["config"]]
+        emb.multipliers = constants["multipliers"]
+        emb.head_vocab_sizes = constants["head_primes"]
+        assert emb.hash_constants() == constants, case["config"]
+        history = torch.tensor([constants["initial_history"] + case["tokens"]], dtype=torch.int32)
+        assert emb.hash_ids(history)[0].tolist() == case["ids"], (case["config"], case["case"])

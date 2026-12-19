@@ -335,9 +335,11 @@ struct LLMServer: AsyncParsableCommand {
                 print("Batched serving: \(rows) concurrent requests (asset max batch \(bundle.maxBatchSize))")
             }
         } else if requested != .count(1), !supportsBatching {
-            print(
-                "⚠️  --concurrent-requests \(concurrentRequests): serving one request at a time. Batched serving needs "
-                    + "the coreai-sequential engine and an asset exported with --attention-mask batched.")
+            let reason =
+                bundle.language.ngramHash != nil
+                ? "Batched serving does not support n-gram bundles (language.ngram_hash)."
+                : "Batched serving needs the coreai-sequential engine and an asset exported with --attention-mask batched."
+            print("⚠️  --concurrent-requests \(concurrentRequests): serving one request at a time. \(reason)")
         }
 
         let state = ServerState(

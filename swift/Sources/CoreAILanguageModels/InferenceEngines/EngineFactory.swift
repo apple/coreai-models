@@ -87,14 +87,15 @@ public struct EngineFactory: Sendable {
     ///
     /// - Parameters:
     ///   - bundle: The parsed language bundle (LLM or VLM).
-    ///   - options: Engine options; chunking overrides are applied here so the engine receives an
-    ///     already-resolved config.
+    ///   - options: Engine options. The bundle's prefill chunk size and threshold apply where
+    ///     `options` leaves them `nil`; values the caller set win.
     /// - Returns: A configured inference engine.
     public static func createEngine(
         bundle: LanguageModelBundle,
         options: EngineOptions = EngineOptions()
     ) async throws -> any InferenceEngine {
         try bundle.modelBundle.validateModelAssets()
+        let options = resolvingPrefillChunking(options, language: bundle.language)
 
         let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
 
@@ -115,12 +116,21 @@ public struct EngineFactory: Sendable {
         }
 
         // The bundle knows its own sidecars; assets passed explicitly still win.
-        let options = options.mergingTensorData(bundle.tensorData)
+        let engineOptions = options.mergingTensorData(bundle.tensorData)
 
         // Standard single-asset LLM: build the config and delegate to the asset/URL path.
         let engineConfig = ModelConfig(bundle: bundle)
         let configData = try JSONEncoder().encode(engineConfig)
-        return try await createEngine(config: configData, modelURL: languageModelURL, options: options)
+        return try await createEngine(config: configData, modelURL: languageModelURL, options: engineOptions)
+    }
+
+    /// `options` with the bundle's prefill chunk size and threshold (metadata `language.prefill_chunk_size` and
+    /// `prefill_chunk_threshold`) filled in where the caller left them `nil`; values the caller set win.
+    static func resolvingPrefillChunking(_ options: EngineOptions, language: LanguageConfig) -> EngineOptions {
+        var resolved = options
+        resolved.prefillChunkSize = options.prefillChunkSize ?? language.prefillChunkSize
+        resolved.prefillChunkThreshold = options.prefillChunkThreshold ?? language.prefillChunkThreshold
+        return resolved
     }
 
     /// Assemble the VLM config from a bundle, applying chunking overrides to the base config.
@@ -135,6 +145,10 @@ public struct EngineFactory: Sendable {
         guard let visionConfig = bundle.visionConfig else {
             throw InferenceRuntimeError.invalidArgument(
                 "VLM bundle missing 'vision' config in metadata.json")
+        }
+        guard bundle.language.ngramHash == nil else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.ngram_hash (an ngram_ids graph input) is not supported for vision-language bundles")
         }
         var baseConfig = ModelConfig(
             name: bundle.name,
@@ -244,6 +258,10 @@ public struct EngineFactory: Sendable {
             throw InferenceRuntimeError.invalidArgument("\(bundle.name) does not declare language.latent_reasoning")
         }
         try reasoning.requireSupportedDecoderInputs()
+        guard bundle.language.ngramHash == nil else {
+            throw InferenceRuntimeError.invalidArgument(
+                "language.ngram_hash (an ngram_ids graph input) is not supported by the latent-reasoning engines")
+        }
         switch options.prefillGraphPolicy {
         case .auto, .on: break
         case .off: throw InferenceRuntimeError.invalidArgument("latent reasoning needs the prefill graph")
@@ -254,10 +272,11 @@ public struct EngineFactory: Sendable {
         }
         try bundle.modelBundle.validateModelAssets()
         let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        let chunking = resolvingPrefillChunking(options, language: bundle.language)
         var config = ModelConfig(bundle: bundle)
         config.applyChunkingOverrides(
-            prefillChunkSize: options.prefillChunkSize ?? bundle.language.prefillChunkSize,
-            prefillChunkThreshold: options.prefillChunkThreshold ?? bundle.language.prefillChunkThreshold)
+            prefillChunkSize: chunking.prefillChunkSize,
+            prefillChunkThreshold: chunking.prefillChunkThreshold)
         return (config, languageModelURL)
     }
 
@@ -293,6 +312,7 @@ public struct EngineFactory: Sendable {
         let modelDefinition: ModelSource.ModelDefinition
         let overrides: LanguageOverrides?
         let states: [String: StateKind]?
+        let ngramHash: NgramHashConfig?
     }
 
     /// Parses config data using the unified config handler.
@@ -306,7 +326,8 @@ public struct EngineFactory: Sendable {
             function: config.function,
             modelDefinition: config.resolvedModelDefinition,
             overrides: config.overrides,
-            states: config.states
+            states: config.states,
+            ngramHash: config.ngramHash
         )
     }
 
@@ -427,7 +448,8 @@ public struct EngineFactory: Sendable {
             serializedModel: [modelURL.lastPathComponent],
             function: config.function,
             overrides: config.overrides,
-            states: config.states
+            states: config.states,
+            ngramHash: config.ngramHash
         )
 
         modelConfig.applyChunkingOverrides(

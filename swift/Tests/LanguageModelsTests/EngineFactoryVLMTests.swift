@@ -104,4 +104,59 @@ struct EngineFactoryVLMTests {
             }
         }
     }
+
+    @Test("makeVLMConfig refuses a bundle with language.ngram_hash")
+    func refusesNgramHash() throws {
+        let metadata = Self.vlmMetadata
+            .replacingOccurrences(of: #""metadata_version": "0.2""#, with: #""metadata_version": "0.4""#)
+            .replacingOccurrences(
+                of: "\"max_context_length\": 8192,",
+                with: "\"max_context_length\": 8192,\n\(NgramHashMetadataTests.ngramHashField),")
+        let bundle = try LanguageModelBundle(at: try Self.tempBundle(metadata))
+        let mainURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        let error = #expect(throws: InferenceRuntimeError.self) {
+            _ = try EngineFactory.makeVLMConfig(bundle: bundle, languageModelURL: mainURL, options: EngineOptions())
+        }
+        #expect(error?.localizedDescription.contains("ngram_hash") == true)
+    }
+}
+
+@Suite("EngineFactory bundle prefill chunking")
+struct EngineFactoryPrefillChunkingTests {
+    private static func language(size: Int?, threshold: Int?) -> LanguageConfig {
+        LanguageConfig(
+            tokenizer: "test-tokenizer",
+            vocabSize: 1024,
+            maxContextLength: 4096,
+            prefillChunkSize: size,
+            prefillChunkThreshold: threshold)
+    }
+
+    @Test("bundle prefill chunking fills options left nil")
+    func fillsNil() {
+        let resolved = EngineFactory.resolvingPrefillChunking(
+            EngineOptions(), language: Self.language(size: 63, threshold: 63))
+
+        #expect(resolved.prefillChunkSize == 63)
+        #expect(resolved.prefillChunkThreshold == 63)
+    }
+
+    @Test("explicit options win over the bundle's prefill chunking")
+    func explicitWins() {
+        let resolved = EngineFactory.resolvingPrefillChunking(
+            EngineOptions(prefillChunkSize: 128, prefillChunkThreshold: 256),
+            language: Self.language(size: 63, threshold: 63))
+
+        #expect(resolved.prefillChunkSize == 128)
+        #expect(resolved.prefillChunkThreshold == 256)
+    }
+
+    @Test("no bundle chunking leaves options nil")
+    func noBundleChunking() {
+        let resolved = EngineFactory.resolvingPrefillChunking(
+            EngineOptions(), language: Self.language(size: nil, threshold: nil))
+
+        #expect(resolved.prefillChunkSize == nil)
+        #expect(resolved.prefillChunkThreshold == nil)
+    }
 }

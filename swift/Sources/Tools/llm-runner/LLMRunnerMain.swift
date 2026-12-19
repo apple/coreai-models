@@ -675,7 +675,36 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             print("Error: \(problem)")
             throw ExitCode.failure
         }
+        // Refuse before any engine loads. The draft bundle is read for its metadata only.
+        if speculating {
+            let draft = try draftModel.map { raw -> LanguageModelBundle in
+                guard let url = resolver.resolve(raw) else {
+                    print("Error: \(resolver.notFoundError(for: raw))")
+                    throw ExitCode.failure
+                }
+                return try LanguageModelBundle(from: url.path)
+            }
+            if let problem = speculativeDecodingProblem(target: bundle, draft: draft) {
+                print("Error: \(problem)")
+                throw ExitCode.failure
+            }
+        }
         try await runModel(path: resolvedPath, resolver: resolver)
+    }
+
+    /// Why speculative decoding cannot run on these bundles, or nil. The speculative engines take no
+    /// `ngram_ids` input, so a target or draft bundle that declares `language.ngram_hash` is refused.
+    func speculativeDecodingProblem(target: LanguageModelBundle, draft: LanguageModelBundle?) -> String? {
+        let flags = "Speculative decoding runs with --draft-model, --prompt-lookup or --speculative."
+        if target.language.ngramHash != nil {
+            return "target \(target.name) declares language.ngram_hash (an ngram_ids input), which speculative "
+                + "decoding does not support. \(flags)"
+        }
+        if let draft, draft.language.ngramHash != nil {
+            return "draft \(draft.name) declares language.ngram_hash (an ngram_ids input), which speculative "
+                + "decoding does not support. \(flags)"
+        }
+        return nil
     }
 
     func validateAndResolveModelPath(resolver: ModelPaths) throws -> String {

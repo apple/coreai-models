@@ -41,8 +41,11 @@ public struct ModelBundle: Sendable {
     /// their own blocks without re-reading the file.
     public let raw: Data
 
+    /// The `metadata_version` that adds `language.ngram_hash` to 0.3.
+    package static let ngramHashMetadataVersion = "0.4"
+
     /// `metadata_version` values this runtime loads. Any other version is rejected.
-    private static let supportedMetadataVersions = ["0.3", "0.2"]
+    private static let supportedMetadataVersions = [ngramHashMetadataVersion, "0.3", "0.2"]
 
     // MARK: - Component Keys
 

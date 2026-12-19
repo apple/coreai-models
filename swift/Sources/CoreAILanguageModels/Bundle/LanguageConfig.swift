@@ -137,6 +137,9 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
     public let eosTokenIds: [Int32]
     /// Latent-reasoning decoding settings (`latent_reasoning`); nil for models without latent mode.
     public let latentReasoning: LatentReasoningConfig?
+    /// Constants of a hashed n-gram embedding whose row ids the runtime computes for the graph's
+    /// `ngram_ids` input (`ngram_hash`); nil for every other model.
+    public let ngramHash: NgramHashConfig?
 
     public init(
         tokenizer: String,
@@ -150,7 +153,8 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         prefillChunkThreshold: Int? = nil,
         overrides: LanguageOverrides? = nil,
         eosTokenIds: [Int32] = [],
-        latentReasoning: LatentReasoningConfig? = nil
+        latentReasoning: LatentReasoningConfig? = nil,
+        ngramHash: NgramHashConfig? = nil
     ) {
         self.tokenizer = tokenizer
         self.vocabSize = vocabSize
@@ -164,6 +168,7 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         self.overrides = overrides
         self.eosTokenIds = eosTokenIds
         self.latentReasoning = latentReasoning
+        self.ngramHash = ngramHash
         self.maxBatchSize = 1
     }
 
@@ -181,6 +186,7 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         case maxBatchSize = "max_batch_size"
         case eosTokenIds = "eos_token_ids"
         case latentReasoning = "latent_reasoning"
+        case ngramHash = "ngram_hash"
     }
 
     public init(from decoder: Swift.Decoder) throws {
@@ -207,6 +213,7 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         self.maxBatchSize = try c.decodeIfPresent(Int.self, forKey: .maxBatchSize) ?? 1
         self.eosTokenIds = try c.decodeIfPresent([Int32].self, forKey: .eosTokenIds) ?? []
         self.latentReasoning = try c.decodeIfPresent(LatentReasoningConfig.self, forKey: .latentReasoning)
+        self.ngramHash = try c.decodeIfPresent(NgramHashConfig.self, forKey: .ngramHash)
     }
 
     // MARK: - Additional Stop Tokens
