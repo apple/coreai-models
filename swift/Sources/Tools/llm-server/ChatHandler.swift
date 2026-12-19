@@ -287,6 +287,12 @@ func runChatCompletion(
             logLine += ": \(calls.map(\.function.name).joined(separator: ", "))"
         }
     }
+    if reply.unparsedToolCallBlocks > 0 {
+        logLine += " [\(reply.unparsedToolCallBlocks) unread tool-call block(s), sent as content]"
+    }
+    if reply.droppedToolCalls > 0 {
+        logLine += " [\(reply.droppedToolCalls) tool call(s) in a block dropped]"
+    }
     if timedOut { logLine += " [timeout]" }
     logSummary(logLine)
     state.stats.record(
@@ -337,6 +343,10 @@ struct ChatReply {
     var reasoningContent: String?
     var toolCalls: [ToolCall]?
     var finishReason: String
+    /// Tool-call blocks the parser could not read; they are in `content`, not in `toolCalls`.
+    var unparsedToolCallBlocks = 0
+    /// Calls dropped from a block the parser did read; they are in neither `content` nor `toolCalls`.
+    var droppedToolCalls = 0
 }
 
 /// Splits `text` into content, reasoning and tool calls as `raw` and `toolCallMode` say, and makes
@@ -408,6 +418,8 @@ func chatReply(
             let remaining = textParts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
             reply.content = remaining.isEmpty ? nil : remaining
         }
+        reply.unparsedToolCallBlocks = parser.unparsedBlockCount
+        reply.droppedToolCalls = parser.droppedCallCount
     }
     return reply
 }
@@ -723,7 +735,8 @@ func runStreamingLoop(
                     function: .init(name: name, arguments: argsJSON))
                 try await emit(.init(role: nil, content: nil, toolCalls: [tcDelta]))
                 toolCallIndex += 1
-            default: break
+            case .text:
+                break
             }
         }
     }
@@ -794,6 +807,7 @@ func runStreamingLoop(
     }
 
     tokenCount = reportedTokenCount(of: tokenStream, results: tokenCount)
+    let unreadBlocks = toolParser?.unparsedBlockCount ?? 0
     let ended =
         timedOut
         ? "length"
@@ -813,6 +827,9 @@ func runStreamingLoop(
             logLine += ": \(toolCallNames.joined(separator: ", "))"
         }
     }
+    if unreadBlocks > 0 { logLine += " [\(unreadBlocks) unread tool-call block(s), sent as content]" }
+    let droppedCalls = toolParser?.droppedCallCount ?? 0
+    if droppedCalls > 0 { logLine += " [\(droppedCalls) tool call(s) in a block dropped]" }
     if timedOut { logLine += " [timeout]" }
     logSummary(logLine)
     state.stats.record(
