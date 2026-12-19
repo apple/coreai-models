@@ -20,8 +20,7 @@ struct ServerConfig: Sendable {
     let defaultTopK: Int?
     let defaultMinP: Double?
     /// Default `reasoning_effort` applied when a request omits it. `nil` leaves the template default.
-    /// `--no-thinking` folds into this as `none`, which drives both `enable_thinking:false` and the
-    /// legacy `/no_think` literal injection.
+    /// `--no-thinking` folds into this as `none`, which sets `enable_thinking:false` in the template.
     let defaultReasoningEffort: String?
     let supportsLogprobs: Bool
     let maxContextLength: Int

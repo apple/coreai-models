@@ -54,8 +54,8 @@ public enum ReasoningEffort {
         request ?? defaultEffort
     }
 
-    /// Whether a resolved effort disables model thinking (canonical `none`). Drives both the
-    /// `enable_thinking:false` template var and the legacy `/no_think` literal injection.
+    /// Whether a resolved effort disables model thinking (canonical `none`), which the template
+    /// sees as `enable_thinking:false`.
     public static func disablesThinking(_ effort: String?) -> Bool {
         effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == none
     }
