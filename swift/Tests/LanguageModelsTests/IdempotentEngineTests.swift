@@ -465,8 +465,13 @@ extension OnDeviceEngineTests {
                     samplingConfiguration: .greedy,
                     inferenceOptions: InferenceOptions(maxTokens: n)))
 
-            // Prefix reuse must have kicked in on the continue (at least the prompt).
-            #expect(engine.lastPrefixHitCount >= ParityFixture.prompt.count)
+            // Prefix reuse must have kicked in on the continue (at least the prompt). A hybrid
+            // model extends its cache without a reported hit, so it reports 0.
+            if session.hasNonTruncatableStates {
+                #expect(engine.lastPrefixHitCount == 0)
+            } else {
+                #expect(engine.lastPrefixHitCount >= ParityFixture.prompt.count)
+            }
 
             #expect(firstHalf + secondHalf == reference)
         }
