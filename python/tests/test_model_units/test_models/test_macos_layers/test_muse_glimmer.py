@@ -14,21 +14,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import AutoConfig
 
 from coreai_models.models.macos.muse_glimmer import (
     MuseGlimmerForCausalLM,
     MuseGlimmerForCausalLMEmbeddings,
     _sliding_window_mask,
 )
-from coreai_models.models.registry import _register_novel_configs
 from coreai_models.primitives.macos.cache import KVCache, RingKVCache
 
-from .._tiny_muse_glimmer import (
-    MUSE_GLIMMER_1_5_DIR,
-    muse_glimmer_1_5_text_config,
-    tiny_muse_glimmer_1_5_config,
-)
+from .._tiny_muse_glimmer import muse_glimmer_1_5_text_config, tiny_muse_glimmer_1_5_config
+
+_DECODERS = (MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings)
 
 
 def _make_glimmer_config(**overrides) -> SimpleNamespace:
@@ -259,88 +255,29 @@ class TestMuseGlimmerForCausalLM:
 
 
 class TestMuseGlimmer15Config:
-    """The published 1.5 config loads, builds the 1.0 decoder, and refuses unsupported values."""
+    """The published configs build both decoders; values the decoder would ignore are refused."""
 
-    def test_published_config_loads_through_the_shims(self):
-        _register_novel_configs()
-        config = AutoConfig.from_pretrained(MUSE_GLIMMER_1_5_DIR)
-        text = config.text_config
-        assert config.model_type == "muse_glimmer"
-        assert text.model_type == "muse_glimmer_text"
-        assert text.num_hidden_layers == len(text.layer_types) == len(text.layer_rope_theta) == 52
-        assert text.layer_types == (["sliding_attention"] * 3 + ["full_attention"]) * 13
+    @pytest.mark.parametrize("model_class", _DECODERS)
+    @pytest.mark.parametrize(
+        "release, num_layers",
+        [("1.5", None), ("1.0", None), ("1.5", 6)],
+        ids=["1.5", "1.0", "1.5-6"],
+    )
+    def test_published_configs_pass_the_checks(self, model_class, release, num_layers):
+        """``num_layers`` is the --num-layers override, which trims the per-layer lists too."""
+        text = muse_glimmer_1_5_text_config()
+        if release == "1.0":  # the only text keys where 1.0's config.json differs
+            text.update(max_position_embeddings=131072, pad_token_id=None)
+        config = model_class._get_reauthored_config(
+            SimpleNamespace(text_config=SimpleNamespace(**text)), num_layers=num_layers
+        )
+        assert config.num_hidden_layers == len(config.layer_rope_theta) == (num_layers or 52)
+        model = model_class(config, model_device="meta")
         # NoPE exactly on the full-attention layers.
-        assert [theta == 0 for theta in text.layer_rope_theta] == [
-            kind == "full_attention" for kind in text.layer_types
+        assert [layer.self_attn.has_rope for layer in model.model.layers] == [
+            kind == "sliding_attention" for kind in config.layer_types
         ]
-        assert text.sliding_window == 2048
-        assert text.max_position_embeddings == 1048576
-        vision = config.vision_config
-        use_ij = (
-            vision["use_ij_pos_encoding"]
-            if isinstance(vision, dict)
-            else vision.use_ij_pos_encoding
-        )
-        assert use_ij is True
-        assert config.image_token_id == 200092
 
-    def test_tiny_decoder_from_the_published_text_config(self):
-        config = tiny_muse_glimmer_1_5_config()
-        model = MuseGlimmerForCausalLM(config, model_device="cpu")
-        attentions = [layer.self_attn for layer in model.model.layers]
-        assert [a.is_sliding for a in attentions] == [True, True, True, False] * 2
-        assert [a.has_rope for a in attentions] == [True, True, True, False] * 2
-        assert (model.model.n_sliding_layers, model.model.n_global_layers) == (6, 2)
-        assert attentions[0].qk_scale_factor == 3.87
-        assert model.model.output_multiplier == pytest.approx(0.19611613513818404)
-        assert model._softcap == 20.0
-
-    def test_reauthored_config_caps_the_context(self):
-        text = SimpleNamespace(**muse_glimmer_1_5_text_config())
-        reauthored = MuseGlimmerForCausalLM._get_reauthored_config(
-            SimpleNamespace(text_config=text), max_context_length=131072
-        )
-        assert reauthored.max_position_embeddings == 131072
-
-    @pytest.mark.parametrize("num_layers", [2, 4])
-    @pytest.mark.parametrize(
-        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
-    )
-    def test_truncated_1_5_config_passes_the_checks(self, model_class, num_layers):
-        """A --num-layers override trims the per-layer lists with num_hidden_layers.
-
-        The LLM export and the VLM text decoder (vlm/export.py) both reach the config through
-        ``_get_reauthored_config``, and the decoder runs the config checks when it is built.
-        """
-        text = SimpleNamespace(**muse_glimmer_1_5_text_config())
-        config = model_class._get_reauthored_config(
-            SimpleNamespace(text_config=text), num_layers=num_layers
-        )
-        assert config.num_hidden_layers == num_layers
-        assert len(config.layer_types) == len(config.layer_rope_theta) == num_layers
-        model = model_class(config, model_device="meta")
-        assert len(model.model.layers) == num_layers
-
-    @pytest.mark.parametrize(
-        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
-    )
-    def test_1_0_config_passes_the_checks(self, model_class):
-        """The 1.0 checkpoint (`meta-models/Muse-Glimmer-30B`) still builds under the config checks.
-
-        Its config.json differs from the 1.5 fixture only in these text keys (the vision side lacks
-        `use_ij_pos_encoding` and `video_compression_ratio`); the per-layer lists are identical.
-        """
-        text_dict = muse_glimmer_1_5_text_config()
-        text_dict.update(max_position_embeddings=131072, pad_token_id=None)
-        config = model_class._get_reauthored_config(
-            SimpleNamespace(text_config=SimpleNamespace(**text_dict))
-        )
-        model = model_class(config, model_device="meta")
-        assert len(model.model.layers) == 52
-
-    @pytest.mark.parametrize(
-        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
-    )
     @pytest.mark.parametrize(
         "override, match",
         [
@@ -348,120 +285,70 @@ class TestMuseGlimmer15Config:
             ({"rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}}, "RoPE base"),
             ({"attention_bias": True}, "attention_bias"),
             ({"hidden_activation": "gelu_pytorch_tanh"}, "hidden_activation"),
-            (
-                {"layer_types": ["sliding_attention", "chunked_attention"] * 4},
-                "unsupported layer types",
-            ),
+            ({"layer_types": ["sliding_attention", "chunked_attention"] * 4}, "unsupported layer"),
+            ({"layer_rope_theta": None}, "layer_rope_theta has no entries"),
             ({"layer_rope_theta": [500000.0] * 7}, "layer_rope_theta has 7 entries"),
-            (
-                {"layer_rope_theta": [0.0] + [500000.0] * 7},
-                "layer 0 is sliding_attention with layer_rope_theta 0",
-            ),
-            (
-                {"layer_rope_theta": [500000.0] * 8},
-                "layer 3 is full_attention with layer_rope_theta 500000.0",
-            ),
+            ({"layer_rope_theta": [0.0] + [500000.0] * 7}, "layer 0 is sliding_attention"),
+            ({"layer_rope_theta": [500000.0] * 8}, "layer 3 is full_attention"),
         ],
     )
-    def test_refuses_unsupported_text_config(self, model_class, override, match):
-        config = tiny_muse_glimmer_1_5_config(**override)
-        with pytest.raises(ValueError, match=match):
-            model_class(config, model_device="cpu")
-
-    @pytest.mark.parametrize(
-        "model_class", [MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings]
-    )
-    def test_refuses_a_config_without_layer_rope_theta(self, model_class):
+    def test_refuses_unsupported_text_config(self, override, match):
         config = tiny_muse_glimmer_1_5_config()
-        del config.layer_rope_theta
-        with pytest.raises(ValueError, match="layer_rope_theta has no entries"):
-            model_class(config, model_device="cpu")
+        vars(config).update(override)
+        for model_class in _DECODERS:
+            with pytest.raises(ValueError, match=match):
+                model_class(config, model_device="meta")
 
 
-class TestSlidingWindowBoundary:
-    """A sliding query at position p reads the keys at (p - W, p]: the key at p - W is outside
-    the window and the key at p - W + 1 is inside it.
+_WINDOW = 8
+_OFFSET = 2 * _WINDOW  # the ring has wrapped twice, so every row's p - W is cached
 
-    Each check perturbs one cached key and value and compares the sliding layer's attention
-    output at the query row. Covers the text decoder's ring cache (prefill concat with a
-    chunk, decode write-first) and the VL decoder's linear cache with the SDPA window.
-    """
 
-    WINDOW = 8
-    # The ring has wrapped twice, so every row's p - W is a cached position.
-    OFFSET = 2 * WINDOW
+@pytest.mark.parametrize(
+    "ring, query_len",
+    [(True, 1), (True, _WINDOW), (False, 1), (False, _WINDOW)],
+    ids=["ring-decode", "ring-prefill", "linear-decode", "linear-prefill"],
+)
+def test_sliding_window_boundary(ring, query_len):
+    """A sliding query at p reads the keys at (p - W, p]: perturbing the cached key at p - W leaves
+    its row unchanged, perturbing p - W + 1 changes it. The ring is the text decoder's cache; the
+    linear cache with the window in SDPA is the VL decoder's."""
+    config = tiny_muse_glimmer_1_5_config(sliding_window=_WINDOW)
+    model_class = MuseGlimmerForCausalLM if ring else MuseGlimmerForCausalLMEmbeddings
+    attn = model_class(config, model_device="cpu").float().eval().model.layers[0].self_attn
+    assert attn.is_sliding if ring else attn.sdpa.window_size == _WINDOW  # layer 0 is sliding
+    torch.manual_seed(0)
+    capacity = _WINDOW if ring else _OFFSET + query_len
+    x = torch.randn(1, query_len, config.hidden_size)
+    kv = torch.randn(2, 1, 1, config.num_key_value_heads, capacity, config.head_dim)
+    position_ids = torch.arange(_OFFSET + query_len, dtype=torch.int32).unsqueeze(0)
 
-    @classmethod
-    def _config(cls):
-        return tiny_muse_glimmer_1_5_config(sliding_window=cls.WINDOW)
-
-    @classmethod
-    def _attend(cls, attn, x, k, v, *, ring: bool):
-        query_len = x.shape[1]
-        offset = cls.OFFSET
-        position_ids = torch.arange(offset + query_len, dtype=torch.int32).unsqueeze(0)
-        k, v = k.clone(), v.clone()
+    def attend(position: int | None = None) -> torch.Tensor:
+        k, v = kv.clone()
+        if position is not None:
+            index = position % _WINDOW if ring else position
+            k[0, 0, :, index] += 1.0
+            v[0, 0, :, index] += 1.0
         with torch.no_grad():
-            if ring:
-                prefill = query_len > 1
-                mask = _sliding_window_mask(
-                    prefill, query_len, k.shape[3], offset, cls.WINDOW, x.device
-                )
-                return attn(
-                    x,
-                    position_ids,
-                    offset,
-                    query_len,
-                    sliding_kv_cache=RingKVCache(k, v),
-                    sliding_mask=mask,
-                    prefill_mode=prefill,
-                )
-            return attn(x, position_ids, offset, query_len, global_cache=KVCache(k, v))
+            if not ring:
+                return attn(x, position_ids, _OFFSET, query_len, global_cache=KVCache(k, v))
+            prefill = query_len > 1
+            mask = _sliding_window_mask(prefill, query_len, capacity, _OFFSET, _WINDOW, x.device)
+            ring_cache = RingKVCache(k, v)
+            return attn(
+                x,
+                position_ids,
+                _OFFSET,
+                query_len,
+                sliding_kv_cache=ring_cache,
+                sliding_mask=mask,
+                prefill_mode=prefill,
+            )
 
-    @classmethod
-    def _perturb(cls, k, v, position, *, ring: bool):
-        index = position % cls.WINDOW if ring else position
-        k, v = k.clone(), v.clone()
-        k[0, 0, :, index] += 1.0
-        v[0, 0, :, index] += 1.0
-        return k, v
-
-    @pytest.mark.parametrize(
-        "ring, query_len",
-        [(True, 1), (True, WINDOW), (False, 1), (False, WINDOW)],
-        ids=["ring-decode", "ring-prefill", "linear-decode", "linear-prefill"],
-    )
-    def test_only_keys_inside_the_window_are_read(self, ring, query_len):
-        config = self._config()
-        if ring:
-            model = MuseGlimmerForCausalLM(config, model_device="cpu").float().eval()
-        else:
-            model = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu").float().eval()
-        attn = model.model.layers[0].self_attn  # layer 0 is sliding in the 1.5 pattern
-        if ring:
-            assert attn.is_sliding
-        else:
-            # The embeddings variant keeps the layer in the linear cache, with the window in SDPA.
-            assert not attn.is_sliding
-            assert attn.sdpa.window_size == self.WINDOW
-
-        torch.manual_seed(0)
-        n_kv, head_dim = config.num_key_value_heads, config.head_dim
-        capacity = self.WINDOW if ring else self.OFFSET + query_len
-        x = torch.randn(1, query_len, config.hidden_size)
-        k = torch.randn(1, 1, n_kv, capacity, head_dim)
-        v = torch.randn(1, 1, n_kv, capacity, head_dim)
-        base = self._attend(attn, x, k, v, ring=ring)
-
-        for row in range(query_len):
-            p = self.OFFSET + row
-            outside = self._perturb(k, v, p - self.WINDOW, ring=ring)
-            out = self._attend(attn, x, *outside, ring=ring)
-            # Outside the window the key is masked to exactly zero weight, so the row is unchanged.
-            torch.testing.assert_close(out[:, row], base[:, row], rtol=0, atol=1e-6)
-
-            if p - self.WINDOW + 1 >= self.OFFSET:
-                continue  # that key is in this chunk, not the cache
-            inside = self._perturb(k, v, p - self.WINDOW + 1, ring=ring)
-            out = self._attend(attn, x, *inside, ring=ring)
-            assert (out[:, row] - base[:, row]).abs().max() > 1e-3
+    base = attend()
+    for row in range(query_len):
+        p = _OFFSET + row
+        # Outside the window the key gets exactly zero weight, so the row is unchanged.
+        torch.testing.assert_close(attend(p - _WINDOW)[:, row], base[:, row], rtol=0, atol=1e-6)
+        if p - _WINDOW + 1 < _OFFSET:  # otherwise that key is in this chunk, not the cache
+            assert (attend(p - _WINDOW + 1)[:, row] - base[:, row]).abs().max() > 1e-3

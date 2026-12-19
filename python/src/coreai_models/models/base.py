@@ -592,6 +592,13 @@ class BaseForCausalLM(torch.nn.Module):
     #: :attr:`prefill_mode`.
     exports_prefill_graph: bool = False
 
+    #: With :attr:`exports_prefill_graph`, pack each sub-byte constant once for both entrypoints
+    #: (``export_to_coreai``'s ``pack_once``) instead of once per entrypoint, which holds a second
+    #: packed copy of every 4-bit weight at the conversion's peak. Opt in per model, once its
+    #: export is shown to give the same IR with and without it; the stream-weights export
+    #: always packs once.
+    pack_prefill_constants_once: bool = False
+
     #: Set while the exporter traces the prefill graph. See :meth:`set_prefill_mode`.
     prefill_mode: bool = False
 

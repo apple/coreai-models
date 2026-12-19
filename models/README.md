@@ -68,7 +68,7 @@ uv run coreai.llm.export Qwen/Qwen3-0.6B --backend modelscope --dry-run
 | Platform      | Preset                                     | Description                                          |
 |---------------|--------------------------------------------|------------------------------------------------------|
 | macOS         | `4bit` (default)                           | INT4 weight-only, block size 32 (all layers)         |
-| macOS         | `native_quantized`                         | The checkpoint's own quantization-aware-trained weights, imported unchanged (Muse Glimmer 1.5 INT4) |
+| macOS         | `native_quantized`                         | Checkpoint's QAT int4 weights, imported unchanged    |
 | macOS         | `4bit_weights_8bit_kv_cache`               | INT4 weight-only with INT8 per-tensor KV cache       |
 | macOS (27.2+) | `fp4_weights_fp8_activations_fp8_kv_cache` | FP4 (e2m1) weights, FP8 (e4m3) activations, KV cache |
 | macOS (27.2+) | `fp8_weights_fp8_activations_fp8_kv_cache` | FP8 (e4m3) weights, activations, and KV cache        |

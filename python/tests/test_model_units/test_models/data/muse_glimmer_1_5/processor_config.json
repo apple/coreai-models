@@ -4,17 +4,9 @@
     "do_normalize": true,
     "do_rescale": true,
     "do_resize": true,
-    "image_mean": [
-      0.5,
-      0.5,
-      0.5
-    ],
+    "image_mean": [0.5, 0.5, 0.5],
     "image_processor_type": "MuseGlimmerImageProcessor",
-    "image_std": [
-      0.5,
-      0.5,
-      0.5
-    ],
+    "image_std": [0.5, 0.5, 0.5],
     "max_image_tokens": 4096,
     "merge_size": 2,
     "patch_size": 14,
@@ -30,16 +22,8 @@
     "do_resize": true,
     "do_sample_frames": true,
     "fps": 2.0,
-    "image_mean": [
-      0.5,
-      0.5,
-      0.5
-    ],
-    "image_std": [
-      0.5,
-      0.5,
-      0.5
-    ],
+    "image_mean": [0.5, 0.5, 0.5],
+    "image_std": [0.5, 0.5, 0.5],
     "max_video_frame_tokens": 256,
     "merge_size": 2,
     "num_frames": 600,

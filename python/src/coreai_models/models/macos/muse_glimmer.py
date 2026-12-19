@@ -49,6 +49,7 @@ from coreai_models.hub import BackendName, get_backend, resolve_download_id
 from coreai_models.models.base import (
     BaseForCausalLM,
     TraceSpec,
+    _save_and_mmap_safetensors,
     load_tensors_for_keys,
     resolve_safetensors_files,
 )
@@ -420,8 +421,10 @@ def _fractional_q4_module_names(num_layers: int) -> list[str]:
 class MuseGlimmerForCausalLM(BaseForCausalLM):
     _HF_MODEL_CLASS = None
 
-    # Emit a second, prefill-only ``prefill`` entrypoint beside ``main``.
+    # Emit a second, prefill-only ``prefill`` entrypoint beside ``main``, sharing one packed copy
+    # of each 4-bit weight with it (the stream-weights export, which packs once, is refused).
     exports_prefill_graph = True
+    pack_prefill_constants_once = True
     # A flattened module derives ``prefill`` by trimming ``main``, which writes the ring
     # before attending; the ring needs prefill traced on its own (read before write).
     supports_graph_quantization = False
@@ -483,6 +486,11 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         ``checkpoint_quantization`` (``fractional_q4``) imports a packed checkpoint's 4-bit
         weights unchanged instead of reading float weights; it must match the checkpoint's
         ``quantization_config.quant_method``.
+
+        With ``mmap_path``, the shared tensors and each layer's tensors are written to
+        ``<mmap_path>/shared.safetensors`` and ``<mmap_path>/layer_<i>.safetensors`` and assigned
+        back as views of the mapped files, as the base loader does, so the loaded weights are
+        pages the OS can evict rather than anonymous memory.
 
         Raises:
             ValueError: if ``checkpoint_quantization`` and the checkpoint disagree.
@@ -568,7 +576,13 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
             else:
                 normalized[k] = v
         del shared_dict
-        model.load_state_dict(normalized, assign=True, strict=False)
+        if mmap_path is not None:
+            os.makedirs(mmap_path, exist_ok=True)
+            _save_and_mmap_safetensors(
+                model, normalized, os.path.join(mmap_path, "shared.safetensors")
+            )
+        else:
+            model.load_state_dict(normalized, assign=True, strict=False)
         del normalized
         gc.collect()
 
@@ -577,13 +591,23 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
             layer_key_to_file = per_layer.pop(layer_idx)
             layer_sd = read(layer_key_to_file)
             del layer_key_to_file
-            # Strip prefix → "layers.N.*", then add "model." → "model.layers.N.*"
-            remapped: dict[str, torch.Tensor] = {}
-            for k, v in layer_sd.items():
-                remapped["model." + k[len(prefix) :]] = v
-            del layer_sd
-            model.load_state_dict(remapped, assign=True, strict=False)
-            del remapped
+            if mmap_path is not None:
+                # Strip "model.language_model.layers.N." → keys relative to the layer module.
+                layer_prefix = f"{prefix}layers.{layer_idx}."
+                relative = {k.removeprefix(layer_prefix): v for k, v in layer_sd.items()}
+                del layer_sd
+                _save_and_mmap_safetensors(
+                    model.model.layers[layer_idx],
+                    relative,
+                    os.path.join(mmap_path, f"layer_{layer_idx}.safetensors"),
+                )
+                del relative
+            else:
+                # Strip prefix → "layers.N.*", then add "model." → "model.layers.N.*"
+                remapped = {"model." + k[len(prefix) :]: v for k, v in layer_sd.items()}
+                del layer_sd
+                model.load_state_dict(remapped, assign=True, strict=False)
+                del remapped
             gc.collect()
 
         # qk_norm has no checkpoint weights — initialize to ones (identity RMSNorm)
