@@ -60,7 +60,7 @@ struct SpeechRecognizer: AsyncParsableCommand {
     @Option(
         help: """
             Silent encoder frames after which the transducer predictor is reset to its start \
-            condition, or 0 to never reset. Recovers the opening of an utterance resuming after \
+            condition, or 0 to never reset. Recovers the opening of an utterance resuming after a long pause. \
             Defaults to 40 frames (3.2 s) with --stream, and to 0 offline — offline stays \
             reference-exact unless you ask otherwise, since --parity-test rests on that. Pass a \
             value here to opt an offline run in. Parakeet TDT only.

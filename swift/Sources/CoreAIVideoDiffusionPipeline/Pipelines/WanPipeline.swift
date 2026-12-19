@@ -425,7 +425,7 @@ public struct WanPipeline: VideoPipeline {
     // MARK: - VAE Temporal Configuration
 
     /// Number of latent frames the VAE model was exported with.
-    /// Wan 2.1 default: 5 latent frames -> 17 output pixel frames.
+    /// Wan 2.1 default: 21 latent frames -> 81 output pixel frames.
     static let vaeTemporalFrames = 21
 
     /// Temporal overlap between VAE chunks in latent frames.
