@@ -180,8 +180,8 @@ public protocol InferenceEngine: Sendable {
     ///
     /// - Parameters:
     ///   - input: Token IDs (prompt, context, or continuation).
-    ///   - sampling: Sampling configuration (temperature, topK, etc.).
-    ///   - generation: Inference options (maxTokens, tokens, logits).
+    ///   - samplingConfiguration: Sampling configuration (temperature, topK, etc.).
+    ///   - inferenceOptions: Inference options (maxTokens, tokens, logits).
     /// - Returns: An `InferenceOutputSequence` — iterate for tokens, read
     ///   `stopReason` after the loop to learn why generation ended.
     func generate(
@@ -507,7 +507,7 @@ public protocol MultimodalInferenceEngine: InferenceEngine {
 /// This is engine-level configuration applicable to any engine that uses KV caching.
 public enum KVCacheStrategy: String, Codable, Sendable, CaseIterable {
     /// Auto-select the best strategy based on model capability.
-    /// - For models exported with `--dynamic-sized-kvcache-gpu`: uses `growing`
+    /// - For models whose KV cache has a dynamic sequence dimension: uses `growing`
     /// - For legacy models with fixed seqDim: uses `fixedSize`
     /// This is the recommended default for best memory efficiency with backward compatibility.
     case auto = "auto"

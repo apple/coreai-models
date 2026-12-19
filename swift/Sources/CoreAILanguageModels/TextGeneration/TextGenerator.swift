@@ -30,9 +30,9 @@ public class TextGenerator {
 
     /// Generate text using the configured strategies
     /// - Parameters:
-    ///   - prompt: Input text prompt
+    ///   - input: Input text prompt
     ///   - maxTokens: Maximum number of tokens to generate
-    ///   - stopSequences: Stop token sequences that halt generation. If nil, uses tokenizer's EOS tokens and common fallbacks.
+    ///   - stopSequences: Stop token sequences that halt generation. If nil, uses tokenizer's EOS tokens.
     /// - Returns: Generated text
     public func generate(
         input: Input,
@@ -62,9 +62,9 @@ public class TextGenerator {
 
     /// Generate text with logits using the configured strategies
     /// - Parameters:
-    ///   - prompt: Input text prompt
+    ///   - input: Input text prompt
     ///   - maxTokens: Maximum number of tokens to generate
-    ///   - stopSequences: Stop token sequences that halt generation. If nil, uses tokenizer's EOS tokens and common fallbacks.
+    ///   - stopSequences: Stop token sequences that halt generation. If nil, uses tokenizer's EOS tokens.
     /// - Returns: Tuple containing generated text, token IDs, and array of logits for each token
     public func generateWithLogits(
         input: Input,
