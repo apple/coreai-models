@@ -235,6 +235,9 @@ public enum JSONValue: Codable, Sendable {
 // MARK: - Chat Message
 
 public struct ChatMessage: Decodable, Sendable {
+    /// The roles a chat request may use; the server refuses any other.
+    public static let roles: Set<String> = ["system", "developer", "user", "assistant", "tool"]
+
     public let role: String
     public let content: MessageContent
     public let toolCalls: [ToolCall]?
@@ -245,6 +248,19 @@ public struct ChatMessage: Decodable, Sendable {
         case role, content, name
         case toolCalls = "tool_calls"
         case toolCallId = "tool_call_id"
+    }
+
+    /// Whether this is a system message: role `system`, or `developer`, the newer name for it, in any case.
+    public var isSystemMessage: Bool {
+        let role = role.lowercased()
+        return role == "system" || role == "developer"
+    }
+
+    /// The role a chat template sees, in lower case. `developer` renders as `system` unless
+    /// `templateKnowsDeveloper`, for a template that handles `developer` itself.
+    public func templateRole(templateKnowsDeveloper: Bool = false) -> String {
+        let role = role.lowercased()
+        return role == "developer" && !templateKnowsDeveloper ? "system" : role
     }
 
     public init(from decoder: Decoder) throws {

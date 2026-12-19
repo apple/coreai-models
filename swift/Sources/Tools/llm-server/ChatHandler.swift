@@ -118,9 +118,18 @@ private func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState,
             status: .badRequest, headers: [.contentType: "application/json"],
             body: .init(byteBuffer: ByteBuffer(data: data)))
     }
+    return try await handleChatCompletion(chatRequest, state: state, sessionID: sessionID)
+}
 
+/// The response to a decoded chat request. Internal, not private, so tests can send a request through
+/// the route's queueing.
+func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil)
+    async throws -> Response
+{
+    // Checks that need no engine run before the request waits for a slot, so they answer 400, not 429.
     let outputSchema: String?
     do {
+        try checkMessageRoles(chatRequest)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -543,6 +552,7 @@ func prepareStreaming(
     if !streaming, chatRequest.includeUsage != nil {
         throw ServerError.badRequest("stream_options is only allowed when stream is true")
     }
+    try checkMessageRoles(chatRequest)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -915,6 +925,17 @@ func replySchema(_ chatRequest: ChatCompletionRequest, toolCallMode: ToolCallMod
     toolCallMode.forcedSchema ?? chatRequest.responseFormat?.extractedSchema
 }
 
+/// Throws `ServerError.badRequest` for a message whose role, in any case, is not one of
+/// `ChatMessage.roles`. The HTTP route checks before the request takes a slot; `prepareStreaming`
+/// checks again for --replay and other callers.
+func checkMessageRoles(_ chatRequest: ChatCompletionRequest) throws {
+    if let message = chatRequest.messages.first(where: { !ChatMessage.roles.contains($0.role.lowercased()) }) {
+        throw ServerError.badRequest(
+            "unsupported message role '\(message.role)'; expected one of: "
+                + ChatMessage.roles.sorted().joined(separator: ", "))
+    }
+}
+
 /// A 400 `invalid_request_error` response with `message`.
 func badRequestResponse(_ message: String) throws -> Response {
     let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: nil))
@@ -947,7 +968,8 @@ func makeChatPrompt(
     func render(_ images: ImagePartRendering) -> [Int] {
         tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
-            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images)
+            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
+            templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
     }
     if let vision = state.vision {
         let placeholder = ImagePlaceholders.text(imageTokenId: vision.config.imageTokenId, tokenizer: state.tokenizer)
@@ -1005,13 +1027,15 @@ enum ImagePartRendering {
 }
 
 /// A chat request's messages and tools rendered through the model's chat template, as tokens, with
-/// image parts passed as `images` says.
+/// image parts passed as `images` says. A `developer` message goes to the template as `system` unless
+/// `templateKnowsDeveloperRole`; either way it is the system message for `/no_think` and for tools
+/// that go in the system message.
 ///
 /// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
-    images: ImagePartRendering = .omitted
+    images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false
 ) -> [Int] {
     var imageIndex = 0
     /// The template value of `content` followed by `suffix`.
@@ -1059,23 +1083,25 @@ func tokenizeMessages(
     // literal for models (e.g. Qwen3) that honor it in the system prompt.
     let noThink = ReasoningEffort.disablesThinking(reasoningEffort)
     for msg in messages {
-        var dict: [String: any Sendable] = ["role": msg.role]
+        let role = msg.templateRole(templateKnowsDeveloper: templateKnowsDeveloperRole)
+        var templateMessage: [String: any Sendable] = ["role": role]
 
-        if msg.role == "tool" {
-            dict["content"] = render(msg.content)
-            if let id = msg.toolCallId { dict["tool_call_id"] = id }
-        } else if msg.role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
-            dict["tool_calls"] = calls.map { call in
+        if role == "tool" {
+            templateMessage["content"] = render(msg.content)
+            if let id = msg.toolCallId { templateMessage["tool_call_id"] = id }
+        } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
+            templateMessage["tool_calls"] = calls.map { call in
                 TemplateValues.toolCall(id: call.id, name: call.function.name, arguments: call.function.arguments)
             }
-            dict["content"] = render(msg.content)
+            templateMessage["content"] = render(msg.content)
         } else {
-            dict["content"] = render(msg.content, appending: msg.role == "system" && noThink ? "\n/no_think" : "")
+            templateMessage["content"] = render(
+                msg.content, appending: msg.isSystemMessage && noThink ? "\n/no_think" : "")
         }
-        templateMessages.append(dict)
+        templateMessages.append(templateMessage)
     }
 
-    if noThink && !messages.contains(where: { $0.role == "system" }) {
+    if noThink && !messages.contains(where: \.isSystemMessage) {
         templateMessages.insert(["role": "system", "content": "/no_think"], at: 0)
     }
 
