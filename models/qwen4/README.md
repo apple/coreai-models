@@ -76,6 +76,8 @@ uv run coreai.llm.export Qwen/Qwen4-35B-A3B --dry-run
 swift run -c release llm-runner --model path/to/exported_model_folder --prompt "Hello"
 ```
 
+For long prompts, add `--prefill-graph off`: the default, `auto`, loads the prefill graph only if it fits the GPU working set, and `off` never loads it.
+
 ## Benchmark a Core AI Language Model
 
 ```bash

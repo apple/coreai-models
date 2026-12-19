@@ -272,10 +272,11 @@ public struct EngineFactory: Sendable {
         }
         try bundle.modelBundle.validateModelAssets()
         let languageModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        let chunking = resolvingPrefillChunking(options, language: bundle.language)
         var config = ModelConfig(bundle: bundle)
         config.applyChunkingOverrides(
-            prefillChunkSize: options.prefillChunkSize ?? bundle.language.prefillChunkSize,
-            prefillChunkThreshold: options.prefillChunkThreshold ?? bundle.language.prefillChunkThreshold)
+            prefillChunkSize: chunking.prefillChunkSize,
+            prefillChunkThreshold: chunking.prefillChunkThreshold)
         return (config, languageModelURL)
     }
 

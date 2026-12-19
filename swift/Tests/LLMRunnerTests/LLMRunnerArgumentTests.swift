@@ -5,6 +5,7 @@
 
 import ArgumentParser
 import CoreAILanguageModels
+import Foundation
 import Testing
 
 @testable import llm_runner
@@ -239,5 +240,51 @@ struct LLMRunnerArgumentTests {
             #expect(problem?.contains(expected) == true, "\(misuse): \(problem ?? "nil")")
         }
         #expect(prompt.latentScoringProblem(speculating: true)?.contains("speculative decoding") == true)
+    }
+
+    /// A metadata.json-only LLM bundle under `root`, with or without `language.ngram_hash`.
+    private static func llmBundle(named name: String, ngramHash: Bool, in root: URL) throws -> LanguageModelBundle {
+        let dir = root.appending(path: name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ngramField =
+            ngramHash
+            ? #""ngram_hash": {"multipliers": [3], "head_primes": [5, 7], "heads_per_ngram": 1, "eos_token_id": 0, "history_len": 2, "initial_history": [0, 0]},"#
+            : ""
+        let metadata = """
+            {
+              "metadata_version": "\(ngramHash ? "0.4" : "0.2")",
+              "kind": "llm",
+              "name": "\(name)",
+              "assets": { "main": "model.aimodel" },
+              "language": {
+                "tokenizer": "test-tokenizer",
+                "vocab_size": 1024,
+                \(ngramField)
+                "max_context_length": 2048
+              }
+            }
+            """
+        try metadata.write(to: dir.appending(path: "metadata.json"), atomically: true, encoding: .utf8)
+        return try LanguageModelBundle(at: dir)
+    }
+
+    @Test("speculative decoding refuses a target or draft bundle that declares language.ngram_hash")
+    func speculativeRefusesNgramHash() throws {
+        let root = FileManager.default.temporaryDirectory.appending(
+            path: "LLMRunnerArgumentTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plain = try Self.llmBundle(named: "plain", ngramHash: false, in: root)
+        let ngram = try Self.llmBundle(named: "ngram", ngramHash: true, in: root)
+
+        let runner = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--speculative"])
+        #expect(runner.speculativeDecodingProblem(target: plain, draft: nil) == nil)
+        #expect(runner.speculativeDecodingProblem(target: plain, draft: plain) == nil)
+
+        let target = runner.speculativeDecodingProblem(target: ngram, draft: nil)
+        #expect(target?.contains("target ngram") == true)
+        #expect(target?.contains("--draft-model, --prompt-lookup or --speculative") == true)
+        let draft = runner.speculativeDecodingProblem(target: plain, draft: ngram)
+        #expect(draft?.contains("draft ngram") == true)
+        #expect(draft?.contains("ngram_hash") == true)
     }
 }
