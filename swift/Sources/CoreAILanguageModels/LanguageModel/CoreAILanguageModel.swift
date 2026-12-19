@@ -740,9 +740,8 @@ public struct CoreAILanguageModel: LanguageModel {
 
             do {
                 CLILogger.log("Applying chat template via tokenizer", component: component)
-                // Reasoning effort is applied as template context. The server also emits the
-                // legacy `/no_think` literal for models that read it from the system prompt;
-                // this path relies on `enable_thinking`.
+                // Reasoning effort is applied as template context (`enable_thinking`), as the
+                // server does.
                 let extra = reasoningTemplateContext(reasoningEffort)
                 return try tokenizer.applyChatTemplate(
                     messages: messages, tools: toolSpecs,

@@ -63,4 +63,29 @@ struct ChatTemplateRenderingTests {
 
                 """)
     }
+
+    @Test(
+        "reasoning_effort none reaches the template only as enable_thinking, with the messages as sent",
+        arguments: [
+            (
+                #"[{"role": "system", "content": "Be brief"}, {"role": "user", "content": "Hi"}]"#,
+                "[system]Be brief\n[user]Hi\n"
+            ),
+            (#"[{"role": "user", "content": "Hi"}]"#, "[user]Hi\n"),
+        ])
+    func reasoningEffortNoneLeavesMessagesAsSent(messagesJSON: String, expectedMessages: String) async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}
+            {% endfor -%}
+            thinking={{ enable_thinking }}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self, from: Data(#"{"model": "m", "messages": \#(messagesJSON)}"#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let tokens = tokenizeMessages(
+            request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
+        #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=false")
+    }
 }
