@@ -55,7 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compression",
         default=None,
-        help="Compression preset name, JSON config, or 'none' (see --list-presets)",
+        help=(
+            "Compression preset name, JSON config, or 'none' "
+            "(list presets with coreai.llm.export --list-presets)"
+        ),
     )
     parser.add_argument(
         "--overwrite",
