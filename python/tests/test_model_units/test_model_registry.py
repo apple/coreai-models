@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import shlex
+
 import pytest
 
 from coreai_models.diffusion.presets import PRESETS as DIFFUSION_COMPRESSION_PRESETS
@@ -22,6 +24,7 @@ from coreai_models.model_registry import (
     filter_utility_models,
     lookup_preset,
     lookup_utility_model,
+    main,
     presets_for_type,
     try_lookup_preset,
     try_lookup_preset_by_hf_id,
@@ -336,3 +339,18 @@ def test_embedding_export_args_use_the_console_script() -> None:
         "iOS",
     ]
     assert _utility_to_export_args(model, "macOS")[-1] == "embeddinggemma-2"
+
+
+def test_summary_try_hints_run(capsys: pytest.CaptureFixture[str]) -> None:
+    """Every command the no-args summary suggests parses and exits cleanly."""
+    main([])
+    lines = capsys.readouterr().out.splitlines()
+    hints = [ln.strip() for ln in lines if ln.strip().startswith("coreai.model.registry --")]
+    assert hints
+    for hint in hints:
+        try:
+            code = main(shlex.split(hint)[1:])
+        except SystemExit as exc:
+            code = exc.code or 0
+        assert code == 0, hint
+        capsys.readouterr()
