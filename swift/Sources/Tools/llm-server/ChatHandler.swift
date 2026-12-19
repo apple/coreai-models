@@ -1014,15 +1014,15 @@ func tokenizeMessages(
     images: ImagePartRendering = .omitted
 ) -> [Int] {
     var imageIndex = 0
-    /// The template value of `content` followed by `suffix`.
-    func render(_ content: MessageContent, appending suffix: String = "") -> any Sendable {
+    /// The template value of `content`.
+    func render(_ content: MessageContent) -> any Sendable {
         guard case .parts(let parts) = content else {
-            if case .parts = images { return [["type": "text", "text": content.textContent + suffix]] }
-            return content.textContent + suffix
+            if case .parts = images { return [["type": "text", "text": content.textContent]] }
+            return content.textContent
         }
         switch images {
         case .omitted:
-            return content.textContent + suffix
+            return content.textContent
         case .parts(let infos):
             var rendered: [[String: any Sendable]] = []
             for part in parts {
@@ -1036,7 +1036,7 @@ func tokenizeMessages(
                 }
                 rendered.append(["type": "text", "text": text])
             }
-            return suffix.isEmpty ? rendered : rendered + [["type": "text", "text": suffix]]
+            return rendered
         case .text(let texts):
             var text = ""
             var previousIsText = false
@@ -1050,14 +1050,13 @@ func tokenizeMessages(
                     previousIsText = false
                 }
             }
-            return text + suffix
+            return text
         }
     }
 
+    // `reasoning_effort` reaches the template only as context (`enable_thinking`, `reasoning_effort`),
+    // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent.
     var templateMessages: [[String: any Sendable]] = []
-    // Resolved effort is the single source of truth: `none` also injects the legacy `/no_think`
-    // literal for models (e.g. Qwen3) that honor it in the system prompt.
-    let noThink = ReasoningEffort.disablesThinking(reasoningEffort)
     for msg in messages {
         var dict: [String: any Sendable] = ["role": msg.role]
 
@@ -1070,13 +1069,9 @@ func tokenizeMessages(
             }
             dict["content"] = render(msg.content)
         } else {
-            dict["content"] = render(msg.content, appending: msg.role == "system" && noThink ? "\n/no_think" : "")
+            dict["content"] = render(msg.content)
         }
         templateMessages.append(dict)
-    }
-
-    if noThink && !messages.contains(where: { $0.role == "system" }) {
-        templateMessages.insert(["role": "system", "content": "/no_think"], at: 0)
     }
 
     let toolSpecs: [[String: any Sendable]]? = tools?.map { tool in
