@@ -95,6 +95,20 @@ struct AgenticThinkTagParserTests {
         #expect(text(events) == "tool content here")
     }
 
+    @Test(
+        "A reply cut off inside a routing header leaves no markup in the text",
+        arguments: ["<|start|>", "<|start|>assistant", "<|start|>assistant to=user", "<|start|>assistant to=self"])
+    func cutOffInsideRoutingHeader(header: String) {
+        var parser = makeParser()
+        let events = parser.consume(" to=self<|message|>Thinking.<|eom|>" + header) + parser.flush()
+        #expect(reasoning(events) == "Thinking.")
+        #expect(text(events) == "")
+
+        var afterText = makeParser()
+        let replied = afterText.consume(" to=user<|message|>Hi.<|eot|>" + header) + afterText.flush()
+        #expect(text(replied) == "Hi.")
+    }
+
     @Test("stripReasoning extracts only user-facing text")
     func stripReasoningStaticMethod() {
         let format = ThinkTagParser.Format.agentic(
