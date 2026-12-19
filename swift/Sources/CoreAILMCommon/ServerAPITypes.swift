@@ -250,11 +250,11 @@ public struct ChatMessage: Decodable, Sendable {
         case toolCallId = "tool_call_id"
     }
 
-    /// The role a chat template sees, in lower case: `developer`, the newer name for `system`, renders as
-    /// `system`.
-    public var templateRole: String {
+    /// The role a chat template sees, in lower case. `developer` renders as `system` unless
+    /// `templateKnowsDeveloper`, for a template that handles `developer` itself.
+    public func templateRole(templateKnowsDeveloper: Bool = false) -> String {
         let role = role.lowercased()
-        return role == "developer" ? "system" : role
+        return role == "developer" && !templateKnowsDeveloper ? "system" : role
     }
 
     public init(from decoder: Decoder) throws {
