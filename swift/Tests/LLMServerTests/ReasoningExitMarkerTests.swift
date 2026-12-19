@@ -12,39 +12,6 @@ import Tokenizers
 
 @testable import llm_server
 
-/// An engine that generates `script`, whatever it is asked.
-private final class ScriptedEngine: InferenceEngine, @unchecked Sendable {
-    struct Config: Codable, InferenceConfiguration {
-        var maxContextLength: Int
-    }
-
-    struct Output: InferenceOutputSequence {
-        typealias Element = InferenceOutput
-        typealias Failure = any Error
-        let tokens: [Int32]
-
-        var stopReason: StopReason? { .eos }
-        func setStopReason(_ reason: StopReason) {}
-
-        struct Iterator: AsyncIteratorProtocol {
-            var remaining: ArraySlice<Int32>
-            mutating func next() async throws -> InferenceOutput? {
-                remaining.popFirst().map { InferenceOutput(tokenId: $0) }
-            }
-        }
-        func makeAsyncIterator() -> Iterator { Iterator(remaining: tokens[...]) }
-    }
-
-    let config = Config(maxContextLength: 4096)
-    var script: [Int32] = []
-
-    func generate(
-        with input: [TokenId], samplingConfiguration: SamplingConfiguration, inferenceOptions: InferenceOptions
-    ) async throws -> Output { Output(tokens: script) }
-
-    func reset(to tokenIndex: Int) async throws {}
-}
-
 /// A request that offers tools ends reasoning at its tool call format's open marker as well as the
 /// close, so a call written before `</think>` comes back as a tool call, streaming or not.
 @Suite("llm-server — A tool call before the close of the reasoning")
