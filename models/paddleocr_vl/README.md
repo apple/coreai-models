@@ -23,7 +23,7 @@ uv run coreai.vlm.export paddleocr-vl-1.6 --platform iOS --compression int4
 
 ## Bundle layout
 
-The export writes a `kind: vlm` bundle under `<output-dir>/<platform>/`.
+The export writes a `kind: vlm` bundle to `<output-dir>/macos/<name>/` or `<output-dir>/ios/<name>/`, where `<name>` is `paddleocr_vl_1_6` or `paddleocr_vl_1_8`, with an `_int4` or `_fp16` suffix for those presets. The default preset is `int8`.
 
 | Asset | File | macOS | iOS |
 | --- | --- | --- | --- |

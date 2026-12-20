@@ -491,12 +491,7 @@ async def export_text_bundle(
     # ---- 6. Embed model ----
     logging.info("Exporting embed.aimodel...")
     embed_rel = await export_embed_model(
-        spec,
-        bundle_path,
-        model_dir,
-        max_ctx,
-        overwrite,
-        include_debug_info=include_debug_info,
+        spec, bundle_path, model_dir, max_ctx, overwrite, include_debug_info=include_debug_info
     )
 
     # ---- 7. Tokenizer ----
@@ -746,9 +741,7 @@ def _patch_fast_pos_embed_interpolate(vision_model_cls: type) -> None:
 
         idx_tensor = torch.tensor(idx_list, dtype=torch.long, device=self.pos_embed.weight.device)
         weight_tensor = torch.tensor(
-            weight_list,
-            dtype=self.pos_embed.weight.dtype,
-            device=self.pos_embed.weight.device,
+            weight_list, dtype=self.pos_embed.weight.dtype, device=self.pos_embed.weight.device
         )
         pos_embeds = self.pos_embed(idx_tensor) * weight_tensor[:, :, None]
         patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
@@ -989,8 +982,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compression",
         default=None,
-        help="Compression preset for the text decoder (e.g. '4bit', 'none'). "
-        "PaddleOCR supports none, int8 (default), and int4.",
+        help="Compression preset for the text decoder (e.g. '4bit', 'none'; default 'none'). "
+        "The vision encoder and embedding are always exported at full precision. "
+        "PaddleOCR takes none, int8 (default) or int4, which also compress its vision "
+        "projector and embedding.",
     )
     parser.add_argument(
         "--verbose",
