@@ -346,18 +346,31 @@ def dense_reference_model(
 
 
 def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no-untyped-def]
-    """A float16 graph strays from float32 no further than twice float16 eager does, in size (plus
-    1e-2 of the range) and in direction (per-row cosine, plus 1e-3). Two float16 implementations
-    (CPU eager, the GPU graph) each drift about that far from float32, in different directions, and
-    how far depends on the GPU. A wrong cache slot or window costs far more than either bound."""
+    """A float16 graph strays from float32 no further than a few times float16 eager does, in size
+    (plus 1e-2 of the range) and in direction (mean per-row cosine miss within mean_room times
+    float16 eager's mean, plus 1e-4; worst row under 0.05). Two float16 implementations (CPU eager,
+    the graph) each drift about that far from float32, in different directions, and how far depends
+    on the GPU; the runtime bundled with coreai-core rounds further still, so it gets more
+    room. A wrong cache slot or window costs far more than either bound."""
+    from tests._runner_infra.testing_utils import uses_os_coreai
+
+    room = 2 if uses_os_coreai() else 4
     assert got.shape == want32.shape == want16.shape
     assert torch.isfinite(got).all()
     scale = want32.abs().max()
     assert scale > 0
     drift = ((want16.float() - want32).abs().max() / scale).item()
     error = ((got - want32).abs().max() / scale).item()
-    assert error < 2 * drift + 1e-2, f"logits: {error:.4g} from float32, drift {drift:.4g}"
+    assert error < room * drift + 1e-2, f"logits: {error:.4g} from float32, drift {drift:.4g}"
     cosine = torch.nn.functional.cosine_similarity
-    miss16 = (1 - cosine(want16.float(), want32, dim=-1)).max().item()
-    miss = (1 - cosine(got, want32, dim=-1)).max().item()
-    assert miss < 2 * miss16 + 1e-3, f"cosine: 1 - {miss:.4g} from float32, drift 1 - {miss16:.4g}"
+    miss16 = 1 - cosine(want16.float(), want32, dim=-1)
+    miss = 1 - cosine(got, want32, dim=-1)
+    # Per row the bundled runtime rounds about 5.5x further than float16 eager (median; p99 ~24x),
+    # so a max-over-rows bound fails at random as more rows are checked. Bound the mean instead,
+    # and guard the worst row: a wrong cache slot or window costs ~0.15 on average.
+    mean_room = 2 if uses_os_coreai() else 8
+    assert miss.mean().item() < mean_room * miss16.mean().item() + 1e-4, (
+        f"cosine: mean 1 - {miss.mean().item():.4g}, "
+        f"float16 eager mean 1 - {miss16.mean().item():.4g}"
+    )
+    assert miss.max().item() < 0.05, f"cosine: worst row 1 - {miss.max().item():.4g}"

@@ -20,7 +20,7 @@ from coreai_models.models.macos.muse_glimmer import (
     MuseGlimmerForCausalLMEmbeddings,
     _sliding_window_mask,
 )
-from coreai_models.primitives.macos.cache import KVCache, RingKVCache
+from coreai_models.primitives.macos.cache import KVCache, RingKVCache, linear_window_causal_mask
 
 from .._tiny_muse_glimmer import muse_glimmer_1_5_text_config, tiny_muse_glimmer_1_5_config
 
@@ -316,7 +316,7 @@ def test_sliding_window_boundary(ring, query_len):
     config = tiny_muse_glimmer_1_5_config(sliding_window=_WINDOW)
     model_class = MuseGlimmerForCausalLM if ring else MuseGlimmerForCausalLMEmbeddings
     attn = model_class(config, model_device="cpu").float().eval().model.layers[0].self_attn
-    assert attn.is_sliding if ring else attn.sdpa.window_size == _WINDOW  # layer 0 is sliding
+    assert attn.is_sliding == ring  # layer 0 is sliding; the linear path masks the window
     torch.manual_seed(0)
     capacity = _WINDOW if ring else _OFFSET + query_len
     x = torch.randn(1, query_len, config.hidden_size)
@@ -331,7 +331,15 @@ def test_sliding_window_boundary(ring, query_len):
             v[0, 0, :, index] += 1.0
         with torch.no_grad():
             if not ring:
-                return attn(x, position_ids, _OFFSET, query_len, global_cache=KVCache(k, v))
+                mask = linear_window_causal_mask(query_len, capacity, _OFFSET, _WINDOW, x.device)
+                return attn(
+                    x,
+                    position_ids,
+                    _OFFSET,
+                    query_len,
+                    global_cache=KVCache(k, v),
+                    attn_mask=mask,
+                )
             prefill = query_len > 1
             mask = _sliding_window_mask(prefill, query_len, capacity, _OFFSET, _WINDOW, x.device)
             ring_cache = RingKVCache(k, v)

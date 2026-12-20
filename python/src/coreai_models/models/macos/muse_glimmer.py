@@ -57,6 +57,7 @@ from coreai_models.primitives.macos.cache import (
     KVCache,
     RingKVCache,
     concat_window_causal_mask,
+    linear_window_causal_mask,
     ring_window_causal_mask,
 )
 from coreai_models.primitives.macos.fractional_q4 import (
@@ -223,6 +224,7 @@ class Attention(nn.Module):
         sliding_kv_cache: RingKVCache | None = None,
         sliding_mask: torch.Tensor | None = None,
         prefill_mode: bool = False,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size = x.shape[0]
         n_heads, n_kv_heads = self.n_heads, self.n_kv_heads
@@ -281,9 +283,9 @@ class Attention(nn.Module):
             key, value = global_cache.update_and_fetch(
                 self.cache_slot_idx, offset, key, value, seq_len=seq_len, query_len=query_len
             )
-            attn_output = self.sdpa(query, key, value)
+            attn_output = self.sdpa(query, key, value, attn_mask=attn_mask)
         else:
-            attn_output = self.sdpa(query, key, value)
+            attn_output = self.sdpa(query, key, value, attn_mask=attn_mask)
 
         attn_output = attn_output.permute(0, 2, 1, 3).reshape(
             batch_size, query_len, self.n_heads * self.head_dim
@@ -315,6 +317,7 @@ class TransformerBlock(nn.Module):
         sliding_kv_cache: RingKVCache | None = None,
         sliding_mask: torch.Tensor | None = None,
         prefill_mode: bool = False,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         r = self.self_attn(
             self.input_layernorm(x),
@@ -325,6 +328,7 @@ class TransformerBlock(nn.Module):
             sliding_kv_cache,
             sliding_mask,
             prefill_mode,
+            attn_mask=attn_mask,
         )
         r = self.post_attention_layernorm(r)
         h = x + r
@@ -935,22 +939,26 @@ class MuseGlimmerModelEmbeddings(nn.Module):
         _check_supported_text_config(config)
         self.config = config
         hidden_size = config.hidden_size
+        self.sliding_window = config.sliding_window
         self.output_multiplier = getattr(config, "output_multiplier", 1.0)
         self.layers = nn.ModuleList(
             [TransformerBlock(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
 
+        # This variant keeps every layer's K/V in one linear cache, so the ring path is off. A
+        # sliding layer still reads the cache as a full layer, but its window is an explicit
+        # boolean mask (built in forward) rather than SDPA's window_size, which the bundled
+        # runtime cannot lower. The mask keeps a sliding layer to the last `sliding_window`
+        # keys, the query included (q - k < window), as the ring masks, HF transformers,
+        # llama.cpp and vLLM do.
+        self._sliding_layers = frozenset(
+            idx for idx, layer in enumerate(self.layers) if layer.self_attn.is_sliding
+        )
         for idx, layer in enumerate(self.layers):
             attention = layer.self_attn
             attention.cache_slot_idx = idx
-            if attention.is_sliding:
-                # This variant keeps every layer's K/V in one linear cache, so the ring path
-                # is off. SDPA's causal window keeps a sliding layer to the last
-                # `sliding_window` keys, the query included (q - k < window), as the ring
-                # masks, HF transformers, llama.cpp and vLLM do.
-                attention.sdpa = SDPA(is_causal=True, window_size=config.sliding_window)
-                attention.is_sliding = False
+            attention.is_sliding = False
 
     def forward(
         self,
@@ -965,9 +973,14 @@ class MuseGlimmerModelEmbeddings(nn.Module):
         offset = seq_len - query_len
         torch._check_is_size(offset)
 
+        # Keys are the cache prefix 0..seq_len-1 (the linear cache's populated length).
+        window_mask = linear_window_causal_mask(
+            query_len, seq_len, offset, self.sliding_window, inputs_embeds.device
+        )
         h = inputs_embeds
-        for layer in self.layers:
-            h = layer(h, position_ids, offset, query_len, cache)
+        for idx, layer in enumerate(self.layers):
+            attn_mask = window_mask if idx in self._sliding_layers else None
+            h = layer(h, position_ids, offset, query_len, cache, attn_mask=attn_mask)
         h = self.norm(h)
         h = h * self.output_multiplier
         return h
