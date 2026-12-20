@@ -346,10 +346,10 @@ def dense_reference_model(
 
 
 def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no-untyped-def]
-    """A float16 graph strays from float32 no further than twice float16 eager does, plus 1e-2 of
-    the range. Two float16 implementations (CPU eager, the GPU graph) each drift about that far
-    from float32, in different directions, and how far depends on the GPU. Every row must still
-    point the same way, which a wrong cache slot or window would break."""
+    """A float16 graph strays from float32 no further than twice float16 eager does, in size (plus
+    1e-2 of the range) and in direction (per-row cosine, plus 1e-3). Two float16 implementations
+    (CPU eager, the GPU graph) each drift about that far from float32, in different directions, and
+    how far depends on the GPU. A wrong cache slot or window costs far more than either bound."""
     assert got.shape == want32.shape == want16.shape
     assert torch.isfinite(got).all()
     scale = want32.abs().max()
@@ -357,4 +357,7 @@ def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no
     drift = ((want16.float() - want32).abs().max() / scale).item()
     error = ((got - want32).abs().max() / scale).item()
     assert error < 2 * drift + 1e-2, f"logits: {error:.4g} from float32, drift {drift:.4g}"
-    assert torch.nn.functional.cosine_similarity(got, want32, dim=-1).min().item() > 0.999
+    cosine = torch.nn.functional.cosine_similarity
+    miss16 = (1 - cosine(want16.float(), want32, dim=-1)).max().item()
+    miss = (1 - cosine(got, want32, dim=-1)).max().item()
+    assert miss < 2 * miss16 + 1e-3, f"cosine: 1 - {miss:.4g} from float32, drift 1 - {miss16:.4g}"
