@@ -8,7 +8,6 @@
 import functools
 import tempfile
 import warnings
-from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -593,45 +592,6 @@ class MixtralAttention(Model):
         return named_inputs
 
 
-# The MoE tests compare models in bf16 and f16, whose router logits drift from float32. If a
-# token's k-th and (k+1)-th logits are closer than that drift, two models can send the token to
-# different experts, and its whole output row then differs: no tolerance covers it. So the
-# constructors below redraw their weights and inputs until, in float32, every token's gap is at
-# least a set fraction of its largest |logit|. The margins are empirical, not a bound: a single
-# logit can drift further than the margin (0.41 at most for the transformer block, whose router
-# input passes through attention and RMSNorm, and 0.025 for the sparse block), but logits drift
-# largely together, and over 2,400 accepted draws (seeds 0-399, every parametrization) no model in
-# f16 or bf16, Core AI or Hugging Face, chose different top-k experts than float32. About one draw
-# in five meets the margin.
-_TRANSFORMER_BLOCK_ROUTER_MARGIN = 0.3
-_SPARSE_BLOCK_ROUTER_MARGIN = 0.05
-_MAX_ROUTER_DRAWS = 100
-
-
-def _router_margin(router_logits: torch.Tensor, top_k: int) -> float:
-    """Smallest gap, over tokens, between the k-th and (k+1)-th largest router logit, as a
-    fraction of the token's largest |logit|."""
-    if top_k == router_logits.shape[-1]:
-        return float("inf")  # Every expert is selected, so there is no routing boundary.
-    flat = router_logits.detach().float().reshape(-1, router_logits.shape[-1])
-    top = flat.topk(top_k + 1, dim=-1).values
-    gap = top[:, top_k - 1] - top[:, top_k]
-    scale = flat.abs().amax(dim=-1)
-    return torch.where(scale == 0, 0.0, gap / scale).min().item()
-
-
-def _draw_until_router_separates(
-    draw: Callable[[], torch.Tensor], top_k: int, min_margin: float
-) -> None:
-    """Call ``draw`` (which draws the test data and returns its float32 router logits) until
-    every token's top-k experts clear ``min_margin`` (see ``_router_margin``)."""
-    for _ in range(_MAX_ROUTER_DRAWS):
-        if _router_margin(draw(), top_k) >= min_margin:
-            return
-    msg = f"no draw in {_MAX_ROUTER_DRAWS} kept the router's top-{top_k} {min_margin} apart"
-    raise RuntimeError(msg)
-
-
 class MixtralTransformerBlock(Model):
     """MoE decoder layer -- every Mixtral layer uses MoE (no dense layers)."""
 
@@ -664,17 +624,9 @@ class MixtralTransformerBlock(Model):
         self._offset = offset
 
         self._hidden_size = num_attention_heads * head_dim
-        _draw_until_router_separates(
-            self._draw, num_experts_per_tok, _TRANSFORMER_BLOCK_ROUTER_MARGIN
-        )
-
-    def _draw(self: Self) -> torch.Tensor:
-        """Draw the weights and input; return the float32 Core AI block's router logits."""
-        num_attention_heads, head_dim = self._num_attention_heads, self._head_dim
-        num_local_experts, intermediate_size = self._num_local_experts, self._intermediate_size
 
         # Pre-generate shared attention weights (no bias, no q_norm/k_norm)
-        qkv_total_size = (num_attention_heads + 2 * self._num_key_value_heads) * head_dim
+        qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
         self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
         self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
 
@@ -696,23 +648,6 @@ class MixtralTransformerBlock(Model):
         # Pre-generate shared layernorm weights
         self._input_ln_weight = torch.randn(self._hidden_size)
         self._post_attn_ln_weight = torch.randn(self._hidden_size)
-
-        # Pre-generate the input, so the router check below sees what the test feeds
-        self._x = torch.rand((self._batch_size, self._seq_len, self._hidden_size))
-        position_ids = self._offset + torch.arange(self._seq_len, dtype=torch.int32).unsqueeze(0)
-
-        block = CoreaiTorchTransformerBlock(config=self._make_config(), layer_idx=self._layer_idx)
-        self._load_torch_weights_ours(block)
-        router_logits: list[torch.Tensor] = []
-        hook = block.block_sparse_moe.gate.register_forward_hook(
-            lambda _module, _inputs, output: router_logits.append(output)
-        )
-        try:
-            with torch.no_grad():
-                block(self._x, position_ids.expand(self._batch_size, -1))
-        finally:
-            hook.remove()
-        return router_logits[0]
 
     def _load_torch_weights_ours(self: Self, block: torch.nn.Module) -> None:
         """Load pre-generated weights into our TransformerBlock (MoE)."""
@@ -862,7 +797,12 @@ class MixtralTransformerBlock(Model):
         if source_config == SourceConfig():
             assert source_config.source == Source.torch
             assert source_config.precision == Precision.f32
-            named_inputs = {"x": self._x.clone()}
+            named_inputs = {
+                "x": torch.rand(
+                    (self._batch_size, self._seq_len, self._hidden_size),
+                    dtype=torch.float32,
+                )
+            }
             named_inputs["position_ids"] = self._offset + torch.arange(
                 self._seq_len, dtype=torch.int32
             ).unsqueeze(0).expand(self._batch_size, -1)
@@ -923,12 +863,6 @@ class MixtralSparseMoeBlock(Model):
         self._top_k = top_k
         self._batch_size = batch_size
         self._seq_len = seq_len
-        _draw_until_router_separates(self._draw, top_k, _SPARSE_BLOCK_ROUTER_MARGIN)
-
-    def _draw(self: Self) -> torch.Tensor:
-        """Draw the weights and input; return their float32 router logits."""
-        hidden_size, intermediate_size = self._hidden_size, self._intermediate_size
-        num_local_experts = self._num_local_experts
 
         # Pre-generate MoE gate weight
         self._moe_gate_weight = torch.randn(num_local_experts, hidden_size)
@@ -943,10 +877,6 @@ class MixtralSparseMoeBlock(Model):
         self._switch_down_proj_weight = torch.randn(
             1, num_local_experts, hidden_size, intermediate_size
         )
-
-        # Pre-generate the input; the router is the gate applied to it directly
-        self._x = torch.randn((self._batch_size, self._seq_len, hidden_size))
-        return self._x @ self._moe_gate_weight.T
 
     def _load_torch_weights_ours(self: Self, moe: torch.nn.Module) -> None:
         """Load pre-generated weights into CoreaiTorchSparseMoeBlock."""
@@ -1034,7 +964,12 @@ class MixtralSparseMoeBlock(Model):
         if source_config == SourceConfig():
             assert source_config.source == Source.torch
             assert source_config.precision == Precision.f32
-            named_inputs = {"x": self._x.clone()}
+            named_inputs = {
+                "x": torch.randn(
+                    (self._batch_size, self._seq_len, self._hidden_size),
+                    dtype=torch.float32,
+                )
+            }
         else:
             match source_config.source:
                 case Source.torch:
@@ -1073,22 +1008,6 @@ class MixtralSparseMoeBlock(Model):
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-
-
-def test_router_rejects_a_tie_in_any_token() -> None:
-    clear = torch.tensor([[4.0, 3.0, 1.0, 0.0], [2.0, 1.0, 0.5, 0.0]])
-    tied = clear.clone()
-    tied[1, 2] = tied[1, 1]
-    assert _router_margin(tied, 2) == 0
-    assert _router_margin(torch.zeros_like(clear), 2) == 0
-    assert _router_margin(clear, 2) == 0.25
-    draws = iter([tied, clear])
-    _draw_until_router_separates(lambda: next(draws), top_k=2, min_margin=0.25)
-    assert next(draws, None) is None
-
-
-def test_router_accepts_ties_when_all_experts_are_selected() -> None:
-    _draw_until_router_separates(lambda: torch.zeros(1, 2), top_k=2, min_margin=0.3)
 
 
 class TestMixtralLayers:
