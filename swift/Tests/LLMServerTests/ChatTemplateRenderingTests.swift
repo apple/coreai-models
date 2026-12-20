@@ -4,6 +4,7 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import CoreAILMCommon
+import CoreAILanguageModels
 import Foundation
 import TestUtilities
 import Testing
@@ -112,5 +113,49 @@ struct ChatTemplateRenderingTests {
         }
         #expect(error?.isBadRequest == true)
         #expect(error?.localizedDescription == "the chat template refused the request: Unknown reasoning_effort: off")
+    }
+
+    @Test("Tool call IDs reach a Mistral [TOOL_CALLS] template as the 9 alphanumeric characters it requires")
+    func mistralToolCallIds() async throws {
+        // Mistral-7B-Instruct-v0.3's check, on both a past call and its result.
+        let template = """
+            {%- for m in messages -%}
+            {%- if m.tool_calls -%}
+            {%- for tc in m.tool_calls -%}
+            {%- if tc.id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{% endif -%}
+            [CALL {{ tc.id }}]
+            {%- endfor -%}
+            {%- elif m.role == 'tool' -%}
+            {%- if m.tool_call_id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{% endif -%}
+            [RESULT {{ m.tool_call_id }}]{{ m.content }}
+            {%- else %}[{{ m.role }}]{{ m.content }}{% endif -%}
+            {%- endfor -%}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(
+                #"""
+                {"model": "m", "messages": [
+                  {"role": "user", "content": "Weather?"},
+                  {"role": "assistant", "content": "", "tool_calls": [{"id": "call_ab12cd34", "type": "function",
+                    "function": {"name": "weather", "arguments": "{}"}}]},
+                  {"role": "tool", "tool_call_id": "call_ab12cd34", "content": "sunny"}]}
+                """#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        let tokens = try tokenizeMessages(request.messages, tokenizer: tokenizer, toolCallDetection: mistral)
+        #expect(tokenizer.decode(tokens: tokens) == "[user]Weather?[CALL lab12cd34][RESULT lab12cd34]sunny")
+    }
+
+    @Test("templateCallId maps IDs to 9 alphanumeric characters for [TOOL_CALLS] only")
+    func templateCallIdMapping() {
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        #expect(mistral.templateCallId("call_ab12cd34") == "lab12cd34")
+        #expect(mistral.templateCallId("Ab3dE6gH9") == "Ab3dE6gH9")
+        #expect(mistral.templateCallId("x-1") == "0000000x1")
+        let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        #expect(qwen.templateCallId("call_ab12cd34") == "call_ab12cd34")
     }
 }

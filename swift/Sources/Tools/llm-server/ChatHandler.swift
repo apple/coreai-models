@@ -1068,10 +1068,12 @@ func tokenizeMessages(
 
         if msg.role == "tool" {
             dict["content"] = render(msg.content)
-            if let id = msg.toolCallId { dict["tool_call_id"] = id }
+            if let id = msg.toolCallId { dict["tool_call_id"] = toolCallDetection?.templateCallId(id) ?? id }
         } else if msg.role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
             dict["tool_calls"] = calls.map { call in
-                TemplateValues.toolCall(id: call.id, name: call.function.name, arguments: call.function.arguments)
+                TemplateValues.toolCall(
+                    id: toolCallDetection?.templateCallId(call.id) ?? call.id, name: call.function.name,
+                    arguments: call.function.arguments)
             }
             dict["content"] = render(msg.content)
         } else {
