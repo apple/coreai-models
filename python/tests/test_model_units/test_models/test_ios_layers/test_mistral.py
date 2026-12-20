@@ -271,8 +271,11 @@ class TestNEMistralForCausalLM:
             config, model_device="cpu", disable_embedding_quantization=True
         )
         assert model.config.sliding_window == sliding_window
-        spec = TraceSpec(max_context_length=32, cache_seq_len=32)
-        refs = model.build_reference_inputs(config, torch.float16, spec)
+        max_ctx = config.max_position_embeddings
+        spec = TraceSpec(max_context_length=max_ctx, cache_seq_len=max_ctx)
+        # named_parameters() starts with the int8 embedding zero-point; use a compute weight.
+        target_dtype = next(model.extend.model.parameters()).dtype
+        refs = model.build_reference_inputs(config, target_dtype, spec)
         shapes = model.build_dynamic_shapes(config, spec)
         model.validate_export_contract(refs, shapes)
 
