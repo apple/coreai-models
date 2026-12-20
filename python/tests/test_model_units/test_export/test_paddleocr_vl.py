@@ -354,7 +354,7 @@ def test_metadata_follows_the_vlm_bundle_schema(monkeypatch, tiny, tmp_path, pla
     from coreai_models.export import bundle
     from coreai_models.export.paddleocr_vl import export as paddle_export
 
-    monkeypatch.setattr(bundle, "_write_tokenizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bundle, "write_tokenizer", lambda *args, **kwargs: None)
     model, _ = tiny
     config = model.config
     config.text_config.max_position_embeddings = 2048
