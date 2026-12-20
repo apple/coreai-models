@@ -154,11 +154,19 @@ private struct PreparedPrompt {
 }
 
 /// Tokenizes `prompt` into tokens and targets. Returns nil when it has fewer than two tokens.
-/// Throws `ServerError.badRequest` when it has more than `state.config.maxContextLength` tokens.
+/// Throws `ServerError.badRequest` when it has more than `state.config.maxContextLength` tokens, or a
+/// token ID outside the vocabulary.
 private func preparePrompt(_ prompt: Prompt, state: ServerState) throws -> PreparedPrompt? {
     let allTokens: [Int32]
     switch prompt {
     case .tokenIds(let ids):
+        // As for logit_bias: an ID outside the vocabulary would reach the model as input and score
+        // as -inf, which the response cannot encode.
+        let vocabSize = state.config.vocabSize ?? Int.max
+        if let bad = ids.first(where: { $0 < 0 || Int($0) >= vocabSize }) {
+            let range = state.config.vocabSize.map { " (vocab size \($0))" } ?? ""
+            throw ServerError.badRequest("prompt token id \(bad) out of range\(range)")
+        }
         allTokens = ids
     case .text(let text):
         allTokens = state.tokenizer.encode(text: text).map { Int32($0) }
