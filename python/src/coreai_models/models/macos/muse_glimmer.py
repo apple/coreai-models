@@ -31,7 +31,7 @@ import gc
 import json
 import os
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -433,7 +433,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
     # before attending; the ring needs prefill traced on its own (read before write).
     supports_graph_quantization = False
     # Packed checkpoint formats `from_hf_memory_efficient` imports unchanged (`native_quantized`).
-    checkpoint_quantizations = (FRACTIONAL_Q4,)
+    checkpoint_quantizations: ClassVar[tuple[str, ...]] = (FRACTIONAL_Q4,)
 
     @classmethod
     def _get_reauthored_config(cls, hf_config, max_context_length=None, num_layers=None):
@@ -455,9 +455,13 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         mmap_path: str | None = None,
         num_layers: int | None = None,
         disable_embedding_quantization: bool = False,
+        use_attention_mask: bool = False,
         backend: BackendName = "huggingface",
         checkpoint_quantization: str | None = None,
     ) -> Self:
+        # This loader never builds the explicit additive mask; refuse it rather than ignore it.
+        if use_attention_mask:
+            raise ValueError(f"{cls.__name__} does not support use_attention_mask=True.")
         return cls.from_hf_memory_efficient(
             huggingface_model_id_or_path,
             max_context_length=max_context_length,
@@ -506,8 +510,8 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 
-        with open(os.path.join(model_dir, "config.json")) as f:
-            raw = json.load(f)
+        with open(os.path.join(model_dir, "config.json")) as config_file:
+            raw = json.load(config_file)
         declared = checkpoint_quant_method(raw)
         if declared != checkpoint_quantization:
             raise ValueError(

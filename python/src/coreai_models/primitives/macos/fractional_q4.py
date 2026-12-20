@@ -30,6 +30,9 @@ from coreai_models.primitives.ios.quantization import unpack_unsigned_subbyte
 #: ``quantization_config.quant_method`` of the checkpoints this module reads.
 FRACTIONAL_Q4 = "fractional_q4"
 
+# ``torch.uint4`` exists in the torch this runs on, but the torch stubs mypy reads lack it.
+_UINT4: torch.dtype = torch.uint4  # type: ignore[attr-defined]
+
 #: Weights per stored scale and offset.
 FRACTIONAL_Q4_GROUP_SIZE = 256
 
@@ -166,9 +169,10 @@ class _FractionalQ4Weight(nn.Module):
 
     def dequantized_weight(self) -> torch.Tensor:
         """``scale * q + minval``, in the buffers' dtype."""
-        return torch.ops.coreai.constexpr_blockwise_shift_scale(
-            self.quantized_data, self.scale, None, self.minval, torch.uint4, None
+        weight: torch.Tensor = torch.ops.coreai.constexpr_blockwise_shift_scale(
+            self.quantized_data, self.scale, None, self.minval, _UINT4, None
         )
+        return weight
 
 
 class FractionalQ4Linear(_FractionalQ4Weight):
