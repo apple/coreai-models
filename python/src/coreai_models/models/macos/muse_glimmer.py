@@ -48,6 +48,7 @@ from coreai_models._hf import checkpoint_quant_method, refuse_import_only_checkp
 from coreai_models.hub import BackendName, get_backend, resolve_download_id
 from coreai_models.models.base import (
     BaseForCausalLM,
+    EagerState,
     TraceSpec,
     _save_and_mmap_safetensors,
     load_tensors_for_keys,
@@ -656,10 +657,55 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         )
         if self.prefill_mode:
             return ()
-        logits = self.lm_head(out)
+        return self._head(out)
+
+    def _head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """The LM head and the optional logit softcap."""
+        logits: torch.Tensor = self.lm_head(hidden)
         if self._softcap:
             logits = torch.tanh(logits / self._softcap) * self._softcap
         return logits
+
+    @override
+    def new_eager_state(
+        self, *, dtype: torch.dtype, device: torch.device | str, max_seq_len: int | None = None
+    ) -> EagerState:
+        """Global caches for ``max_seq_len`` tokens (default: the context) and the sliding ring."""
+        seq_len = max_seq_len or self.config.max_position_embeddings
+        heads, head_dim = self.config.num_key_value_heads, self.config.head_dim
+        global_shape = (self.model.n_global_layers, 1, heads, seq_len, head_dim)
+        ring_shape = (self.model.n_sliding_layers, 1, heads, self.config.sliding_window, head_dim)
+        with torch.device(device):
+            shapes = (global_shape, global_shape, ring_shape, ring_shape)
+            return EagerState(tuple(torch.zeros(shape, dtype=dtype) for shape in shapes))
+
+    @override
+    @BaseForCausalLM.cast_logits_bfloat16_to_float16
+    def eager_step(self, input_ids: torch.Tensor, state: EagerState) -> torch.Tensor:
+        """Logits ``[1, query_len, vocab]`` for ``input_ids``, advancing ``state`` past them.
+
+        ``main`` writes the ring before it attends, so a step with more tokens than the ring has
+        left would evict history the step still reads. This runs the read-before-write
+        (``prefill``) path instead, one chunk per ring segment, and applies the head itself.
+        """
+        global_cache = KVCache(*state.tensors[:2])
+        ring = RingKVCache(*state.tensors[2:])
+        capacity = ring.capacity()
+        logits = []
+        start, end = 0, input_ids.shape[1]
+        while start < end:
+            offset = state.offset + start
+            stop = start + min(end - start, capacity - offset % capacity)
+            position_ids = torch.arange(
+                offset + stop - start, dtype=torch.int32, device=input_ids.device
+            ).unsqueeze(0)
+            hidden = self.model(
+                input_ids[:, start:stop], position_ids, global_cache, ring, prefill_mode=True
+            )
+            logits.append(self._head(hidden))
+            start = stop
+        state.offset += end
+        return torch.cat(logits, dim=1).reshape(1, end, -1)
 
     @classmethod
     @override

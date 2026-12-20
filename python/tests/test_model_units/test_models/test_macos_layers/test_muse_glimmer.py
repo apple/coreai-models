@@ -199,6 +199,33 @@ class TestMuseGlimmerForCausalLM:
 
         torch.testing.assert_close(out1, out2)
 
+    def test_eager_step_past_the_ring_matches_decode(self):
+        """One eager_step over several rings, as a scorer passes a whole window, gives the
+        logits of a token-by-token decode through ``forward``, the exported ``main``."""
+        config = _make_glimmer_config()
+        torch.manual_seed(0)
+        model = MuseGlimmerForCausalLM(config, model_device="cpu").to(torch.float32).eval()
+        input_ids = torch.randint(0, config.vocab_size, (1, 3 * config.sliding_window + 3))
+
+        with torch.no_grad():
+            state = model.new_eager_state(dtype=torch.float32, device="cpu")
+            eager = model.eager_step(input_ids.to(torch.int32), state)
+            caches = _make_caches(config)
+            decoded = torch.cat(
+                [
+                    model(
+                        input_ids[:, t : t + 1],
+                        torch.arange(t + 1, dtype=torch.int32).unsqueeze(0),
+                        *caches,
+                    )
+                    for t in range(input_ids.shape[1])
+                ],
+                dim=1,
+            )
+
+        assert state.offset == input_ids.shape[1]
+        torch.testing.assert_close(eager, decoded, rtol=1e-4, atol=1e-4)
+
     def test_mutate_state_dict_normalizes_keys(self):
         """_mutate_state_dict should handle both raw and stripped key forms."""
         config = _make_glimmer_config(
