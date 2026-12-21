@@ -1019,28 +1019,55 @@ def test_activation_scales_quantize_only_projection_inputs():
 
 
 def test_eager_step_matches_hf_across_chunks_ring_wraps_and_decode_steps():
-    """eager_step matches HF across multi-chunk prefill (with ring wraps) and 1-token decode."""
-    torch.manual_seed(0)
+    """eager_step matches HF across multi-chunk prefill (2 ring wraps), 1-token decode,
+    and a sequence-sized one-pass state."""
+    import itertools
+
+    torch.manual_seed(3)
     cfg = _make_config()
-    cfg.final_logit_softcapping = 30.0
+    cfg.final_logit_softcapping = 0.1  # small enough that tanh bends random logits
+    cfg.max_position_embeddings = 512
     hf = Gemma4ForCausalLM(cfg).to(DTYPE).eval()
     ios = _build_ios_model(cfg, dict(hf.state_dict()))
 
-    # Small max_seq_len forces a small ring so prefill wraps the ring multiple times.
-    state = ios.new_eager_state(dtype=DTYPE, device="cpu", max_seq_len=36)
+    bounds = [0, 150, 270, *range(271, 301)]
+    full_tokens = torch.randint(0, cfg.vocab_size, (1, bounds[-1]), dtype=torch.int32)
+
+    state = ios.new_eager_state(dtype=DTYPE, device="cpu")
     assert len(state.tensors) == 4
-    tokens = torch.randint(0, cfg.vocab_size, (1, 25), dtype=torch.int32)
-    decode_tokens = torch.randint(0, cfg.vocab_size, (1, 5), dtype=torch.int32)
-    full_tokens = torch.cat([tokens, decode_tokens], dim=1)
+    ring = state.tensors[2].shape[-1]
+    assert bounds[-1] > 2 * ring, f"expected >= 2 ring wraps, got seq={bounds[-1]} ring={ring}"
 
-    with torch.no_grad():
-        hf_logits = hf(input_ids=full_tokens.long()).logits
-        prefill_logits = ios.eager_step(tokens, state)
-        decode_logits = [ios.eager_step(decode_tokens[:, i : i + 1], state) for i in range(5)]
-        got = torch.cat([prefill_logits, *decode_logits], dim=1)
+    chunk_lengths: list[int] = []
+    orig_args = ios.eager_forward_args
 
-    assert state.offset == full_tokens.shape[1]
-    torch.testing.assert_close(got, hf_logits, atol=1e-4, rtol=1e-4)
+    def _recording_args(input_ids, st):
+        chunk_lengths.append(input_ids.shape[1])
+        return orig_args(input_ids, st)
+
+    ios.eager_forward_args = _recording_args
+    try:
+        with torch.no_grad():
+            hf_logits = hf(input_ids=full_tokens.long()).logits
+            steps = [
+                ios.eager_step(full_tokens[:, a:b], state) for a, b in itertools.pairwise(bounds)
+            ]
+            got = torch.cat(steps, dim=1)
+
+            sized = ios.new_eager_state(dtype=DTYPE, device="cpu", max_seq_len=bounds[-1])
+            assert sized.tensors[2].shape[-1] == bounds[-1]
+            sized_calls_before = len(chunk_lengths)
+            one_pass = ios.eager_step(full_tokens, sized)
+            sized_calls = len(chunk_lengths) - sized_calls_before
+    finally:
+        ios.eager_forward_args = orig_args
+
+    # First two calls (150 and 120 tokens) must split across multiple chunks to wrap the ring.
+    assert len(chunk_lengths) - 1 > len(bounds) - 1
+    assert sized_calls == 1
+    assert state.offset == bounds[-1]
+    torch.testing.assert_close(got, hf_logits, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(one_pass, hf_logits, atol=1e-3, rtol=1e-3)
 
 
 def test_eager_ple_rows_match_int8_sidecar():

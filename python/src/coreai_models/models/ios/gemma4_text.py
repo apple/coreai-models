@@ -64,7 +64,7 @@ from coreai_models.models.base import (
     _is_layer_key_beyond,
     move_model_to_disk,
 )
-from coreai_models.primitives.ios.cache import KVCacheHandler
+from coreai_models.primitives.ios.cache import KVCacheHandler, causal_mask
 from coreai_models.primitives.ios.quantization import (
     NATIVE_NBITS,
     dequantize_native,
@@ -82,7 +82,7 @@ from coreai_models.primitives.ios.sdpa import SDPA, BlockedSDPA
 class Gemma4CombinedRoPE(RoPECache):
     """Single RoPE cache for Gemma4's dual head dims.
 
-    Gemma4 has two RoPE variants — standard for sliding-attention layers (head_dim 256)
+    Gemma4 has two RoPE variants -- standard for sliding-attention layers (head_dim 256)
     and proportional (0.25 rotary) for global layers (head_dim 512). Both variants' cos/sin
     tables are concatenated along the head dim into a single
     ``[max_pos, sliding_hd + global_hd]`` cache and gathered once. Callers slice
@@ -1509,7 +1509,13 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
     ) -> EagerState:
         config = self.config
         depth = max_seq_len or config.max_position_embeddings
-        ring = sliding_ring_size(config.sliding_window, max_seq_len or MAX_QUERY_LEN)
+        # A sequence-sized state never wraps its ring, so depth slots suffice; a default
+        # state keeps the exported ring depth and wraps across chunks.
+        ring = (
+            max_seq_len
+            if max_seq_len is not None
+            else sliding_ring_size(config.sliding_window, MAX_QUERY_LEN)
+        )
         n_kv = config.num_key_value_heads
         global_k = torch.zeros(
             self.extend.model.n_global_storing,
@@ -1600,7 +1606,7 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
             raise ValueError(
                 f"eager_forward_args chunk [{slot}, {slot + query_len}) wraps sliding ring {ring}"
             )
-        if window + query_len - 1 > ring:
+        if offset + query_len > ring and window + query_len - 1 > ring:
             raise ValueError(
                 f"eager_forward_args query_len={query_len} with sliding_window={window} "
                 f"exceeds sliding ring {ring}"
@@ -1616,18 +1622,17 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
         in_step = torch.tensor([offset], dtype=torch.int32, device=device)
         sliding_in_step = torch.tensor([slot], dtype=torch.int32, device=device)
 
-        q_pos = torch.arange(offset, offset + query_len, device=device)
-        k_pos = torch.arange(ctx, device=device)
-        zero = torch.tensor(0.0, dtype=dtype, device=device)
-        neg_inf = torch.tensor(float("-inf"), dtype=dtype, device=device)
-        causal_mask = torch.where(k_pos[:, None] <= q_pos[None, :], zero, neg_inf).reshape(
-            1, ctx, 1, query_len
-        )
+        global_mask = causal_mask(ctx, query_len, offset, dtype=dtype, device=device)
 
+        q_pos = torch.arange(offset, offset + query_len, device=device)
         s_idx = torch.arange(ring, device=device)
         dist = torch.remainder(q_pos[None, :] - s_idx[:, None], ring)
         valid = (dist < window) & (dist <= q_pos[None, :])
-        sliding_causal_mask = torch.where(valid, zero, neg_inf).reshape(1, ring, 1, query_len)
+        sliding_causal_mask = (
+            torch.zeros(ring, query_len, dtype=dtype, device=device)
+            .masked_fill(~valid, float("-inf"))
+            .reshape(1, ring, 1, query_len)
+        )
 
         ple_embeddings = self._gather_ple_rows(input_ids, dtype)
         return (
@@ -1636,7 +1641,7 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
             rope_sin,
             in_step,
             sliding_in_step,
-            causal_mask,
+            global_mask,
             sliding_causal_mask,
             global_k,
             global_v,
@@ -1653,7 +1658,12 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
         chunks: list[torch.Tensor] = []
         start = 0
         while start < length:
-            step = min(length - start, ring - state.offset % ring, ring - window + 1)
+            remaining = length - start
+            slot = state.offset % ring
+            if state.offset + remaining <= ring:
+                step = remaining
+            else:
+                step = min(remaining, ring - slot, ring - window + 1)
             chunk_ids = input_ids[:, start : start + step]
             logits = self(*self.eager_forward_args(chunk_ids, state))
             state.offset += step
