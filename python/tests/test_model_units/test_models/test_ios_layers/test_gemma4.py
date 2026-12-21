@@ -1016,3 +1016,131 @@ def test_activation_scales_quantize_only_projection_inputs():
 
     with pytest.raises(ValueError, match="No activation scales"):
         Gemma4ForCausalLMForiOS._apply_activation_scales(root, {})
+
+
+def test_eager_step_matches_hf_across_chunks_ring_wraps_and_decode_steps():
+    """eager_step matches HF across multi-chunk prefill (with ring wraps) and 1-token decode."""
+    torch.manual_seed(0)
+    cfg = _make_config()
+    cfg.final_logit_softcapping = 30.0
+    hf = Gemma4ForCausalLM(cfg).to(DTYPE).eval()
+    ios = _build_ios_model(cfg, dict(hf.state_dict()))
+
+    # Small max_seq_len forces a small ring so prefill wraps the ring multiple times.
+    state = ios.new_eager_state(dtype=DTYPE, device="cpu", max_seq_len=36)
+    assert len(state.tensors) == 4
+    tokens = torch.randint(0, cfg.vocab_size, (1, 25), dtype=torch.int32)
+    decode_tokens = torch.randint(0, cfg.vocab_size, (1, 5), dtype=torch.int32)
+    full_tokens = torch.cat([tokens, decode_tokens], dim=1)
+
+    with torch.no_grad():
+        hf_logits = hf(input_ids=full_tokens.long()).logits
+        prefill_logits = ios.eager_step(tokens, state)
+        decode_logits = [ios.eager_step(decode_tokens[:, i : i + 1], state) for i in range(5)]
+        got = torch.cat([prefill_logits, *decode_logits], dim=1)
+
+    assert state.offset == full_tokens.shape[1]
+    torch.testing.assert_close(got, hf_logits, atol=1e-4, rtol=1e-4)
+
+
+def test_eager_ple_rows_match_int8_sidecar():
+    """Standard INT8 PLE eager gather is bit-identical to dequantizing dump_ple_embedding."""
+    torch.manual_seed(0)
+    cfg = _make_config()
+    model = _build_quantized_ios_model(cfg, Gemma4ForCausalLM(cfg).state_dict())
+    ids = torch.tensor([[0, 3, 17, 63, 3]], dtype=torch.int32)
+
+    got = model._gather_ple_rows(ids, torch.float32)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        safe_open(model.dump_ple_embedding(tmp, "m"), "pt") as f,
+    ):
+        rows_q = f.get_tensor("embed_tokens_per_layer")[ids.reshape(-1).long()]
+        sidecar_scale = torch.tensor(float(f.metadata()["ple_scale"]), dtype=torch.float32)
+    want = (rows_q.float() * sidecar_scale).reshape(1, ids.shape[1], 1, -1)
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("nbits", [2, 4, 8])
+def test_eager_ple_rows_match_native_quantized_sidecar(nbits: int):
+    """Native-quantized PLE eager gather matches dump_ple_embedding sidecar dequantization."""
+    from types import SimpleNamespace
+
+    torch.manual_seed(nbits)
+    cfg = _make_config()
+    model = _build_ios_model(cfg, dict(Gemma4ForCausalLM(cfg).state_dict()))
+    ple_total_dim = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input
+    num_blocks = 4
+    if nbits == 8:
+        q_raw = torch.randint(-128, 128, (cfg.vocab_size, ple_total_dim), dtype=torch.int8)
+    else:
+        q_raw = torch.randint(
+            0, 256, (cfg.vocab_size, ple_total_dim * nbits // 8), dtype=torch.uint8
+        )
+    raw_scale = (torch.rand(cfg.vocab_size, num_blocks, dtype=torch.float32) * 0.05 + 0.01).half()
+    ple_mod = SimpleNamespace(
+        embedding_quantized=q_raw,
+        embedding_scale=raw_scale,
+        num_bits=nbits,
+        embedding_dim=ple_total_dim,
+    )
+    model._ple_native = _native_ple_table(ple_mod, cfg, truncate=False)
+
+    ids = torch.tensor([[1, 5, 22, 60]], dtype=torch.int32)
+    got = model._gather_ple_rows(ids, torch.float32)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        safe_open(model.dump_ple_embedding(tmp, "m"), "pt") as f,
+    ):
+        packed = f.get_tensor("embed_tokens_per_layer")[ids.reshape(-1).long()]
+        scale = f.get_tensor("embed_tokens_per_layer_scale")[ids.reshape(-1).long()]
+    if nbits == 8:
+        unpacked = (packed.to(torch.int16) - 128).to(torch.float32)
+    else:
+        unpacked = unpack_signed_subbyte(packed, nbits, ple_total_dim).to(torch.float32)
+    block_size = ple_total_dim // num_blocks
+    want = (
+        unpacked.reshape(ids.shape[1], num_blocks, block_size) * scale.float().unsqueeze(-1)
+    ).reshape(1, ids.shape[1], 1, ple_total_dim)
+    assert torch.equal(got, want)
+
+
+def test_gemma4_registry_entry_and_export_refusal(monkeypatch):
+    """gemma4 resolves for iOS eager runners, refuses export_model, and rejects macOS."""
+    from types import SimpleNamespace
+
+    from coreai_models.export import pipeline as export_pipeline
+    from coreai_models.models.registry import get_model_entry
+
+    entry = get_model_entry("gemma4")
+    assert entry.ios_class is Gemma4ForCausalLMForiOS
+    assert entry.macos_class is None
+    assert entry.ios_export_script == "models/gemma4/export.py"
+
+    hf_config = SimpleNamespace(
+        model_type="gemma4",
+        text_config=SimpleNamespace(max_position_embeddings=4096),
+    )
+    monkeypatch.setattr(export_pipeline.AutoConfig, "from_pretrained", lambda *_, **__: hf_config)
+
+    def _fail_build(*_, **__):
+        raise AssertionError("build_model must not be called for standalone iOS export scripts")
+
+    monkeypatch.setattr(export_pipeline, "build_model", _fail_build)
+
+    ios_cfg = export_pipeline.ExportConfig(
+        hf_model_id="google/gemma-4-E2B-it", variant="iOS", compression="none"
+    )
+    resolved = export_pipeline.resolve_model(ios_cfg)
+    assert resolved.model_class is Gemma4ForCausalLMForiOS
+
+    with pytest.raises(ValueError, match="models/gemma4/export.py"):
+        export_pipeline.export_model(ios_cfg)
+
+    macos_cfg = export_pipeline.ExportConfig(
+        hf_model_id="google/gemma-4-E2B-it", variant="macOS", compression="none"
+    )
+    with pytest.raises(ValueError, match="does not support macOS variant"):
+        export_pipeline.resolve_model(macos_cfg)

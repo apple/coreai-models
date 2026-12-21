@@ -59,6 +59,7 @@ from coreai_models._constants import (
 from coreai_models.hub import BackendName, resolve_local
 from coreai_models.models.base import (
     BaseForCausalLMForiOS,
+    EagerState,
     TraceSpec,
     _is_layer_key_beyond,
     move_model_to_disk,
@@ -505,7 +506,7 @@ class Attention(nn.Module):
             block_size = getattr(config, "kv_block_size", None) or DEFAULT_KV_BLOCK_SIZE
             self.sdpa = BlockedSDPA(head_dim=self.head_dim, scale=1.0, block_size=block_size)
         else:
-            self.sdpa = SDPA(head_dim=self.head_dim, scale=1.0)
+            self.sdpa = SDPA(head_dim=self.head_dim, scale=1.0, flash_uses_mask=True)
 
         self.q_proj = _make_proj_conv(config, dim, self.n_heads * self.head_dim, nbits=4)
         if not is_kv_shared:
@@ -1497,6 +1498,172 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
             self.load_embeddings.embedding_table,
             ple_embeddings,
         )
+
+    @override
+    def new_eager_state(
+        self,
+        *,
+        dtype: torch.dtype,
+        device: torch.device | str,
+        max_seq_len: int | None = None,
+    ) -> EagerState:
+        config = self.config
+        depth = max_seq_len or config.max_position_embeddings
+        ring = sliding_ring_size(config.sliding_window, max_seq_len or MAX_QUERY_LEN)
+        n_kv = config.num_key_value_heads
+        global_k = torch.zeros(
+            self.extend.model.n_global_storing,
+            1,
+            n_kv * config.global_head_dim,
+            1,
+            depth,
+            dtype=dtype,
+            device=device,
+        )
+        sliding_k = torch.zeros(
+            self.extend.model.n_sliding_storing,
+            1,
+            n_kv * config.head_dim,
+            1,
+            ring,
+            dtype=dtype,
+            device=device,
+        )
+        return EagerState(tensors=(global_k, global_k.clone(), sliding_k, sliding_k.clone()))
+
+    def _eager_rope(self, ctx: int, dtype: torch.dtype) -> Gemma4CombinedRoPE:
+        cache: dict[tuple[int, torch.dtype], Gemma4CombinedRoPE] = self.__dict__.setdefault(
+            "_eager_rope_cache", {}
+        )
+        key = (ctx, dtype)
+        rope = cache.get(key)
+        if rope is None:
+            cfg = self.config
+            rope = Gemma4CombinedRoPE(
+                sliding_head_dim=cfg.head_dim,
+                global_head_dim=cfg.global_head_dim,
+                max_cache_size=ctx,
+                sliding_base=cfg.rope_parameters["sliding_attention"]["rope_theta"],
+                global_base=cfg.rope_parameters["full_attention"]["rope_theta"],
+                partial_rotary_factor=cfg.rope_parameters["full_attention"].get(
+                    "partial_rotary_factor", 0.25
+                ),
+            ).to(dtype)
+            cache[key] = rope
+        return rope
+
+    def _gather_ple_rows(self, input_ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        config = self.config
+        ple_dim = config.hidden_size_per_layer_input
+        embed_scale = float(ple_dim) ** 0.5
+        ple_total_dim = config.num_hidden_layers * ple_dim
+        idx = input_ids.reshape(-1).to(dtype=torch.long, device="cpu")
+
+        if hasattr(self, "_ple_native"):
+            packed, scale, nbits = self._ple_native
+            p_rows = packed[idx]
+            if nbits == 8:
+                unpacked = (p_rows.to(torch.int16) - 128).to(torch.float32)
+            else:
+                unpacked = unpack_signed_subbyte(p_rows, nbits, ple_total_dim).to(torch.float32)
+            num_blocks = scale.shape[1]
+            block_size = ple_total_dim // num_blocks
+            s_rows = (scale[idx].float() * embed_scale).to(torch.float16).float().unsqueeze(-1)
+            rows = (unpacked.reshape(idx.numel(), num_blocks, block_size) * s_rows).reshape(
+                idx.numel(), ple_total_dim
+            )
+            rows = rows.to(dtype)
+        elif self.disable_embedding_quantization:
+            rows = self._ple_weight[idx].to(dtype) * embed_scale
+        else:
+            ple_scale = self.__dict__.get("_eager_ple_scale")
+            if ple_scale is None:
+                ple_scale = _ple_quant_scale(self._ple_weight, embed_scale)
+                self.__dict__["_eager_ple_scale"] = ple_scale
+            ple_q = torch.clamp(
+                torch.round(self._ple_weight[idx].float() * embed_scale / ple_scale), -128, 127
+            ).to(torch.int8)
+            rows = dequantize_per_tensor(ple_q, ple_scale, torch.tensor(0, dtype=torch.int8), dtype)
+
+        return rows.reshape(1, input_ids.shape[1], 1, ple_total_dim).to(input_ids.device)
+
+    @override
+    def eager_forward_args(self, input_ids: torch.Tensor, state: EagerState) -> tuple[Any, ...]:
+        global_k, global_v, sliding_k, sliding_v = state.tensors
+        ctx = global_k.shape[-1]
+        ring = sliding_k.shape[-1]
+        window = self.config.sliding_window
+        query_len = input_ids.shape[1]
+        offset = state.offset
+        slot = offset % ring
+        if slot + query_len > ring:
+            raise ValueError(
+                f"eager_forward_args chunk [{slot}, {slot + query_len}) wraps sliding ring {ring}"
+            )
+        if window + query_len - 1 > ring:
+            raise ValueError(
+                f"eager_forward_args query_len={query_len} with sliding_window={window} "
+                f"exceeds sliding ring {ring}"
+            )
+
+        dtype = global_k.dtype
+        device = global_k.device
+        pos = torch.arange(offset, offset + query_len, dtype=torch.int32).unsqueeze(0)
+        rope_cos, rope_sin = self._eager_rope(ctx, dtype).gather_cos_sin(pos)
+        rope_cos = rope_cos.to(device)
+        rope_sin = rope_sin.to(device)
+
+        in_step = torch.tensor([offset], dtype=torch.int32, device=device)
+        sliding_in_step = torch.tensor([slot], dtype=torch.int32, device=device)
+
+        q_pos = torch.arange(offset, offset + query_len, device=device)
+        k_pos = torch.arange(ctx, device=device)
+        zero = torch.tensor(0.0, dtype=dtype, device=device)
+        neg_inf = torch.tensor(float("-inf"), dtype=dtype, device=device)
+        causal_mask = torch.where(k_pos[:, None] <= q_pos[None, :], zero, neg_inf).reshape(
+            1, ctx, 1, query_len
+        )
+
+        s_idx = torch.arange(ring, device=device)
+        dist = torch.remainder(q_pos[None, :] - s_idx[:, None], ring)
+        valid = (dist < window) & (dist <= q_pos[None, :])
+        sliding_causal_mask = torch.where(valid, zero, neg_inf).reshape(1, ring, 1, query_len)
+
+        ple_embeddings = self._gather_ple_rows(input_ids, dtype)
+        return (
+            input_ids,
+            rope_cos,
+            rope_sin,
+            in_step,
+            sliding_in_step,
+            causal_mask,
+            sliding_causal_mask,
+            global_k,
+            global_v,
+            sliding_k,
+            sliding_v,
+            ple_embeddings,
+        )
+
+    @override
+    def eager_step(self, input_ids: torch.Tensor, state: EagerState) -> torch.Tensor:
+        ring = state.tensors[2].shape[-1]
+        window = self.config.sliding_window
+        length = input_ids.shape[1]
+        chunks: list[torch.Tensor] = []
+        start = 0
+        while start < length:
+            step = min(length - start, ring - state.offset % ring, ring - window + 1)
+            chunk_ids = input_ids[:, start : start + step]
+            logits = self(*self.eager_forward_args(chunk_ids, state))
+            state.offset += step
+            chunks.append(logits.reshape(1, step, -1))
+            start += step
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=1)
+        cap = getattr(self.config, "final_logit_softcapping", None)
+        if cap:
+            out = cap * torch.tanh(out / cap)
+        return out
 
     @classmethod
     def _get_reauthored_config(
