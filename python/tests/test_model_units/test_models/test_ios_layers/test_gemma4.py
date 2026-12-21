@@ -33,6 +33,7 @@ from coreai_models.models.base import TraceSpec, _is_layer_key_beyond  # noqa: E
 from coreai_models.models.ios.gemma4_text import (  # noqa: E402
     DEFAULT_KV_BLOCK_SIZE,
     GeGLUMLP,
+    Gemma4CombinedRoPE,
     Gemma4Extend,
     Gemma4ForCausalLMForiOS,
     NativeLutQuantConv1x1,
@@ -55,7 +56,6 @@ from coreai_models.primitives.ios.quantization import (  # noqa: E402
     unpack_signed_subbyte,
     unpack_unsigned_subbyte,
 )
-from coreai_models.primitives.ios.rope import RoPECache  # noqa: E402
 from tests._runner_infra._deps import _hf_hub_reachable  # noqa: E402
 
 DTYPE = torch.float32
@@ -64,72 +64,6 @@ NEG = float("-inf")
 pytestmark = pytest.mark.skipif(
     Gemma4ForCausalLM is None, reason="gemma4 requires transformers>=5.5"
 )
-
-
-# Numerical reference for the combined sliding+global RoPE rows the runner builds.
-class Gemma4CombinedRoPE(RoPECache):
-    """Single RoPE cache for Gemma4's dual head dims.
-
-    Gemma4 has two RoPE variants — standard for sliding-attention layers (head_dim 256)
-    and proportional (0.25 rotary) for global layers (head_dim 512). Both variants' cos/sin
-    tables are concatenated along the head dim into a single
-    ``[max_pos, sliding_hd + global_hd]`` cache and gathered once. Callers slice
-    ``[:sliding_hd]`` for sliding layers and ``[sliding_hd:]`` for global layers.
-    """
-
-    def __init__(
-        self,
-        sliding_head_dim: int,
-        global_head_dim: int,
-        max_cache_size: int,
-        sliding_base: float,
-        global_base: float,
-        partial_rotary_factor: float = 0.25,
-    ) -> None:
-        self._sliding_head_dim = sliding_head_dim
-        self._global_head_dim = global_head_dim
-        self._sliding_base = sliding_base
-        self._global_base = global_base
-        self._partial_rotary_factor = partial_rotary_factor
-        super().__init__(sliding_head_dim + global_head_dim, max_cache_size, sliding_base)
-
-    @staticmethod
-    def _emb(theta: torch.Tensor, max_cache_size: int) -> torch.Tensor:
-        seq_idx = torch.arange(end=max_cache_size, dtype=torch.int32)
-        freqs = seq_idx[:, None] * theta
-        return torch.concatenate((freqs, freqs), dim=-1)
-
-    def _compute_sin_and_cos(self, dtype: torch.dtype = torch.float32) -> None:
-        with torch.device("cpu"):
-            # Sliding (standard RoPE).
-            s_theta = 1.0 / (
-                self._sliding_base
-                ** (
-                    torch.arange(0, self._sliding_head_dim, 2, dtype=torch.float32)
-                    / self._sliding_head_dim
-                )
-            )
-            s_emb = self._emb(s_theta, self._max_cache_size)
-
-            # Global (proportional RoPE: only partial_rotary_factor of dims rotate).
-            hd = self._global_head_dim
-            rope_angles = int(self._partial_rotary_factor * hd // 2)
-            nope_angles = hd // 2 - rope_angles
-            inv_freq = 1.0 / (
-                self._global_base ** (torch.arange(0, 2 * rope_angles, 2, dtype=torch.float32) / hd)
-            )
-            if nope_angles > 0:
-                g_theta = torch.cat(
-                    [inv_freq, torch.zeros(nope_angles, dtype=torch.float32)], dim=0
-                )
-            else:
-                g_theta = inv_freq
-            g_emb = self._emb(g_theta, self._max_cache_size)
-
-            cos = torch.cat([torch.cos(s_emb), torch.cos(g_emb)], dim=-1)
-            sin = torch.cat([torch.sin(s_emb), torch.sin(g_emb)], dim=-1)
-            self.cos_cached = torch.nn.Buffer(cos.to(dtype=dtype), persistent=False)
-            self.sin_cached = torch.nn.Buffer(sin.to(dtype=dtype), persistent=False)
 
 
 def _make_config() -> Gemma4TextConfig:
