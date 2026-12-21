@@ -304,3 +304,81 @@ final class ScriptedImageEngine: MockEngine, MultimodalInferenceEngine, @uncheck
             with: tokens, samplingConfiguration: samplingConfiguration, inferenceOptions: inferenceOptions)
     }
 }
+
+// MARK: - U+FFFD and decode work at the strategies
+//
+// `MockTokenizer` has one token per UTF-8 byte, so a generated U+FFFD is three tokens and 0xFF decodes
+// to a U+FFFD of its own. `DecodeLog` records how many tokens each decode call covers.
+
+/// The three strategies, each over `MockTokenizer` with a scripted engine.
+enum ScriptedStrategy: String, CaseIterable, Sendable {
+    case vanilla
+    case constrained
+    case pipelinedConstrained
+
+    /// Streams `text`'s bytes; the constrained strategies wrap it in a JSON string. Returns the streamed
+    /// results and the text they must concatenate to.
+    func stream(
+        _ text: String, tokenizer: MockTokenizer = MockTokenizer()
+    ) async throws -> (results: [GenerationResult], expected: String) {
+        let expected = self == .vanilla ? text : "\"\(text)\""
+        let scripted = tokenizer.encode(text: expected).map(Int32.init)
+        let options = InferenceOptions(maxTokens: scripted.count)
+        let decoderOptions = DecoderOptions(
+            stopSequences: StopSequences(for: tokenizer, additionalEosTokenIds: []))
+        let schema = #"{"type": "string"}"#
+        var results: [GenerationResult] = []
+        switch self {
+        case .vanilla:
+            let stream = try await VanillaDecodingStrategy().decode(
+                from: .tokens([1]), tokenizer: tokenizer,
+                inferenceEngine: MockEngine(tokens: scripted, vocabSize: nil),
+                samplingConfiguration: .greedy, options: options, decoderOptions: decoderOptions)
+            for try await result in stream { results.append(result) }
+        case .constrained:
+            let stream = try await ConstrainedDecodingStrategy(jsonSchema: schema, vocabSize: 256).decode(
+                from: .tokens([1]), tokenizer: tokenizer,
+                inferenceEngine: MockEngine(tokens: scripted, vocabSize: 256),
+                samplingConfiguration: .greedy, options: options, decoderOptions: decoderOptions)
+            for try await result in stream { results.append(result) }
+        case .pipelinedConstrained:
+            let stream = try await PipelinedConstrainedDecodingStrategy(jsonSchema: schema, vocabSize: 256).decode(
+                from: .tokens([1]), tokenizer: tokenizer,
+                inferenceEngine: MockConstrainedEngine(scriptedTokens: scripted),
+                samplingConfiguration: .greedy, options: options, decoderOptions: decoderOptions)
+            for try await result in stream { results.append(result) }
+        }
+        return (results, expected)
+    }
+}
+
+@Suite("Streaming U+FFFD and decode work")
+struct StreamingReplacementCharacterTests {
+    @Test("A generated U+FFFD does not stop the stream", arguments: ScriptedStrategy.allCases)
+    func generatedReplacementCharacter(_ strategy: ScriptedStrategy) async throws {
+        let (results, expected) = try await strategy.stream(
+            "before \u{FFFD} and the text after it, \u{FFFD}\u{FFFD} twice, then the end")
+        expectSameScalars(results.map(\.text).joined(), expected)
+        // Every delta streams with the token that completes it; none waits for the end of the stream.
+        expectSameScalars(results.filter { $0.tokenId != 0 }.map(\.text).joined(), expected)
+    }
+
+    @Test("A run of U+FFFD streams before the stream ends", arguments: ScriptedStrategy.allCases)
+    func replacementCharacterRun(_ strategy: ScriptedStrategy) async throws {
+        let (results, expected) = try await strategy.stream("a " + String(repeating: "\u{FFFD}", count: 8) + " b")
+        expectSameScalars(results.map(\.text).joined(), expected)
+        // Each U+FFFD is three byte tokens. All but the last three stream before the space after the run.
+        let early = results.filter { [0xEF, 0xBF, 0xBD].contains($0.tokenId) }.map(\.text).joined()
+        #expect(early.unicodeScalars.filter { $0 == "\u{FFFD}" }.count >= 5)
+    }
+
+    @Test("Each token decodes a bounded window", arguments: ScriptedStrategy.allCases)
+    func boundedDecodeWork(_ strategy: ScriptedStrategy) async throws {
+        let log = DecodeLog()
+        let text = String(repeating: "word \u{1F600} caf\u{00E9} \u{FFFD} ", count: 60)
+        let (results, expected) = try await strategy.stream(text, tokenizer: MockTokenizer(decodeLog: log))
+        expectSameScalars(results.map(\.text).joined(), expected)
+        #expect(expected.utf8.count > 1000)
+        #expect(log.lengths.max()! <= StreamingTextDecoder.maxHeldTokens + 1)
+    }
+}
