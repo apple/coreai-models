@@ -296,6 +296,7 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
         raise ValueError(
             f"--num-layers is not currently supported for hybrid models ({model_type})."
         )
+    _check_attention_mask_support(config, model_class, model_type)
 
     # ---- 2. Load model ----
     target_dtype = _resolve_precision(config.compute_precision)
@@ -363,6 +364,23 @@ def warn_on_oversized_gather_tables(model: torch.nn.Module) -> None:
                     "from it return wrong rows for rows starting past element 2**31. "
                     "Split it along the feature axis into smaller constants."
                 )
+
+
+def _check_attention_mask_support(config: ExportConfig, model_class: Any, model_type: str) -> None:
+    """Refuse an ``attn_mask`` export for a model class whose ``forward`` takes no ``attn_mask``.
+
+    Raises:
+        ValueError: if ``config`` emits an ``attn_mask`` input and ``model_class.forward`` does
+            not accept one.
+    """
+    if not config.emits_attn_mask:
+        return
+    if "attn_mask" not in inspect.signature(model_class.forward).parameters:
+        raise ValueError(
+            f"attention_mask_mode={config.attention_mask_mode.value!r} is not supported for "
+            f"'{model_type}' ({model_class.__name__}): its forward takes no attn_mask input. "
+            "Use --attention-mask default."
+        )
 
 
 def _stream_weights_kwargs(config: ExportConfig, model_class: Any) -> dict[str, bool]:

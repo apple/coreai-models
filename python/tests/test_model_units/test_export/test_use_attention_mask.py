@@ -14,8 +14,12 @@ Flag plumbing only -- nothing here downloads weights or runs an export.
 
 from __future__ import annotations
 
+import inspect
+from types import SimpleNamespace
+
 import pytest
 
+from coreai_models.export import pipeline as export_pipeline
 from coreai_models.export.pipeline import AttentionMaskMode, ExportConfig
 from coreai_models.llm.export import _resolve_export_config, build_parser
 
@@ -110,3 +114,57 @@ def test_cli_resolves_dynamic_batch_size_onto_config() -> None:
         ["qwen3-0.6b", "--dynamic-batch-size", "8", "--attention-mask", "batched"]
     )
     assert _resolve_export_config(args).dynamic_max_batch_size == 8
+
+
+# Registry keys selected by `model_type_override` whose checkpoints report a stock model_type.
+_OVERRIDE_MODEL_TYPES = {"hybridagent": "qwen3"}
+
+
+def _resolve_batched(monkeypatch, model_type: str, entry) -> None:
+    """Run ``resolve_model`` for ``model_type`` with a batched mask, reading no weights."""
+    hf_model_type = _OVERRIDE_MODEL_TYPES.get(model_type, model_type)
+    hf_config = SimpleNamespace(model_type=hf_model_type)
+    if entry.hf_config_attr:
+        setattr(hf_config, entry.hf_config_attr, SimpleNamespace())
+    monkeypatch.setattr(export_pipeline.AutoConfig, "from_pretrained", lambda *_, **__: hf_config)
+    config = ExportConfig(
+        hf_model_id="org/model",
+        variant="macOS",
+        attention_mask_mode=AttentionMaskMode.BATCHED,
+        model_type_override=model_type if model_type != hf_model_type else None,
+    )
+    export_pipeline.resolve_model(config)
+
+
+def test_every_macos_class_accepts_or_refuses_batched_mask(monkeypatch) -> None:
+    """Each macOS class either takes ``attn_mask`` or is refused up front with a clear error."""
+    from coreai_models.models.registry import _get_registry
+
+    entries = sorted((mt, e) for mt, e in _get_registry().items() if e.macos_class is not None)
+    assert entries
+    for model_type, entry in entries:
+        if "attn_mask" in inspect.signature(entry.macos_class.forward).parameters:
+            _resolve_batched(monkeypatch, model_type, entry)
+        else:
+            with pytest.raises(ValueError, match=f"not supported for '{model_type}'"):
+                _resolve_batched(monkeypatch, model_type, entry)
+
+
+def test_qwen2_refuses_batched_mask(monkeypatch) -> None:
+    """Qwen2-class models (e.g. SmolLM3) take no ``attn_mask``; resolve says so up front."""
+    from coreai_models.models.registry import get_model_entry
+
+    with pytest.raises(
+        ValueError,
+        match=r"attention_mask_mode='batched' is not supported for 'qwen2' "
+        r"\(Qwen2ForCausalLM\): its forward takes no attn_mask input",
+    ):
+        _resolve_batched(monkeypatch, "qwen2", get_model_entry("qwen2"))
+
+
+def test_default_mask_skips_support_check(monkeypatch) -> None:
+    """The causal default needs no ``attn_mask`` parameter, so Qwen2 still resolves."""
+    hf_config = SimpleNamespace(model_type="qwen2")
+    monkeypatch.setattr(export_pipeline.AutoConfig, "from_pretrained", lambda *_, **__: hf_config)
+    resolved = export_pipeline.resolve_model(ExportConfig(hf_model_id="org/model", variant="macOS"))
+    assert resolved.model_type == "qwen2"
