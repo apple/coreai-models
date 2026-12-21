@@ -1421,3 +1421,19 @@ def test_swift_fixture_matches_python():
     assert committed == json.loads(json.dumps(fixture)), (
         "the Swift M-RoPE fixture is stale; regenerate it (see above)"
     )
+
+
+@pytest.mark.parametrize(
+    ("model_class", "extend_class"),
+    [
+        (Qwen3_5ForCausalLMForiOS, Qwen3_5Extend),
+        (Qwen3_5HostRoPEForCausalLMForiOS, Qwen3_5HostRoPEExtend),
+    ],
+)
+def test_extend_forward_binds_the_export_input_names_in_order(model_class, extend_class):
+    """The converter binds ``export_input_names()`` to ``forward``'s parameters by position, so
+    the two must list the same inputs in the same order (the states bind by name)."""
+    states = set(model_class.export_state_names()[EXTEND_FUNCTION_NAME])
+    parameters = list(inspect.signature(extend_class.forward).parameters)[1:]
+    inputs = [name for name in parameters if name not in states]
+    assert inputs == list(model_class.export_input_names()[EXTEND_FUNCTION_NAME])

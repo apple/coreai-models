@@ -594,7 +594,12 @@ class Qwen3_5Model(nn.Module):
 
 
 class _Qwen3_5ExtendBase(nn.Module):
-    """The transformer entrypoint, given RoPE cos/sin rows; subclasses say where they come from."""
+    """The transformer entrypoint, given RoPE cos/sin rows (``forward``).
+
+    The converter binds ``export_input_names()`` to ``forward``'s parameters by position, so the
+    signature lives here once: a subclass that builds the rows in the graph overrides ``forward``
+    with its own position input, and one that takes them as inputs inherits it.
+    """
 
     def __init__(self, config) -> None:
         super().__init__()
@@ -618,7 +623,7 @@ class _Qwen3_5ExtendBase(nn.Module):
             head_v_dim=dims["head_v_dim"],
         )
 
-    def _extend(
+    def forward(
         self,
         transformer_input: torch.Tensor,
         rope_cos: torch.Tensor,
@@ -700,7 +705,7 @@ class Qwen3_5Extend(_Qwen3_5ExtendBase):
         embedding_table: torch.Tensor,
     ) -> torch.Tensor:
         rope_cos, rope_sin = self.rope.gather_cos_sin(position_ids)
-        return self._extend(
+        return super().forward(
             transformer_input,
             rope_cos,
             rope_sin,
@@ -722,40 +727,8 @@ class Qwen3_5HostRoPEExtend(_Qwen3_5ExtendBase):
 
     Each row is ``(1, q, rotary_dim)``, built on the host from a (time, height, width)
     coordinate per token by :func:`host_rope_cos_sin`, so image tokens can carry grid
-    positions the in-graph gather cannot express.
+    positions the in-graph gather cannot express. Its ``forward`` is the base class's.
     """
-
-    def forward(
-        self,
-        transformer_input: torch.Tensor,
-        rope_cos: torch.Tensor,
-        rope_sin: torch.Tensor,
-        in_step: torch.IntTensor,
-        causal_mask: torch.Tensor,
-        ssm_update_flag: torch.Tensor,
-        conv_step: torch.IntTensor,
-        conv_seed_selector: torch.Tensor,
-        key_cache: torch.Tensor,
-        value_cache: torch.Tensor,
-        conv_state: torch.Tensor,
-        recurrent_state: torch.Tensor,
-        embedding_table: torch.Tensor,
-    ) -> torch.Tensor:
-        return self._extend(
-            transformer_input,
-            rope_cos,
-            rope_sin,
-            in_step,
-            causal_mask,
-            ssm_update_flag,
-            conv_step,
-            conv_seed_selector,
-            key_cache,
-            value_cache,
-            conv_state,
-            recurrent_state,
-            embedding_table,
-        )
 
 
 _NORM_PLUS_ONE = (

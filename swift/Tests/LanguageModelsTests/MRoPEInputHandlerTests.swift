@@ -248,3 +248,63 @@ struct MRoPEValidationTests {
         #expect(decoded.overrides?.mrope == qwen35)
     }
 }
+
+// MARK: - Graph checks and handler selection
+
+@Suite("MRoPEInputHandler graph checks and engine selection")
+struct MRoPEGraphTests {
+    @Test("A graph row narrower or wider than the rotary dim is refused")
+    func rowWidthGuard() throws {
+        try MRoPEInputHandler.checkRowWidths(
+            ["rope_cos": [[1, 8, 64], [1, 64, 64]], "rope_sin": [[1, 8, 64]]], rotaryDim: 64)
+        #expect(throws: InferenceRuntimeError.self) {
+            try MRoPEInputHandler.checkRowWidths(["rope_cos": [[1, 8, 64]], "rope_sin": [[1, 8, 80]]], rotaryDim: 64)
+        }
+        #expect(throws: InferenceRuntimeError.self) {
+            try MRoPEInputHandler.checkRowWidths(["rope_cos": [[1, 8, 32]]], rotaryDim: 64)
+        }
+    }
+
+    @Test("Each slot, padding included, is a text position at alignedStep + slot")
+    func textPositionsFollowTheAlignedStep() throws {
+        let context = InputContext.static(
+            tokens: [1, 2, 3][...], alignedStep: 40, batchSize: 8, slidingWindow: nil, contextBucket: 256,
+            processedTokenCount: 43)
+        let positions = MRoPEInputHandler.textPositions(context)
+        #expect(positions == (40..<48).map { MRoPEPosition.text($0) })
+
+        // A text token rotates every frequency by its own position, whatever axis it maps to.
+        let mrope = try handler(qwen35)
+        let written = try rows(mrope, positions: positions, transform: cosf)
+        for (slot, row) in written.enumerated() {
+            let angles = mrope.inverseFrequencies.map { Float(40 + slot) * $0 }
+            let expected = (angles + angles).map { Float(Float16(cosf($0))) }
+            #expect(row == expected, "slot \(slot)")
+        }
+    }
+
+    private let rope = RoPEConfig(
+        slidingHeadDim: 8, globalHeadDim: 8, slidingRopeTheta: 10_000, globalRopeTheta: 1_000_000,
+        partialRotaryFactor: 0.5)
+
+    @Test("rope_cos follows overrides.rope or overrides.mrope, never both or neither")
+    func ropeTableSelection() throws {
+        #expect(try StaticShapeEngine.ropeTable(rope: rope, mrope: nil, hasVisionModel: false) == .dual(rope))
+        #expect(try StaticShapeEngine.ropeTable(rope: rope, mrope: nil, hasVisionModel: true) == .dual(rope))
+        #expect(
+            try StaticShapeEngine.ropeTable(rope: nil, mrope: qwen35, hasVisionModel: false) == .multimodal(qwen35))
+        #expect(throws: InferenceRuntimeError.self, "both blocks") {
+            try StaticShapeEngine.ropeTable(rope: rope, mrope: qwen35, hasVisionModel: false)
+        }
+        #expect(throws: InferenceRuntimeError.self, "neither block") {
+            try StaticShapeEngine.ropeTable(rope: nil, mrope: nil, hasVisionModel: false)
+        }
+    }
+
+    @Test("M-RoPE with a vision model is refused until the prefill passes grid positions")
+    func mropeWithVisionIsRefused() {
+        #expect(throws: InferenceRuntimeError.self) {
+            try StaticShapeEngine.ropeTable(rope: nil, mrope: qwen35, hasVisionModel: true)
+        }
+    }
+}

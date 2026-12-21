@@ -13,19 +13,13 @@ import Foundation
 ///
 /// A text token has all three equal to its sequence position (``text(_:)``). An image token
 /// takes its grid row and column on the height and width axes, so its three positions differ.
-public struct MRoPEPosition: Sendable, Equatable {
-    public var time: Int
-    public var height: Int
-    public var width: Int
-
-    public init(time: Int, height: Int, width: Int) {
-        self.time = time
-        self.height = height
-        self.width = width
-    }
+struct MRoPEPosition: Sendable, Equatable {
+    var time: Int
+    var height: Int
+    var width: Int
 
     /// A text token at sequence position `position`: every axis is `position`.
-    public static func text(_ position: Int) -> MRoPEPosition {
+    static func text(_ position: Int) -> MRoPEPosition {
         MRoPEPosition(time: position, height: position, width: position)
     }
 
@@ -53,8 +47,8 @@ public struct MRoPEPosition: Sendable, Equatable {
 /// before the float16 rounding.
 ///
 /// ``fill(_:into:)`` serves text: every slot, padding included, at `alignedStep + slot` on
-/// all three axes. A caller that knows each slot's grid position, such as a vision-language
-/// prefill over image tokens, calls ``fill(positions:contextBucket:into:)`` instead.
+/// all three axes (``textPositions(_:)``). Image tokens need their grid positions, which no
+/// caller passes yet, so the engine refuses an M-RoPE bundle with a vision model.
 struct MRoPEInputHandler: StaticInputHandler {
     static let cosInputName = DualRoPEInputHandler.cosInputName
     static let sinInputName = DualRoPEInputHandler.sinInputName
@@ -83,21 +77,28 @@ struct MRoPEInputHandler: StaticInputHandler {
         let axes = try Self.axisMap(
             frequencyCount: frequencyCount, section: mrope.mropeSection,
             interleaved: mrope.mropeInterleaved)
-        // The graph's row width must equal the table width exactly. A wider row would keep
-        // stale pooled-buffer contents in its tail, which reads as a plausible-but-wrong
-        // RoPE row.
-        for (name, descriptors) in [(Self.cosInputName, cosDescriptors), (Self.sinInputName, sinDescriptors)] {
-            for descriptor in descriptors.descriptors where descriptor.shape.last != mrope.rotaryDim {
-                throw InferenceRuntimeError.invalidState(
-                    "\(name) row width \(descriptor.shape.last ?? -1) != M-RoPE rotary dim "
-                        + "\(mrope.rotaryDim)")
-            }
-        }
+        try Self.checkRowWidths(
+            [
+                Self.cosInputName: Array(cosDescriptors.shapesByKey.values),
+                Self.sinInputName: Array(sinDescriptors.shapesByKey.values),
+            ], rotaryDim: mrope.rotaryDim)
         self.inverseFrequencies = Self.inverseFrequencies(
             rotaryDim: mrope.rotaryDim, theta: mrope.ropeTheta)
         self.axes = axes
         self.cosDescriptors = cosDescriptors
         self.sinDescriptors = sinDescriptors
+    }
+
+    /// Throws unless every graph row (the last dim of each input shape) is exactly `rotaryDim`
+    /// wide. A wider row would keep stale pooled-buffer contents in its tail, which reads as a
+    /// plausible-but-wrong RoPE row.
+    static func checkRowWidths(_ shapesByInput: [String: [[Int]]], rotaryDim: Int) throws {
+        for (name, shapes) in shapesByInput.sorted(by: { $0.key < $1.key }) {
+            for shape in shapes where shape.last != rotaryDim {
+                throw InferenceRuntimeError.invalidState(
+                    "\(name) row width \(shape.last ?? -1) != M-RoPE rotary dim \(rotaryDim)")
+            }
+        }
     }
 
     /// `1 / theta^(2k / rotaryDim)` for `k` in `0..<rotaryDim / 2`, in float32 like the
@@ -139,18 +140,10 @@ struct MRoPEInputHandler: StaticInputHandler {
         sinDescriptors.registerBuffers(name: Self.sinInputName, into: &buffers)
     }
 
+    /// Fills `rope_cos`/`rope_sin` for one block, one row per slot, at ``textPositions(_:)``.
     func fill(_ context: InputContext, into buffers: inout InputBuffers) throws {
-        let positions = (0..<context.batchSize).map { MRoPEPosition.text(context.alignedStep + $0) }
-        try fill(positions: positions, contextBucket: context.contextBucket, into: &buffers)
-    }
-
-    /// Fills `rope_cos`/`rope_sin` for one block, one row per slot, from each slot's
-    /// (time, height, width) position. `positions.count` is the block's query length, so it
-    /// selects the bucket's buffer together with `contextBucket`.
-    func fill(
-        positions: [MRoPEPosition], contextBucket: Int, into buffers: inout InputBuffers
-    ) throws {
-        let key = StaticBucketKey(batchSize: positions.count, contextBucket: contextBucket)
+        let positions = Self.textPositions(context)
+        let key = StaticBucketKey(batchSize: positions.count, contextBucket: context.contextBucket)
         let span = InstrumentsProfiler.beginRopeBuild()
         do {
             try fillTable(
@@ -164,6 +157,11 @@ struct MRoPEInputHandler: StaticInputHandler {
             throw error
         }
         span.end()
+    }
+
+    /// One text position per slot of the block, padding included: `alignedStep + slot`.
+    static func textPositions(_ context: InputContext) -> [MRoPEPosition] {
+        (0..<context.batchSize).map { MRoPEPosition.text(context.alignedStep + $0) }
     }
 
     private func fillTable(

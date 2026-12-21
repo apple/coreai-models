@@ -133,7 +133,8 @@ PRECISIONS = {
 # state is fixed-size — while every extra bucket costs a whole program to compile and load.
 SHIPPING_CONTEXT_LADDER = [256, 1024, 8192, 32768]
 
-# Largest supported context, limited by the uint16 position_ids input.
+# Largest supported context: the top of the shipping ladder, for both the default export and
+# --host-rope. (The default export's uint16 position_ids alone would allow up to 65535.)
 IOS_MAX_CONTEXT_LENGTH = SHIPPING_CONTEXT_LADDER[-1]
 
 
@@ -389,7 +390,7 @@ def _forward_inputs(
             ROPE_SIN_INPUT_NAME: torch.zeros(rope_shape, dtype=torch.float16),
         }
     else:
-        # uint16 caps the supported context at 65535; see IOS_MAX_CONTEXT_LENGTH.
+        # uint16 position_ids allow up to 65535; IOS_MAX_CONTEXT_LENGTH is lower.
         rope = {POSITION_IDS_INPUT_NAME: torch.arange(query_len).to(torch.uint16).unsqueeze(0)}
 
     embedding_table = model.load_embeddings.embedding_table
@@ -860,8 +861,8 @@ def _resolve_platform_defaults(args: argparse.Namespace) -> None:
     if args.max_context_length is not None and args.max_context_length > IOS_MAX_CONTEXT_LENGTH:
         raise SystemExit(
             f"--platform iOS supports at most {IOS_MAX_CONTEXT_LENGTH} tokens "
-            f"(got {args.max_context_length}); `position_ids` is a uint16 input, so a larger "
-            "context needs precomputed RoPE inputs instead."
+            f"(got {args.max_context_length}), the top of the shipping context ladder "
+            f"{SHIPPING_CONTEXT_LADDER}, with or without --host-rope."
         )
 
     dev = DevOverrides.from_args(args)
