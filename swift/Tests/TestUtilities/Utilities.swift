@@ -34,7 +34,7 @@ public final class DecodeLog: @unchecked Sendable {
     /// The token count of each decode call, in order.
     public var lengths: [Int] { lock.withLock { recorded } }
 
-    func record(_ length: Int) {
+    public func record(_ length: Int) {
         lock.withLock { recorded.append(length) }
     }
 }

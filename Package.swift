@@ -375,8 +375,11 @@ let package = Package(
             ],
             path: "swift/Tests/LanguageModelsTests",
             resources: [
+                .copy("Resources/ByteLevelCleanupTokenizer"),
                 .copy("Resources/ByteLevelEmojiTokenizer"),
+                .copy("Resources/GemmaAddedWhitespaceTokenizer"),
                 .copy("Resources/GraphemeByteFallbackTokenizer"),
+                .copy("Resources/LlamaStripByteFallbackTokenizer"),
                 .copy("Resources/MetaspaceByteFallbackTokenizer"),
                 .copy("Resources/MinimalTokenizer"),
                 .copy("Resources/QwenSplitTokenizer"),
