@@ -6,9 +6,11 @@
 """Regression test for #469: a partial state write lost under the Neural Engine.
 
 ``WriteFirstRow`` reads row 0 of a ``[2, width]`` fp16 state, then writes ``x * 3``
-into row 0 via ``mutable_slice_update``. A second call with the same state must read
-back ``3.0``. Under the Neural Engine preference the write is lost (the second call
-reads ``0.0``) when the state's last axis is not a multiple of 64 bytes -- widths 16
+into row 0 via ``mutable_slice_update``. With row 0 starting at ``5.0``, the first
+call must read ``5.0``, a second call with the same state must read back ``3.0``,
+and the caller's state row 0 must hold ``3.0``. Under the Neural Engine preference
+the write is lost (the second call still reads ``5.0`` and the caller's row 0 stays
+``5.0``) when the state's last axis is not a multiple of 64 bytes -- widths 16
 and 48 in fp16 -- while width 64 (128 bytes) and the GPU preference keep it. The
 Neural Engine guide asks for a contiguous, 64-byte-aligned last axis on model inputs
 and outputs (``skills/skills/model-authoring/references/neural_engine_rules.md``);
@@ -79,16 +81,19 @@ def exported_models(tmp_path_factory: pytest.TempPathFactory) -> dict[int, Path]
     return paths
 
 
-async def _second_call_read(path: Path, width: int, unit: ComputeUnitKind) -> float:
-    """Run two calls sharing one zero state; return what the second call reads."""
+async def _run(path: Path, width: int, unit: ComputeUnitKind) -> tuple[float, float, float]:
+    """Return (first read, second read, caller's row 0 after both calls)."""
     options = SpecializationOptions.from_preferred_compute_unit_kind(unit)
     model = await AIModel.load(path, specialization_options=options)
     fn = model.load_function("main")
-    state = NDArray(np.zeros((2, width), np.float16))
     x = NDArray(np.ones((1, width), np.float16))
-    await fn({"x": x}, state={"st": state})
-    y = (await fn({"x": x}, state={"st": state}))["y"].numpy()
-    return float(y[0, 0])
+    # Row 0 starts at 5.0, not 0, so memory that happens to be zero cannot pass.
+    initial = np.zeros((2, width), np.float16)
+    initial[0] = 5
+    state = NDArray(initial)
+    first = (await fn({"x": x}, state={"st": state}))["y"].numpy()[0, 0]
+    second = (await fn({"x": x}, state={"st": state}))["y"].numpy()[0, 0]
+    return float(first), float(second), float(state.numpy()[0, 0])
 
 
 def _cases() -> list:
@@ -98,7 +103,10 @@ def _cases() -> list:
         marks = (
             [
                 pytest.mark.xfail(
-                    HAS_TOOLCHAIN and uses_os_coreai(), reason=_XFAIL_REASON, strict=False
+                    HAS_TOOLCHAIN and uses_os_coreai(),
+                    reason=_XFAIL_REASON,
+                    strict=False,
+                    raises=AssertionError,
                 )
             ]
             if width != 64
@@ -114,13 +122,13 @@ def _cases() -> list:
 def test_partial_state_write_survives_second_call(
     exported_models: dict[int, Path], width: int, unit_name: str
 ) -> None:
-    """The second call reads back the first call's partial state write (3.0)."""
+    """First read is 5.0; second read and caller's row 0 hold the write (3.0)."""
     if not SpecializationOptions.is_supported():
         pytest.skip("the Core AI runtime cannot run programs here")
 
     unit = ComputeUnitKind.gpu() if unit_name == "gpu" else ComputeUnitKind.neural_engine()
-    read = asyncio.run(_second_call_read(exported_models[width], width, unit))
-    assert read == 3.0, (
-        f"width {width} on {unit_name}: second call read {read}, expected 3.0 "
-        "(partial state write was lost)"
+    got = asyncio.run(_run(exported_models[width], width, unit))
+    assert got == (5.0, 3.0, 3.0), (
+        f"width {width} on {unit_name}: (first read, second read, caller's row 0) = {got}, "
+        "expected (5.0, 3.0, 3.0)"
     )
