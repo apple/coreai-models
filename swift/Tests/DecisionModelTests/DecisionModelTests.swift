@@ -374,11 +374,16 @@ actor FakeProgram: DecisionProgram {
 actor SlowProgram: DecisionProgram {
     var inFlight = 0
     var maxInFlight = 0
+    let delay: Duration
+
+    init(delay: Duration = .milliseconds(5)) {
+        self.delay = delay
+    }
 
     func logits(function: String, inputs: [String: (values: [Int32], shape: [Int])]) async throws -> [Float] {
         inFlight += 1
         maxInFlight = max(maxInFlight, inFlight)
-        try await Task.sleep(for: .milliseconds(5))
+        try await Task.sleep(for: delay)
         inFlight -= 1
         return Array(repeating: 0, count: inputs["label_positions"]!.shape[1])
     }
@@ -432,6 +437,25 @@ struct ModelTests {
         #expect(await program.prepared == ["len128", "len256", "len512"])
     }
 
+    @Test func aCancelledWaitingRequestLeavesAtOnce() async throws {
+        let model = try CoreAIDecisionModel(
+            name: "m", block: block(), computeUnit: .gpu, program: SlowProgram(delay: .milliseconds(600)),
+            tokenize: wordTokenizer)
+        let task = try DecisionTask(name: "t", labels: ["x", "y"])
+        let first = Task { try await model.classify("one", tasks: [task]) }
+        try await Task.sleep(for: .milliseconds(50))  // `first` holds the turn
+        let clock = ContinuousClock()
+        let start = clock.now
+        let second = Task { try await model.classify("two", tasks: [task]) }
+        try await Task.sleep(for: .milliseconds(20))  // `second` waits in the queue
+        second.cancel()
+        await #expect(throws: CancellationError.self) { try await second.value }
+        #expect(clock.now - start < .milliseconds(300), "the cancelled request waited for the one ahead")
+        #expect(try await first.value.tasks.count == 1)
+        // The turn passes on: a later request still runs.
+        #expect(try await model.classify("three", tasks: [task]).tasks.count == 1)
+    }
+
     @Test func longRowsUseALongerFunction() async throws {
         let program = FakeProgram()
         let model = try CoreAIDecisionModel(
@@ -439,5 +463,34 @@ struct ModelTests {
         let text = (0..<200).map { "w\($0)" }.joined(separator: " ")
         _ = try await model.classify(text, tasks: [try DecisionTask(name: "t", labels: ["x", "y"])])
         #expect(await program.calls.first?.function == "len256")
+    }
+}
+
+/// The reference requests against the contract, with no bundle: every CI run checks them.
+@Suite("Reference requests")
+struct ReferenceContractTests {
+    @Test func selectionsFollowFromTheRecordedProbabilities() throws {
+        let b = try block()
+        for request in try Reference.load().requests {
+            for want in request.tasks {
+                #expect(want.probabilities.count == want.task.labels.count)
+                #expect(want.task.selected(want.probabilities, defaultThreshold: b.defaultThreshold) == want.selected)
+                if !want.task.multiLabel {
+                    #expect(abs(want.probabilities.reduce(0, +) - 1) < 1e-4, "softmax over \(want.task.name)")
+                }
+            }
+        }
+    }
+
+    @Test func rowsFitTheBundleAndPointAtLabelMarkers() throws {
+        let b = try block()
+        for request in try Reference.load().requests {
+            let labels = request.tasks.reduce(0) { $0 + $1.task.labels.count }
+            #expect(request.inputIds.count <= b.maxTokens && labels <= b.maxLabels)
+            #expect(request.labelPositions.count == labels)
+            #expect(request.labelPositions.allSatisfy { request.inputIds[$0] == b.markerId("label") })
+            #expect(request.inputIds.filter { $0 == b.markerId("sep_text") }.count == 1)
+            #expect(b.function(tokens: request.inputIds.count, labels: labels) != nil)
+        }
     }
 }

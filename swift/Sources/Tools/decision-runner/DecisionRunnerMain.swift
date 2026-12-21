@@ -5,6 +5,7 @@
 
 import ArgumentParser
 import CoreAIDecisionModels
+import CoreAIShared
 import Foundation
 
 @main
@@ -43,7 +44,11 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
     @Option(name: .long, help: "Time this many runs of the request after one warm-up and print the median.")
     var repeats: Int = 0
 
+    @Flag(name: .long, help: "Print progress and timing details to standard error.")
+    var verbose: Bool = false
+
     func run() async throws {
+        CLILogger.level = verbose ? 1 : 0
         let text = try Self.value(self.text, file: textFile, name: "text")
         let tasks = try JSONDecoder().decode(
             [DecisionTask].self, from: Data(Self.value(self.tasks, file: tasksFile, name: "tasks").utf8))
@@ -66,7 +71,9 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
         let data = try JSONSerialization.data(withJSONObject: output, options: [.prettyPrinted, .sortedKeys])
         print(String(decoding: data, as: UTF8.self))
 
-        Self.log("\(model.name) on \(model.computeUnit.rawValue): load + first request \(Self.ms(firstRun)) ms")
+        CLILogger.log(
+            "\(model.name) on \(model.computeUnit.rawValue): load + first request \(Self.ms(firstRun)) ms",
+            component: "decision-runner")
         guard repeats > 0 else { return }
         var times: [Double] = []
         for _ in 0..<repeats {
@@ -75,7 +82,9 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
             times.append(Self.ms(ContinuousClock.now - start))
         }
         times.sort()
-        Self.log(String(format: "median of %d: %.2f ms", repeats, times[times.count / 2]))
+        CLILogger.log(
+            String(format: "median of %d: %.2f ms", repeats, times[times.count / 2]), component: "decision-runner",
+            level: 0)
     }
 
     /// `value`, or the contents of `file`; exactly one of the two must be given.
@@ -87,11 +96,6 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
         case (nil, nil): throw ValidationError("pass --\(name) or --\(name)-file")
         case (_?, _?): throw ValidationError("pass --\(name) or --\(name)-file, not both")
         }
-    }
-
-    /// Writes a line to standard error, keeping standard output to the JSON result.
-    static func log(_ line: String) {
-        FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 
     static func ms(_ duration: Duration) -> Double {

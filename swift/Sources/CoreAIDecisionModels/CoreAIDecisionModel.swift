@@ -25,8 +25,9 @@ public actor CoreAIDecisionModel {
     private let block: DecisionBlock
     private let encoder: RequestEncoder
     private let program: any DecisionProgram
-    /// The last request made; the next one waits for it.
-    private var lastRequest: Task<Void, Never>?
+    /// Whether a request is running; the others wait in `waiters`, first come first served.
+    private var busy = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
 
     /// Reads and checks the bundle at `url`, loads its tokenizer and loads the model.
     ///
@@ -72,19 +73,47 @@ public actor CoreAIDecisionModel {
     /// - Throws: `DecisionError.requestTooLarge` for no tasks, more labels than the bundle holds,
     ///   or tasks that alone take more than `maxTokens`; `DecisionError.programFailed`.
     public func classify(_ text: String, tasks: [DecisionTask]) async throws -> DecisionResult {
-        // An actor runs another call while one awaits the model, so chain the requests.
-        let previous = lastRequest
-        let request = Task { () async throws -> DecisionResult in
-            await previous?.value
-            try Task.checkCancellation()
-            return try await self.run(text, tasks: tasks)
+        // An actor runs another call while one awaits the model, so requests take turns.
+        try await waitForTurn()
+        defer { endTurn() }
+        try Task.checkCancellation()
+        return try await run(text, tasks: tasks)
+    }
+
+    /// Returns when no other request is running. A caller cancelled while it waits leaves the
+    /// queue at once, with `CancellationError`.
+    private func waitForTurn() async throws {
+        guard busy else {
+            busy = true
+            return
         }
-        lastRequest = Task { _ = try? await request.value }
-        return try await withTaskCancellationHandler {
-            try await request.value
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters.append((id, continuation))
+                }
+            }
         } onCancel: {
-            request.cancel()
+            Task { await self.leaveQueue(id) }
         }
+    }
+
+    /// Hands the turn to the first waiter, or frees it.
+    private func endTurn() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().continuation.resume()
+        }
+    }
+
+    /// Takes a cancelled caller out of the queue; one already given its turn is left alone.
+    private func leaveQueue(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 
     /// The body of `classify(_:tasks:)`.
