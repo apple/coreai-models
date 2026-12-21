@@ -1244,7 +1244,10 @@ struct EngineImpl: ~Copyable {
         yieldingTo continuation: AsyncThrowingStream<InferenceEngine.TokenId, Error>.Continuation
     ) async throws {
         let currentStep = processedTokenCount
-
+        // Count the step only once its graph encode has been submitted. A step
+        // cancelled at the gate (or refused before the encode) wrote no KV, so
+        // counting it would mark unwritten positions as cached for reuse.
+        var encoded = false
         let actualTokenCount = tokens.isEmpty ? 1 : tokens.count
         let queryLength = actualTokenCount
 
@@ -1253,8 +1256,10 @@ struct EngineImpl: ~Copyable {
             ringCapacity: slidingRingCapacity)
 
         defer {
-            processedTokenCount += actualTokenCount
-            step += 1
+            if encoded {
+                processedTokenCount += actualTokenCount
+                step += 1
+            }
         }
 
         let encodeStepID = InstrumentsProfiler.beginCustomInterval(
@@ -1267,6 +1272,7 @@ struct EngineImpl: ~Copyable {
         do {
             (samplerLogitsBuffer, logitsOffset) = try await encodeGraphStep(
                 tokens: tokens, queryLength: queryLength, currentStep: currentStep)
+            encoded = true
         } catch {
             InstrumentsProfiler.endCustomInterval(
                 name: "CoreAIPipelinedEncodeNextStep", signpostID: encodeStepID, details: "error")
@@ -1518,55 +1524,69 @@ struct EngineImpl: ~Copyable {
             )
             : nil
         penaltyStateIdle = false
+        do {
+            // Prefill the prompt, then sample from the tokens prefill left behind.
+            // Skip it entirely if the prompt is empty (prefix-cached continuation).
+            if !prompt.isEmpty {
+                let prefillStart = processedTokenCount
+                let prefillTokens = try await prefill(prompt: prompt)
+                // The next step reads the KV and recurrent state these chunks wrote. Wait for them
+                // first, or the step can read state the prefill has not finished writing.
+                await awaitPrefillWrites(since: prefillStart)
 
-        // Prefill the prompt, then sample from the tokens prefill left behind.
-        // Skip it entirely if the prompt is empty (prefix-cached continuation).
-        if !prompt.isEmpty {
-            let prefillStart = processedTokenCount
-            let prefillTokens = try await prefill(prompt: prompt)
-            // The next step reads the KV and recurrent state these chunks wrote. Wait for them
-            // first, or the step can read state the prefill has not finished writing.
-            await awaitPrefillWrites(since: prefillStart)
-
-            // Process the remaining prompt tokens with sampling
-            try await _encodeNextStepGPU(
-                tokens: prefillTokens,
-                gpuSampler: gpuSampler,
-                yieldingTo: continuation
-            )
-        }
-
-        // Generate-Grow-Continue loop
-        var remainingTokens = totalMaxTokens - 1
-
-        while remainingTokens > 0 {
-            guard !isCancelled.load(ordering: .relaxed) else { break }
-
-            let availableSlots = kvCache.currentCapacity - processedTokenCount
-            let tokensThisRound = min(remainingTokens, availableSlots)
-
-            if tokensThisRound > 0 {
-                try await generateTokenBatch(
-                    count: tokensThisRound,
+                // Process the remaining prompt tokens with sampling
+                try await _encodeNextStepGPU(
+                    tokens: prefillTokens,
                     gpuSampler: gpuSampler,
-                    yieldingTo: continuation,
-                    isCancelled: isCancelled
+                    yieldingTo: continuation
                 )
-                remainingTokens -= tokensThisRound
             }
 
-            if remainingTokens > 0 {
-                let neededCapacity = processedTokenCount + remainingTokens
-                try await growKVCacheAndRebind(neededCapacity: neededCapacity)
+            // Generate-Grow-Continue loop
+            var remainingTokens = totalMaxTokens - 1
+
+            while remainingTokens > 0 {
+                guard !isCancelled.load(ordering: .relaxed) else { break }
+
+                let availableSlots = kvCache.currentCapacity - processedTokenCount
+                let tokensThisRound = min(remainingTokens, availableSlots)
+
+                if tokensThisRound > 0 {
+                    try await generateTokenBatch(
+                        count: tokensThisRound,
+                        gpuSampler: gpuSampler,
+                        yieldingTo: continuation,
+                        isCancelled: isCancelled
+                    )
+                    remainingTokens -= tokensThisRound
+                }
+
+                if remainingTokens > 0 {
+                    let neededCapacity = processedTokenCount + remainingTokens
+                    try await growKVCacheAndRebind(neededCapacity: neededCapacity)
+                }
             }
+        } catch is CancellationError {
+            // The gate threw before the sentinel below could run. Drain the
+            // steps already submitted so cancel() returns only once they have
+            // finished, then rethrow.
+            await drainSentinel()
+            throw CancellationError()
         }
 
-        // Sentinel: submit an empty command buffer on the same serial queue.
-        // Its addCompletedHandler fires after all real sampler callbacks (serial
-        // queue FIFO ordering via MTLDispatchListApply), guaranteeing every
-        // continuation.yield has returned before the caller calls finish().
-        // We use a bare command buffer instead of the sampler to avoid the shared
-        // MPSGraphExecutableExecutionDescriptor issue in MPSGraphCompositeSampler.
+        await drainSentinel()
+
+        // A failure on the last step has no later yield to catch it.
+        if let error = gpuErrors.error { throw error }
+    }
+
+    /// Sentinel: submit an empty command buffer on the same serial queue.
+    /// Its addCompletedHandler fires after all real sampler callbacks (serial
+    /// queue FIFO ordering via MTLDispatchListApply), guaranteeing every
+    /// continuation.yield has returned before the caller calls finish().
+    /// We use a bare command buffer instead of the sampler to avoid the shared
+    /// MPSGraphExecutableExecutionDescriptor issue in MPSGraphCompositeSampler.
+    private mutating func drainSentinel() async {
         penaltyStateIdle = await withCheckedContinuation { (sentinelCont: CheckedContinuation<Bool, Never>) in
             do {
                 let queue = pipelineQueue
@@ -1578,8 +1598,6 @@ struct EngineImpl: ~Copyable {
                 cmdBuf.commit()
             }
         }
-        // A failure on the last step has no later yield to catch it.
-        if let error = gpuErrors.error { throw error }
     }
 
     // MARK: - Constrained Run Completion
