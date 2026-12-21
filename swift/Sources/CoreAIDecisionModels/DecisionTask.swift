@@ -23,8 +23,9 @@ public struct DecisionTask: Sendable, Equatable, Hashable {
     /// The selection threshold of a multi-label task; `nil` uses the bundle's default.
     public var threshold: Double?
 
-    /// - Throws: `DecisionError.invalidTask` for no labels, a repeated label, or a threshold
-    ///   outside [0, 1].
+    /// - Throws: `DecisionError.invalidTask` for no labels, a repeated label, a description of a
+    ///   label the task does not have, a threshold on a single-label task, or a threshold outside
+    ///   [0, 1].
     public init(
         name: String,
         labels: [String],
@@ -36,6 +37,14 @@ public struct DecisionTask: Sendable, Equatable, Hashable {
         guard !labels.isEmpty else { throw DecisionError.invalidTask("task '\(name)' has no labels") }
         guard Set(labels).count == labels.count else {
             throw DecisionError.invalidTask("task '\(name)' repeats a label")
+        }
+        let unknown = Set(descriptions.keys).subtracting(labels)
+        guard unknown.isEmpty else {
+            throw DecisionError.invalidTask("task '\(name)' describes unknown labels \(unknown.sorted())")
+        }
+        if threshold != nil && !multiLabel {
+            throw DecisionError.invalidTask(
+                "task '\(name)' sets a threshold but is single-label; thresholds apply to multi-label tasks")
         }
         if let threshold, !(0...1).contains(threshold) {
             throw DecisionError.invalidTask("task '\(name)' threshold \(threshold) is not in [0, 1]")

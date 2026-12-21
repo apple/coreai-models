@@ -11,6 +11,13 @@ import Foundation
 protocol DecisionProgram: Sendable {
     /// Runs `function` on int32 inputs and returns the float `logits`.
     func logits(function: String, inputs: [String: (values: [Int32], shape: [Int])]) async throws -> [Float]
+
+    /// Loads `function` ahead of the first request that needs it.
+    func prepare(function: String) async throws
+}
+
+extension DecisionProgram {
+    func prepare(function: String) async throws {}
 }
 
 /// A `DecisionProgram` over a Core AI model specialized for one compute unit. Functions load on

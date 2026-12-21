@@ -60,6 +60,12 @@ struct RealBundleTests {
         return url
     }
 
+    /// An opted-in run with no bundle under the directory fails instead of passing with no checks.
+    @Test func atLeastOneBundleIsPresent() throws {
+        let names = ["gliner2.5-decide", "gliner2.5-decide-ios"]
+        #expect(names.contains { Self.url($0) != nil }, "no \(names) under \(Self.root?.path ?? "nil")")
+    }
+
     /// The bundled tokenizer and the encoder write the `gliner2` package's rows and label positions.
     @Test(arguments: ["gliner2.5-decide", "gliner2.5-decide-ios"])
     func tokenRowsMatchTheReference(_ name: String) throws {
@@ -89,7 +95,9 @@ struct RealBundleTests {
         for request in try Reference.load().requests {
             let result = try await model.classify(request.text, tasks: request.tasks.map(\.task))
             #expect(result.droppedWords == request.droppedWords)
+            #expect(result.tasks.count == request.tasks.count)
             for (got, want) in zip(result.tasks, request.tasks) {
+                #expect(got.probabilities.count == want.probabilities.count)
                 #expect(got.task == want.task.name)
                 #expect(got.selected == want.selected, "\(name) \(want.task.name): \(request.text.prefix(40))")
                 #expect(got.probabilities.map(\.label) == want.task.labels)

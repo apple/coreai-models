@@ -83,14 +83,11 @@ struct DecisionBlock: Sendable, Equatable {
         var id: Int
     }
 
-    struct Activations: Sendable, Equatable, Decodable {
+    /// The activation of single-label and multi-label tasks (`activation.single_label`,
+    /// `activation.multi_label`); `init(raw:)` reads and checks the keys.
+    struct Activations: Sendable, Equatable {
         var singleLabel: Activation
         var multiLabel: Activation
-
-        enum CodingKeys: String, CodingKey {
-            case singleLabel = "single_label"
-            case multiLabel = "multi_label"
-        }
     }
 
     static let modelAsset = "model"
@@ -181,6 +178,11 @@ struct DecisionBlock: Sendable, Equatable {
         for (key, id) in ids where !(0...Int(Int32.max)).contains(id) {
             problems.append("\(key) \(id) is not a valid int32 token id")
         }
+        let markerTexts = raw.markers.values.map(\.text)
+        if markerTexts.contains("") { problems.append("a marker has empty text") }
+        if Set(markerTexts).count != markerTexts.count {
+            problems.append("two markers share a text: \(markerTexts.sorted())")
+        }
         let missingMarkers = Self.markerRoles.filter { raw.markers[$0] == nil }
         if !missingMarkers.isEmpty { problems.append("markers lacks \(missingMarkers)") }
         var activations: [String: Activation] = [:]
@@ -209,6 +211,19 @@ struct DecisionBlock: Sendable, Equatable {
         markers = raw.markers
         activation = Activations(singleLabel: activations["single_label"]!, multiLabel: activations["multi_label"]!)
         defaultThreshold = raw.defaultThreshold
+    }
+
+    /// `requested`, or the bundle's first compute unit when it is `nil`.
+    ///
+    /// - Throws: `DecisionError.unsupportedComputeUnit` for a unit `compute_units` does not list:
+    ///   each bundle's program is laid out for its own units.
+    func computeUnit(_ requested: DecisionComputeUnit?) throws -> DecisionComputeUnit {
+        guard let requested else { return computeUnits[0] }
+        guard computeUnits.contains(requested) else {
+            throw DecisionError.unsupportedComputeUnit(
+                "the bundle runs on \(computeUnits.map(\.rawValue)), not \(requested.rawValue)")
+        }
+        return requested
     }
 
     /// The shortest function that holds `tokens` tokens and `labels` labels (C3).

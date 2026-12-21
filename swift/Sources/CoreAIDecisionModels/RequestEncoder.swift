@@ -32,7 +32,8 @@ struct RequestEncoder: Sendable {
         let texts = block.markers.values.map(\.text).sorted { $0.count > $1.count }
         markerPattern = try NSRegularExpression(
             pattern: texts.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|"))
-        markerIds = Dictionary(block.markers.values.map { ($0.text, $0.id) }, uniquingKeysWith: { a, _ in a })
+        // `DecisionBlock` refuses empty and repeated marker texts.
+        markerIds = Dictionary(uniqueKeysWithValues: block.markers.values.map { ($0.text, $0.id) })
     }
 
     /// The task's pieces (C5): `(`, `[P]`, the prompt, `(`, then `[L]` and each label, `)`, `)`.

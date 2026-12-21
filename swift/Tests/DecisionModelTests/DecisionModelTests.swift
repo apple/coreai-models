@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAIShared
 import Foundation
 import Testing
 
@@ -48,8 +49,8 @@ func block(_ changes: (inout [String: Any]) -> Void = { _ in }) throws -> Decisi
     try DecisionBlock(metadata: metadata(changes))
 }
 
-/// One id per character, offset past the marker ids' range of small numbers, so rows are easy to
-/// read: "ab" -> [97, 98].
+/// One id per Unicode scalar (its code point), well below the marker ids (128001+), so rows are
+/// easy to read: "ab" -> [97, 98].
 let characterTokenizer: RequestEncoder.Tokenize = { text in text.unicodeScalars.map { Int($0.value) } }
 
 /// One id per whitespace-separated word.
@@ -84,6 +85,8 @@ struct ContractTests {
         ("threshold", "default_threshold"),
         ("inputs", "inputs lacks"),
         ("pad", "not a valid int32 token id"),
+        ("empty_marker", "empty text"),
+        ("shared_marker", "share a text"),
     ])
     func rejects(_ change: String, _ message: String) throws {
         let edit: (inout [String: Any]) -> Void = { b in
@@ -99,6 +102,14 @@ struct ContractTests {
             case "markers": b["markers"] = ["prompt": ["text": "[P]", "id": 1]]
             case "threshold": b["default_threshold"] = 1.5
             case "inputs": b["inputs"] = ["input_ids": "int32[1,L]"]
+            case "empty_marker":
+                var markers = b["markers"] as! [String: Any]
+                markers["prompt"] = ["text": "", "id": 128003]
+                b["markers"] = markers
+            case "shared_marker":
+                var markers = b["markers"] as! [String: Any]
+                markers["prompt"] = ["text": "[L]", "id": 128003]
+                b["markers"] = markers
             case "pad":
                 b["text"] = [
                     "pad_token_id": 1 << 40, "append_period": true, "lowercase_words": true, "word_pattern": #"\S+"#,
@@ -114,12 +125,54 @@ struct ContractTests {
         }
     }
 
-    @Test func refusesAnotherKindAndAMissingBlock() throws {
+    /// Writes `metadata.json` with `changes` applied to a bundle directory and reads it.
+    func readBundle(_ changes: (inout [String: Any]) -> Void) throws -> DecisionBundle {
+        var root = try JSONSerialization.jsonObject(with: metadata()) as! [String: Any]
+        changes(&root)
+        let dir = FileManager.default.temporaryDirectory.appending(path: "decision-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try JSONSerialization.data(withJSONObject: root).write(to: dir.appending(path: "metadata.json"))
+        return try DecisionBundle(at: dir)
+    }
+
+    @Test func readsADecisionBundle() throws {
+        #expect(try readBundle { _ in }.bundle.name == "gliner2.5-decide")
+    }
+
+    @Test func refusesAnotherKind() throws {
+        #expect {
+            try readBundle { $0["kind"] = "llm" }
+        } throws: { error in
+            guard case ModelBundle.BundleError.kindMismatch(expected: .decision, got: .llm) = error else {
+                return false
+            }
+            return true
+        }
+    }
+
+    @Test func refusesABundleWithoutTheModelAsset() throws {
+        #expect(throws: DecisionError.invalidMetadata("assets has no 'model'")) {
+            try readBundle { $0["assets"] = ["other": "other.aimodel"] }
+        }
+    }
+
+    @Test func refusesAMissingBlock() throws {
         var root = try JSONSerialization.jsonObject(with: metadata()) as! [String: Any]
         root.removeValue(forKey: "decision")
         #expect(throws: DecisionError.invalidMetadata("metadata.json has no 'decision' block")) {
             try DecisionBlock(metadata: JSONSerialization.data(withJSONObject: root))
         }
+    }
+
+    @Test func computeUnitMustBeOneTheBundleLists() throws {
+        let gpu = try block()
+        #expect(try gpu.computeUnit(nil) == .gpu)
+        #expect(try gpu.computeUnit(.gpu) == .gpu)
+        #expect(throws: DecisionError.self) { try gpu.computeUnit(.neuralEngine) }
+        let ios = try block { $0["compute_units"] = ["neural_engine"] }
+        #expect(try ios.computeUnit(nil) == .neuralEngine)
+        #expect(throws: DecisionError.self) { try ios.computeUnit(.gpu) }
     }
 }
 
@@ -128,7 +181,15 @@ struct TaskTests {
     @Test func rejectsMalformedTasks() {
         #expect(throws: DecisionError.self) { try DecisionTask(name: "t", labels: []) }
         #expect(throws: DecisionError.self) { try DecisionTask(name: "t", labels: ["a", "a"]) }
-        #expect(throws: DecisionError.self) { try DecisionTask(name: "t", labels: ["a"], threshold: 1.2) }
+        #expect(throws: DecisionError.self) {
+            try DecisionTask(name: "t", labels: ["a"], multiLabel: true, threshold: 1.2)
+        }
+        #expect(throws: DecisionError.self, "a threshold on a single-label task") {
+            try DecisionTask(name: "t", labels: ["a"], threshold: 0.9)
+        }
+        #expect(throws: DecisionError.self, "a description of an unknown label") {
+            try DecisionTask(name: "t", labels: ["spam"], descriptions: ["Spam": "unwanted mail"])
+        }
     }
 
     @Test func decodesTheJSONForm() throws {
@@ -257,6 +318,11 @@ struct EncodingTests {
 /// Records each call and returns `logits[i] = i` for the label slots.
 actor FakeProgram: DecisionProgram {
     var calls: [(function: String, inputs: [String: (values: [Int32], shape: [Int])])] = []
+    var prepared: [String] = []
+
+    func prepare(function: String) async throws {
+        prepared.append(function)
+    }
 
     func logits(function: String, inputs: [String: (values: [Int32], shape: [Int])]) async throws -> [Float] {
         calls.append((function, inputs))
@@ -316,6 +382,14 @@ struct ModelTests {
             for try await _ in group {}
         }
         #expect(await program.maxInFlight == 1)
+    }
+
+    @Test func prepareLoadsEveryFunction() async throws {
+        let program = FakeProgram()
+        let model = try CoreAIDecisionModel(
+            name: "m", block: block(), computeUnit: .gpu, program: program, tokenize: wordTokenizer)
+        try await model.prepare()
+        #expect(await program.prepared == ["len128", "len256", "len512"])
     }
 
     @Test func longRowsUseALongerFunction() async throws {

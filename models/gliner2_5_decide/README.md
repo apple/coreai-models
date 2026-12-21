@@ -88,9 +88,10 @@ for task in result.tasks { print(task.task, task.selected, task.probabilities) }
 ```
 
 `result.droppedWords` counts the trailing words left out of a text longer than 512 tokens.
-`DecisionModelTests` checks the token rows and probabilities against the accuracy requests
-below; `COREAI_TEST_DECISION_BUNDLES=<dir>` (holding `gliner2.5-decide` and/or
-`gliner2.5-decide-ios`) runs the exported bundles.
+`DecisionModelTests` tests the encoder, the limits and the probabilities on synthetic inputs.
+With `COREAI_TEST_DECISION_BUNDLES=<dir>` (holding `gliner2.5-decide` and/or
+`gliner2.5-decide-ios`), it also checks the token rows and probabilities of the exported bundles
+against the 25 accuracy requests below.
 
 ## Using the bundle
 

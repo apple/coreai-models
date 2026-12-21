@@ -31,24 +31,18 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
     @Option(name: .long, help: "The tasks as JSON (or @path to a file holding them).")
     var tasks: String
 
-    @Option(name: .long, help: "Compute unit: gpu or neural_engine. Defaults to the bundle's.")
-    var computeUnit: String?
+    @Option(name: .long, help: "Compute unit, one of the bundle's. Defaults to the bundle's first.")
+    var computeUnit: DecisionComputeUnit?
 
     @Option(name: .long, help: "Time this many runs of the request after one warm-up and print the median.")
     var repeats: Int = 0
 
     func run() async throws {
-        let unit = try computeUnit.map { name in
-            guard let unit = DecisionComputeUnit(rawValue: name.replacingOccurrences(of: "-", with: "_")) else {
-                throw ValidationError("--compute-unit must be gpu or neural_engine, got '\(name)'")
-            }
-            return unit
-        }
         let text = try Self.read(self.text)
         let tasks = try JSONDecoder().decode([DecisionTask].self, from: Data(Self.read(self.tasks).utf8))
         let url = URL(fileURLWithPath: (bundle as NSString).expandingTildeInPath, isDirectory: true)
         let loadStart = ContinuousClock.now
-        let model = try await CoreAIDecisionModel(resourcesAt: url, computeUnit: unit)
+        let model = try await CoreAIDecisionModel(resourcesAt: url, computeUnit: computeUnit)
         let result = try await model.classify(text, tasks: tasks)
         let firstRun = ContinuousClock.now - loadStart
 
@@ -91,5 +85,12 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
 
     static func ms(_ duration: Duration) -> Double {
         Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+    }
+}
+
+extension DecisionComputeUnit: ExpressibleByArgument {
+    /// `gpu` or `neural_engine`; `neural-engine` is accepted too.
+    public init?(argument: String) {
+        self.init(rawValue: argument.replacingOccurrences(of: "-", with: "_"))
     }
 }

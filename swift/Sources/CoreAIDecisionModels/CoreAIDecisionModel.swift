@@ -30,15 +30,16 @@ public actor CoreAIDecisionModel {
 
     /// Reads and checks the bundle at `url`, loads its tokenizer and loads the model.
     ///
-    /// - Parameter computeUnit: The preferred compute unit; the default is the bundle's first
-    ///   `compute_units` entry (`gpu` for a macOS bundle, `neural_engine` for an iOS bundle).
+    /// - Parameter computeUnit: The compute unit, one of the bundle's `compute_units`; the default
+    ///   is the first (`gpu` for a macOS bundle, `neural_engine` for an iOS bundle).
     /// - Throws: `ModelBundle.BundleError` for a missing or invalid bundle, `DecisionError` for a
-    ///   `decision` block that breaks the contract, a tokenizer or a model that fails to load.
+    ///   `decision` block that breaks the contract, a compute unit the bundle does not list, or a
+    ///   tokenizer or a model that fails to load.
     public init(resourcesAt url: URL, computeUnit: DecisionComputeUnit? = nil) async throws {
         let bundle = try DecisionBundle(at: url)
         try bundle.bundle.validateModelAssets()
         let tokenizer = try DecisionTokenizer.load(from: bundle.tokenizerURL)
-        let unit = computeUnit ?? bundle.block.computeUnits[0]
+        let unit = try bundle.block.computeUnit(computeUnit)
         let program = try await CoreAIDecisionProgram(url: bundle.modelURL, unit: unit)
         try self.init(
             name: bundle.bundle.name, block: bundle.block, computeUnit: unit, program: program,
@@ -61,7 +62,6 @@ public actor CoreAIDecisionModel {
 
     /// Loads every function now, so no request pays for loading one.
     public func prepare() async throws {
-        guard let program = program as? CoreAIDecisionProgram else { return }
         for function in block.functions { try await program.prepare(function: function.function) }
     }
 
