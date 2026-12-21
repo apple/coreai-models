@@ -63,10 +63,11 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.2.0"),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.4.0"),
-        // Also resolved through swift-transformers. Chat templates need 2.5.1: a stable key order in
-        // tojson (2.3.5), loop.previtem/nextitem (2.3.6), tojson written like json.dumps (2.5.0) and
-        // whitespace control on comment tags (2.5.1).
-        .package(url: "https://github.com/huggingface/swift-jinja.git", from: "2.5.1"),
+        // Also resolved through swift-transformers (which allows below 4.0). Chat templates need 3.4.0:
+        // `| string` writes a mapping as Python's str() does (SmolLM3 lists its tools that way; 2.x
+        // wrote keys and strings unquoted), on top of 2.x's stable key order in tojson, loop.previtem
+        // and nextitem, tojson written like json.dumps and whitespace control on comment tags.
+        .package(url: "https://github.com/huggingface/swift-jinja.git", from: "3.4.0"),
         .package(url: "https://github.com/mlc-ai/xgrammar", exact: "0.2.2"),
         .package(url: "https://github.com/hummingbird-project/hummingbird", exact: "2.22.0"),
     ],
