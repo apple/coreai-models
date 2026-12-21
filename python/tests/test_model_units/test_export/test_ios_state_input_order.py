@@ -302,8 +302,14 @@ class TestReorderKeepsResults:
             assert before[name][0] == after[name][0], name
             assert _dataflow(before[name][1]) == _dataflow(after[name][1]), name
 
-    def test_logits_are_bitwise_equal_on_the_runtime(self, tmp_path: Path) -> None:
-        """Two decode steps, the second reading the cache the first wrote."""
+    @pytest.mark.parametrize("compute_unit", ["gpu", "neural_engine"])
+    def test_logits_match_on_the_runtime(self, tmp_path: Path, compute_unit: str) -> None:
+        """Two decode steps, the second reading the cache the first wrote.
+
+        On the GPU the reordered program gives bitwise-equal logits. The Neural Engine runs the
+        region whose input order the rewrite targets; there the two programs compile separately,
+        so their float16 logits are compared within a tolerance.
+        """
         import coreai.runtime as rt
 
         if not rt.SpecializationOptions.is_supported():
@@ -313,10 +319,24 @@ class TestReorderKeepsResults:
             program, model = _exported("qwen3", reorder)
             path = tmp_path / f"reorder_{reorder}.aimodel"
             program.save_asset(path)
-            logits[reorder] = asyncio.run(_decode_twice(path, model.config))
+            try:
+                logits[reorder] = asyncio.run(_decode_twice(path, model.config, compute_unit))
+            except Exception as error:  # no Neural Engine on this machine
+                if compute_unit == "neural_engine" and "neural" in str(error).lower():
+                    pytest.skip(f"the Neural Engine is not available: {error}")
+                raise
+        if compute_unit == "neural_engine":
+            # The runtime prefers but cannot require the Neural Engine. A program it placed on the
+            # GPU instead gives the GPU's logits bit for bit; then nothing here ran the region.
+            gpu = asyncio.run(_decode_twice(tmp_path / "reorder_True.aimodel", model.config, "gpu"))
+            if all(np.array_equal(a, b) for a, b in zip(gpu, logits[True], strict=True)):
+                pytest.skip("the runtime ran the program on the GPU, not the Neural Engine")
         for before, after in zip(logits[False], logits[True], strict=True):
-            assert np.isfinite(before).all()
-            np.testing.assert_array_equal(before, after)
+            assert np.isfinite(before).all() and np.isfinite(after).all()
+            if compute_unit == "gpu":
+                np.testing.assert_array_equal(before, after)
+            else:
+                np.testing.assert_allclose(after, before, atol=NEURAL_ENGINE_LOGIT_ATOL, rtol=0)
 
 
 def _zero(array) -> None:
@@ -331,13 +351,21 @@ def _zero(array) -> None:
     np.lib.stride_tricks.as_strided(view, shape=(count,), strides=(view.itemsize,))[...] = 0
 
 
-async def _decode_twice(path: Path, config, query_len: int = 8) -> list[np.ndarray]:
+#: Largest logit difference allowed between the reordered and the converter-order programs on the
+#: Neural Engine, which compiles each separately (float16 logits of the tiny test model).
+NEURAL_ENGINE_LOGIT_ATOL = 5e-2
+
+
+async def _decode_twice(
+    path: Path, config, compute_unit: str = "gpu", query_len: int = 8
+) -> list[np.ndarray]:
     import coreai.runtime as rt
     from coreai.authoring import AIModelAsset
 
     from coreai_models.primitives.ios.cache import causal_mask
 
-    options = rt.SpecializationOptions.from_preferred_compute_unit_kind(rt.ComputeUnitKind.gpu())
+    kind = {"gpu": rt.ComputeUnitKind.gpu, "neural_engine": rt.ComputeUnitKind.neural_engine}
+    options = rt.SpecializationOptions.from_preferred_compute_unit_kind(kind[compute_unit]())
     generator = torch.Generator().manual_seed(1)
     async with AIModelAsset.load(path).executable(options) as aimodel:
         # The table the runner passes in: `load_embeddings`' output, in its constrained layout.
