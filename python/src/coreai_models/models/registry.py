@@ -191,7 +191,8 @@ def _get_registry() -> dict[str, ModelEntry]:
             hf_config_attr="text_config",
         ),
         # FastVLM: LLaVA-style VLM with FastViTHD vision encoder + Qwen2 LLM.
-        # Flat config (no text_config sub-object); state dict prefixed with model.language_model.
+        # Flat config (no text_config sub-object); state dict keys are bare model.* (no
+        # model.language_model. wrapper), so the prefix is empty.
         "llava_qwen2": ModelEntry(
             macos_class=FastVLMForCausalLMEmbeddings,
             hf_state_dict_prefix="",

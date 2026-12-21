@@ -540,9 +540,14 @@ class TestRegisteredModelsSatisfyTheContract:
         # Qwen4's config has no defaults (a checkpoint's config.json sets every field), so
         # its contract is checked on the tiny config in test_models/test_macos_layers/test_qwen4.py.
         contract_skip = {"diffusion_gemma_text", "qwen4_moe"}
-        # Registry keys selected by `model_type_override` whose checkpoints report a
-        # stock transformers model_type.
-        hf_model_type = {"hybridagent": "qwen3"}
+        # Registry keys whose checkpoints transformers can't build a stock config for
+        # directly, mapped to the stock model_type to use instead.
+        hf_model_type = {
+            # Selected by `model_type_override`; the checkpoint reports a stock model_type.
+            "hybridagent": "qwen3",
+            # FastVLM's decoder is Qwen2; the llava_qwen2 type is remote-code only.
+            "llava_qwen2": "qwen2",
+        }
 
         for model_type, entry in self._macos_entries():
             if model_type in contract_skip:
