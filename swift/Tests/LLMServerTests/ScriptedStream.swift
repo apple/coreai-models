@@ -5,7 +5,9 @@
 
 import CoreAILanguageModels
 
-/// A finished stream of `pieces`, one result per piece, that ended on `stop` (end-of-sequence by default).
+/// A finished stream of `pieces`, one result per piece, that ended on `stop` (end-of-sequence by default). One
+/// that ended on end-of-sequence or a stop sequence generated one more token, the one that ended it; one cut
+/// off by the token limit, a cancel or an error did not.
 struct ScriptedStream: AsyncSequence, DecodeOutcomeReporting {
     typealias Element = GenerationResult
     typealias Failure = Error
@@ -13,7 +15,12 @@ struct ScriptedStream: AsyncSequence, DecodeOutcomeReporting {
     var stop: StopReason = .eos
 
     var stopReason: StopReason? { stop }
-    var tokensGenerated: Int { pieces.count + 1 }
+    var tokensGenerated: Int {
+        switch stop {
+        case .eos, .stopSequence: pieces.count + 1
+        case .maxTokens, .cancelled, .error: pieces.count
+        }
+    }
     func generatedTokenIds(from start: Int) -> [Int32]? { nil }
 
     struct AsyncIterator: AsyncIteratorProtocol {

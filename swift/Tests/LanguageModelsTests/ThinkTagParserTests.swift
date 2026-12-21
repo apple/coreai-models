@@ -302,6 +302,23 @@ struct ThinkTagParserToolCallExitTests {
         #expect(result.text == unread + "\nDone.")
     }
 
+    @Test("A draft block that runs into a real call before the close stays reasoning, call and all")
+    func draftRunningIntoCallIsReasoning() {
+        let draft = "Plan. <tool_call>{'name': 'f'} oops, fixing: " + Self.ls + "\n"
+        let result = Self.runSplit(draft + "</think>Done.")
+        #expect(result.reasoning == draft)
+        #expect(result.calls.isEmpty)
+        #expect(result.text == "Done.")
+    }
+
+    @Test("A repeated open marker in the reasoning is a mention, and the call after it still ends the reasoning")
+    func repeatedOpenMarkerEndsReasoning() {
+        let result = Self.runSplit("Look first.\n<tool_call>\n" + Self.ls + "\n</think>")
+        #expect(result.reasoning == "Look first.\n<tool_call>\n")
+        #expect(result.calls == ["ls"])
+        #expect(result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
     @Test("Text between a call and the close makes it a draft, which stays reasoning")
     func callFollowedByTextIsReasoning() {
         for after in [" I used <tool_call> tags.", "\nWaiting for the result.\n"] {

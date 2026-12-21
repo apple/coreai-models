@@ -18,43 +18,17 @@ private let readCall = #"<tool_call>{"name":"bash","arguments":{"command":"./cou
 private let autoMode = ToolCallMode.auto(parallel: true)
 private let thinking = ThinkTagParser.Format.tagPair(open: "<think>", close: "</think>")
 
-private func makeState() async throws -> ServerState {
-    let directory = try ByteLevelTokenizerFixture.directory(
-        chatTemplate: ImageInputTests.textTemplate, additionalSpecialTokens: ["<tool_call>", "</tool_call>"])
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let config = ServerConfig(
-        modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
-        defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
-        vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
-    return ServerState(
-        engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
-}
-
 private func plainRequest() throws -> ChatCompletionRequest {
     try JSONDecoder().decode(
         ChatCompletionRequest.self,
         from: Data(#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":16}"#.utf8))
 }
 
-private func preparedStream() -> PreparedStream {
-    PreparedStream(
-        requestID: "test", sessionID: nil, promptTokenCount: 3, promptTokensInt32: [1, 2, 3],
-        input: .tokens([1, 2, 3]), images: nil, samplingConfig: .greedy,
-        decoderOptions: DecoderOptions(stopSequences: StopSequences(sequences: [])),
-        requestMaxTokens: 64, prefixReuseTokens: 0, promptOpensReasoning: false,
-        toolCallMode: autoMode, outputSchema: nil)
-}
-
-/// Runs the streaming loop over `pieces`, which end on `stop`, and returns the deltas it emitted and its outcome.
+/// Runs the streaming loop over `pieces` in auto mode, which end on `stop`.
 private func streamDeltas(_ pieces: [String], stop: StopReason = .eos, state: ServerState) async throws -> (
     [ChatCompletionChunk.Delta], StreamingOutcome
 ) {
-    var deltas: [ChatCompletionChunk.Delta] = []
-    let outcome = try await runStreamingLoop(
-        started: StartedDecode(tokens: ScriptedStream(pieces: pieces, stop: stop), start: SuspendingClock().now),
-        prepared: preparedStream(), chatRequest: try plainRequest(), state: state,
-        emit: { deltas.append($0) })
-    return (deltas, outcome)
+    try await streamDeltas(pieces, mode: autoMode, request: try plainRequest(), stop: stop, state: state)
 }
 
 /// The reply `text` comes to when it is not streamed.
@@ -108,13 +82,36 @@ struct UnparsedToolCallTests {
         }
     }
 
-    @Test("A call, then a block cut off by max_tokens: the call is kept and the reply is length")
+    @Test("A call, then a block cut off by max_tokens: the call is kept, the cut block is content, the reply is length")
     func lengthAfterCallKeepsCall() async throws {
         let state = try await makeState()
-        let text = readCall + #"<tool_call>{"name":"bash","arguments":{"command":"ls""#
+        let cut = #"<tool_call>{"name":"bash","arguments":{"command":"ls""#
+        let text = readCall + cut
         let (deltas, outcome) = try await streamDeltas(text.map { String($0) }, stop: .maxTokens, state: state)
         let calls = deltas.compactMap(\.toolCalls).flatMap { $0 }
         #expect(calls.compactMap(\.function?.name) == ["bash"])
+        #expect(deltas.compactMap(\.content).joined() == cut)
         #expect(outcome.finishReason == "length")
+        // A reply cut off by the limit generated no token that ended it.
+        #expect(outcome.genTokenCount == text.count)
+
+        let whole = wholeReply(text, finish: "length", state: state)
+        #expect(whole.toolCalls?.map(\.function.name) == ["bash"])
+        #expect(whole.content == cut)
+        #expect(whole.finishReason == "length")
+    }
+
+    @Test("A repeated open marker before a call is dropped, not left in the content")
+    func repeatedOpenMarkerIsDropped() async throws {
+        let state = try await makeState()
+        let text = "<tool_call>\n" + readCall
+        let whole = wholeReply(text, finish: "stop", state: state)
+        #expect(whole.toolCalls?.map(\.function.name) == ["bash"])
+        #expect(whole.content == nil)
+        #expect(whole.unparsedToolCallBlocks == 0)
+
+        let (deltas, _) = try await streamDeltas(text.map { String($0) }, state: state)
+        #expect(deltas.compactMap(\.toolCalls).flatMap { $0 }.compactMap(\.function?.name) == ["bash"])
+        #expect(deltas.compactMap(\.content).joined().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 }

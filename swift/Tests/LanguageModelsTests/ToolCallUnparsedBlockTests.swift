@@ -159,6 +159,23 @@ private struct ToolCallUnparsedBlockTests {
         #expect(outcome(input, qwen3JSON) == expected)
     }
 
+    @Test("A repeated open marker with only whitespace after it is dropped, and counts no unread block")
+    func repeatedOpenMarkerIsDropped() {
+        for gap in ["", "\n", " \n "] {
+            let input = "<tool_call>" + gap + #"<tool_call>{"name":"f","arguments":{}}</tool_call>"#
+            let expected = Outcome(text: "", calls: ["f"], unread: 0)
+            #expect(outcome(input, qwen3JSON) == expected, "gap \(gap.debugDescription)")
+        }
+    }
+
+    @Test("A JSON array's dropped calls are counted from its elements, not from markers in its strings")
+    func jsonDroppedCountIsExact() {
+        let array = phi.block(#"[{"name":"f","arguments":{"x":"<function=g>"}},{"arguments":{}}]"#)
+        #expect(outcome(array, phi) == Outcome(text: "", calls: ["f"], unread: 0, dropped: 1))
+        let object = qwen3JSON.block(#"{"name":"f","arguments":{"x":"<function=g> <function=h>"}}"#)
+        #expect(outcome(object, qwen3JSON) == Outcome(text: "", calls: ["f"], unread: 0, dropped: 0))
+    }
+
     @Test("A call a parsed block holds but the parser cannot read is counted as dropped")
     func droppedCallIsCounted() {
         let array = phi.block(#"[{"name":"f","arguments":{}},{"arguments":{}}]"#)

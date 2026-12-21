@@ -28,7 +28,8 @@ public struct ToolCallParser: Sendable {
     /// Blocks emitted as `.text` because they held no call the format reads or the stream ended inside them.
     public private(set) var unparsedBlockCount = 0
     /// Calls dropped from a block that did yield calls, such as a JSON array element with no `name` or an
-    /// invoke that never closes. Counted from the block's markers, so it is an estimate.
+    /// invoke that never closes. Exact for JSON, counted by array element; an estimate for ATEM and
+    /// `<function=…>` bodies, counted from their invoke or function markers.
     public private(set) var droppedCallCount = 0
 
     public init(
@@ -96,7 +97,8 @@ public struct ToolCallParser: Sendable {
 
     /// The events for the block `body`, closed by `close` (nil if the stream ended inside it). A block with no
     /// call the format reads, or that never closed, is text exactly as written, markers included. If only the
-    /// part after the last open marker in `body` is a call, the part before that marker is text.
+    /// part after the last open marker in `body` is a call, the part before that marker is an unread block
+    /// and text, or, when it is only whitespace, a repeated marker that is dropped.
     private mutating func blockEvents(_ body: String, close: String?) -> [Event] {
         if let close {
             let calls = readCalls(from: body)
@@ -105,8 +107,8 @@ public struct ToolCallParser: Sendable {
                 let inner = readCalls(from: String(body[lastOpen.upperBound...]))
                 if !inner.isEmpty {
                     let before = String(body[..<lastOpen.lowerBound])
-                    // The first marker opened a block that held no call, so it counts as unread.
-                    if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { unparsedBlockCount += 1 }
+                    if before.allSatisfy(\.isWhitespace) { return inner }
+                    unparsedBlockCount += 1
                     return [.text(openMarker + before)] + inner
                 }
             }
@@ -124,7 +126,7 @@ public struct ToolCallParser: Sendable {
         return calls
     }
 
-    /// How many calls `body` appears to hold, from its invoke, function or array markers.
+    /// How many calls `body` appears to hold: a JSON array's elements, or its invoke or function markers.
     private func apparentCallCount(in body: String) -> Int {
         func count(_ marker: String) -> Int {
             body.components(separatedBy: marker).count - 1
