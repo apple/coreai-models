@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
-from coreai_models.primitives.ios.sdpa import SDPA, BlockedSDPA
+from coreai_models.primitives.ios.sdpa import SDPA, BlockedSDPA, _flash_sdpa_from_flat
 from tests._runner_infra.testing_utils import (
     assert_close,
     run_compare_coreai,
@@ -273,3 +273,53 @@ class TestBlockedSDPA:
         self._check(
             ctx, ctx - 8, torch.float16, block=block, query_scale=0.0, value_fill=value, atol=4.0
         )
+
+
+class TestFlashSdpaFromFlat:
+    """``_flash_sdpa_from_flat`` must match ``SDPA`` and ``BlockedSDPA`` on CPU."""
+
+    def test_plain_causal_sdpa_parity(self) -> None:
+        torch.manual_seed(0)
+        head_dim, n_heads, n_kv, q_len, ctx = 16, 4, 2, 6, 16
+        query = torch.randn(1, n_heads * head_dim, 1, q_len)
+        key = torch.randn(1, n_kv * head_dim, 1, ctx)
+        value = torch.randn(1, n_kv * head_dim, 1, ctx)
+        causal_mask = torch.zeros(1, ctx, 1, q_len)
+        for i in range(q_len):
+            causal_mask[0, 3 + i + 1 :, 0, i] = float("-inf")
+
+        sdpa = SDPA(head_dim=head_dim, flash_uses_mask=True)
+        got = _flash_sdpa_from_flat(query, key, value, causal_mask, head_dim, sdpa._scale_factor)
+        expected = sdpa(query, key, value, causal_mask)
+        assert_close(got, expected, atol=1e-5)
+
+    def test_sliding_window_sdpa_parity(self) -> None:
+        torch.manual_seed(1)
+        head_dim, n_heads, n_kv, q_len, window = 16, 4, 2, 10, 4
+        query = torch.randn(1, n_heads * head_dim, 1, q_len)
+        key = torch.randn(1, n_kv * head_dim, 1, q_len)
+        value = torch.randn(1, n_kv * head_dim, 1, q_len)
+        mask = torch.full((1, q_len, 1, q_len), float("-inf"))
+        for i in range(q_len):
+            lo = max(0, i - window + 1)
+            mask[0, lo : i + 1, 0, i] = 0.0
+
+        sdpa = SDPA(head_dim=head_dim, scale=1.0, flash_uses_mask=True)
+        got = _flash_sdpa_from_flat(query, key, value, mask, head_dim, sdpa._scale_factor)
+        expected = sdpa(query, key, value, mask)
+        assert_close(got, expected, atol=1e-5)
+
+    def test_multiblock_blocked_sdpa_parity(self) -> None:
+        torch.manual_seed(2)
+        head_dim, n_heads, n_kv, q_len, block, ctx = 16, 4, 2, 8, 32, 96
+        query = torch.randn(1, n_heads * head_dim, 1, q_len)
+        key = torch.randn(1, n_kv * head_dim, 1, ctx)
+        value = torch.randn(1, n_kv * head_dim, 1, ctx)
+        mask = torch.zeros(1, ctx, 1, q_len)
+        for i in range(q_len):
+            mask[0, ctx - q_len + i + 1 :, 0, i] = -40000.0
+
+        blocked = BlockedSDPA(head_dim=head_dim, block_size=block)
+        got = _flash_sdpa_from_flat(query, key, value, mask, head_dim, blocked._scale_factor)
+        expected = blocked(query, key, value, mask)
+        assert_close(got, expected, atol=1e-5)
