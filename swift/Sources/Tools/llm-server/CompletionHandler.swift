@@ -57,6 +57,15 @@ func handleCompletionsFromBody(body: ByteBuffer, state: ServerState) async throw
     }
     do {
         return try await handleLoglikelihood(req: req, state: state)
+    } catch let error as ServerError where error.isBadRequest {
+        // The request itself is invalid (e.g. a prompt token ID outside the vocabulary): a 400, as in
+        // `chatErrorResponse`.
+        let err = ErrorResponse(
+            error: .init(message: error.localizedDescription, type: "invalid_request_error", code: error.code))
+        let data = try JSONEncoder().encode(err)
+        return Response(
+            status: .badRequest, headers: [.contentType: "application/json"],
+            body: .init(byteBuffer: ByteBuffer(data: data)))
     } catch {
         print("[SERVER] Completions error: \(error)")
         let err = ErrorResponse(error: .init(message: "\(error)", type: "server_error", code: nil))

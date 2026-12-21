@@ -5,6 +5,7 @@
 
 import CoreAILMCommon
 import Foundation
+import Hummingbird
 import TestUtilities
 import Testing
 import Tokenizers
@@ -38,5 +39,14 @@ struct CompletionTokenIdTests {
         }
         #expect(error?.isBadRequest == true)
         #expect(error?.localizedDescription.contains("out of range (vocab size 300)") == true)
+    }
+
+    @Test(
+        "The completions handler answers an out-of-range token ID with a 400",
+        arguments: ["[1, 300]", "[-1, 2]", "[[1, 2], [5, 1000000]]"])
+    func outOfRangeTokenIdIsBadRequestOverHTTP(prompt: String) async throws {
+        let body = ByteBuffer(string: #"{"model": "m", "prompt": \#(prompt), "echo": true}"#)
+        let response = try await handleCompletionsFromBody(body: body, state: try await makeState())
+        #expect(response.status == .badRequest)
     }
 }

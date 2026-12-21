@@ -418,6 +418,7 @@ let package = Package(
                 "CoreAILanguageModels",
                 "CoreAILMCommon",
                 "TestUtilities",
+                .product(name: "Hummingbird", package: "hummingbird"),
                 .product(name: "Transformers", package: "swift-transformers"),
             ],
             path: "swift/Tests/LLMServerTests"
