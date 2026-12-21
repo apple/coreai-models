@@ -12,18 +12,18 @@ import Foundation
 /// or its most probable label when none is.
 public struct DecisionTask: Sendable, Equatable, Hashable {
     /// The task name; it is part of the prompt the model reads.
-    public var name: String
+    public private(set) var name: String
     /// The labels, in the order their probabilities are returned.
-    public var labels: [String]
-    public var multiLabel: Bool
+    public private(set) var labels: [String]
+    public private(set) var multiLabel: Bool
     /// An optional question; the prompt becomes `"<name>: <prompt>"`.
-    public var prompt: String?
+    public private(set) var prompt: String?
     /// Optional label descriptions, written in label order.
-    public var descriptions: [String: String]
+    public private(set) var descriptions: [String: String]
     /// The selection threshold of a multi-label task; `nil` uses the bundle's default.
-    public var threshold: Double?
+    public private(set) var threshold: Double?
 
-    /// - Throws: `DecisionError.invalidTask` for no labels, a repeated label, a description of a
+    /// - Throws: `DecisionError.invalidTask` for fewer than two labels, a repeated label, a description of a
     ///   label the task does not have, a threshold on a single-label task, or a threshold outside
     ///   [0, 1].
     public init(
@@ -34,7 +34,8 @@ public struct DecisionTask: Sendable, Equatable, Hashable {
         descriptions: [String: String] = [:],
         threshold: Double? = nil
     ) throws {
-        guard !labels.isEmpty else { throw DecisionError.invalidTask("task '\(name)' has no labels") }
+        // One label has a fixed answer: softmax gives it 1, and a multi-label task selects it anyway.
+        guard labels.count >= 2 else { throw DecisionError.invalidTask("task '\(name)' needs at least two labels") }
         guard Set(labels).count == labels.count else {
             throw DecisionError.invalidTask("task '\(name)' repeats a label")
         }

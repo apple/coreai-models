@@ -13,7 +13,7 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
         commandName: "decision-runner",
         abstract: "Run a decision bundle (GLiNER2.5-Decide) on a text and print each task's label probabilities.",
         discussion: """
-            --tasks is a JSON array of tasks (or @path to a file holding one):
+            --tasks (or --tasks-file) is a JSON array of tasks:
               [{"name": "sentiment", "labels": ["positive", "negative", "neutral"]},
                {"name": "topics", "labels": ["billing", "shipping"], "multi_label": true,
                 "threshold": 0.4, "prompt": "Which topics does the message raise?",
@@ -25,11 +25,17 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
     @Option(name: .long, help: "Path to the decision bundle directory.")
     var bundle: String
 
-    @Option(name: .long, help: "The text to classify (or @path to a file holding it).")
-    var text: String
+    @Option(name: .long, help: "The text to classify.")
+    var text: String?
 
-    @Option(name: .long, help: "The tasks as JSON (or @path to a file holding them).")
-    var tasks: String
+    @Option(name: .long, help: "A file holding the text to classify, instead of --text.")
+    var textFile: String?
+
+    @Option(name: .long, help: "The tasks as JSON.")
+    var tasks: String?
+
+    @Option(name: .long, help: "A file holding the tasks as JSON, instead of --tasks.")
+    var tasksFile: String?
 
     @Option(name: .long, help: "Compute unit, one of the bundle's. Defaults to the bundle's first.")
     var computeUnit: DecisionComputeUnit?
@@ -38,8 +44,9 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
     var repeats: Int = 0
 
     func run() async throws {
-        let text = try Self.read(self.text)
-        let tasks = try JSONDecoder().decode([DecisionTask].self, from: Data(Self.read(self.tasks).utf8))
+        let text = try Self.value(self.text, file: textFile, name: "text")
+        let tasks = try JSONDecoder().decode(
+            [DecisionTask].self, from: Data(Self.value(self.tasks, file: tasksFile, name: "tasks").utf8))
         let url = URL(fileURLWithPath: (bundle as NSString).expandingTildeInPath, isDirectory: true)
         let loadStart = ContinuousClock.now
         let model = try await CoreAIDecisionModel(resourcesAt: url, computeUnit: computeUnit)
@@ -71,11 +78,15 @@ struct DecisionRunnerCLI: AsyncParsableCommand {
         Self.log(String(format: "median of %d: %.2f ms", repeats, times[times.count / 2]))
     }
 
-    /// `value`, or the contents of the file it names when it starts with `@`.
-    static func read(_ value: String) throws -> String {
-        guard value.hasPrefix("@") else { return value }
-        let path = (String(value.dropFirst()) as NSString).expandingTildeInPath
-        return try String(contentsOfFile: path, encoding: .utf8)
+    /// `value`, or the contents of `file`; exactly one of the two must be given.
+    static func value(_ value: String?, file: String?, name: String) throws -> String {
+        switch (value, file) {
+        case (let value?, nil): return value
+        case (nil, let file?):
+            return try String(contentsOfFile: (file as NSString).expandingTildeInPath, encoding: .utf8)
+        case (nil, nil): throw ValidationError("pass --\(name) or --\(name)-file")
+        case (_?, _?): throw ValidationError("pass --\(name) or --\(name)-file, not both")
+        }
     }
 
     /// Writes a line to standard error, keeping standard output to the JSON result.

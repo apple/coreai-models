@@ -180,15 +180,18 @@ struct ContractTests {
 struct TaskTests {
     @Test func rejectsMalformedTasks() {
         #expect(throws: DecisionError.self) { try DecisionTask(name: "t", labels: []) }
+        #expect(throws: DecisionError.self, "one label has a fixed answer") {
+            try DecisionTask(name: "t", labels: ["spam"])
+        }
         #expect(throws: DecisionError.self) { try DecisionTask(name: "t", labels: ["a", "a"]) }
         #expect(throws: DecisionError.self) {
-            try DecisionTask(name: "t", labels: ["a"], multiLabel: true, threshold: 1.2)
+            try DecisionTask(name: "t", labels: ["a", "b"], multiLabel: true, threshold: 1.2)
         }
         #expect(throws: DecisionError.self, "a threshold on a single-label task") {
-            try DecisionTask(name: "t", labels: ["a"], threshold: 0.9)
+            try DecisionTask(name: "t", labels: ["a", "b"], threshold: 0.9)
         }
         #expect(throws: DecisionError.self, "a description of an unknown label") {
-            try DecisionTask(name: "t", labels: ["spam"], descriptions: ["Spam": "unwanted mail"])
+            try DecisionTask(name: "t", labels: ["spam", "ham"], descriptions: ["Spam": "unwanted mail"])
         }
     }
 
@@ -252,8 +255,10 @@ struct EncodingTests {
                 "(", "[P]", "topic: What is it about? [DESCRIPTION] b: the b one", "(", "[L]", "a", "[L]", "b", ")",
                 ")",
             ])
-        #expect(e.pieces(try DecisionTask(name: "t", labels: ["x"])) == ["(", "[P]", "t", "(", "[L]", "x", ")", ")"])
-        #expect(e.pieces(try DecisionTask(name: "t", labels: ["x"], prompt: ""))[2] == "t", "empty question")
+        #expect(
+            e.pieces(try DecisionTask(name: "t", labels: ["x", "y"]))
+                == ["(", "[P]", "t", "(", "[L]", "x", "[L]", "y", ")", ")"])
+        #expect(e.pieces(try DecisionTask(name: "t", labels: ["x", "y"], prompt: ""))[2] == "t", "empty question")
     }
 
     @Test(arguments: [
@@ -262,20 +267,27 @@ struct EncodingTests {
         ("Mail a.b@c.io or see https://x.y/z?q=1.", ["mail", "a.b@c.io", "or", "see", "https://x.y/z?q=1."]),
         ("well-known @user_1 café", ["well-known", "@user_1", "café", "."]),
         ("ΟΔΟΣ", ["οδος", "."]),
+        // Python's `re` reads `\w` as letters, numbers of any kind and `_`, and `\s` with U+001C-U+001F.
+        ("CO₂ in m² at 10³", ["co₂", "in", "m²", "at", "10³", "."]),
+        ("CO₂ m² H₂O a‿b", ["co₂", "m²", "h₂o", "a", "‿", "b", "."]),
+        ("x\u{1C}y z", ["x", "y", "z", "."]),
     ])
     func textWords(_ text: String, _ words: [String]) throws {
         #expect(try encoder().words(text) == words)
     }
 
     @Test func layout() throws {
-        let tasks = [try DecisionTask(name: "t", labels: ["x", "y"]), try DecisionTask(name: "u", labels: ["z"])]
+        let tasks = [
+            try DecisionTask(name: "t", labels: ["x", "y"]), try DecisionTask(name: "u", labels: ["z", "v"]),
+        ]
         let request = try encoder(wordTokenizer).encode(text: "one two", tasks: tasks)
-        // ( [P] t ( [L] x [L] y ) ) [SEP_STRUCT] ( [P] u ( [L] z ) ) [SEP_TEXT] one two .
+        // ( [P] t ( [L] x [L] y ) ) [SEP_STRUCT] ( [P] u ( [L] z [L] v ) ) [SEP_TEXT] one two .
         #expect(
             request.inputIds == [
-                7, 128003, 7, 7, 128007, 7, 128007, 7, 7, 7, 128001, 7, 128003, 7, 7, 128007, 7, 7, 7, 128002, 7, 7, 7,
+                7, 128003, 7, 7, 128007, 7, 128007, 7, 7, 7, 128001,
+                7, 128003, 7, 7, 128007, 7, 128007, 7, 7, 7, 128002, 7, 7, 7,
             ])
-        #expect(request.labelPositions == [4, 6, 15])
+        #expect(request.labelPositions == [4, 6, 15, 17])
         #expect(request.droppedWords == 0)
     }
 
@@ -285,8 +297,36 @@ struct EncodingTests {
         #expect(e.ids("[L]") == [128007])
     }
 
+    @Test func addedTokensAreWrittenById() throws {
+        let added = AddedTokens(ids: ["[MASK]": 128000, "[L]": 5], unmatched: ["[UNK]"])
+        let e = try RequestEncoder(block: block(), addedTokens: added, tokenize: characterTokenizer)
+        #expect(e.ids("a[MASK]b") == [97, 128000, 98])
+        #expect(e.ids("[L]") == [128007], "a marker's id is the block's")
+        #expect(throws: DecisionError.self, "a normalized added token in a task") {
+            try e.encode(text: "x", tasks: [try DecisionTask(name: "t", labels: ["[UNK] one", "two"])])
+        }
+    }
+
+    @Test func pythonClassesRewriteOnlyTheShorthandClasses() {
+        #expect(RequestEncoder.pythonClasses(#"\w+"#) == #"[\p{L}\p{N}_]+"#)
+        #expect(RequestEncoder.pythonClasses(#"[^\s]"#) == #"[^[\s\x{1c}-\x{1f}]]"#)
+        #expect(RequestEncoder.pythonClasses(#"\S|\W|\.\p{M}\\"#) == #"[^\s\x{1c}-\x{1f}]|[^\p{L}\p{N}_]|\.\p{M}\\"#)
+    }
+
+    @Test func refusesAddedTokensThatStripWhitespace() throws {
+        #expect(throws: DecisionError.self) {
+            try DecisionTokenizer.addedTokens(["added_tokens": [["content": "[X]", "id": 9, "lstrip": true]]])
+        }
+        let tokens = try DecisionTokenizer.addedTokens([
+            "added_tokens": [
+                ["content": "[X]", "id": 9, "lstrip": false], ["content": "[U]", "id": 3, "normalized": true],
+            ]
+        ])
+        #expect(tokens == AddedTokens(ids: ["[X]": 9], unmatched: ["[U]"]))
+    }
+
     @Test func dropsTrailingWordsToFit() throws {
-        let task = try DecisionTask(name: "t", labels: ["x"])
+        let task = try DecisionTask(name: "t", labels: ["x", "y"])
         let e = try encoder(wordTokenizer)
         let header = try e.encode(text: "", tasks: [task]).inputIds.count - 1  // without the "."
         let words = (0..<600).map { "w\($0)" }.joined(separator: " ")
@@ -296,7 +336,7 @@ struct EncodingTests {
     }
 
     @Test func droppedWordsLeaveOutTheAppendedPeriod() throws {
-        let task = try DecisionTask(name: "t", labels: ["x"])
+        let task = try DecisionTask(name: "t", labels: ["x", "y"])
         let e = try encoder(wordTokenizer)
         let header = try e.encode(text: "", tasks: [task]).inputIds.count - 1
         let fits = (0..<(512 - header)).map { "w\($0)" }.joined(separator: " ")
@@ -310,7 +350,7 @@ struct EncodingTests {
         #expect(throws: DecisionError.self) { try e.encode(text: "x", tasks: []) }
         let many = try DecisionTask(name: "t", labels: (0..<65).map { "l\($0)" })
         #expect(throws: DecisionError.self) { try e.encode(text: "x", tasks: [many]) }
-        let long = try DecisionTask(name: Array(repeating: "w", count: 600).joined(separator: " "), labels: ["x"])
+        let long = try DecisionTask(name: Array(repeating: "w", count: 600).joined(separator: " "), labels: ["x", "y"])
         #expect(throws: DecisionError.self) { try e.encode(text: "x", tasks: [long]) }
     }
 }
@@ -397,7 +437,7 @@ struct ModelTests {
         let model = try CoreAIDecisionModel(
             name: "m", block: block(), computeUnit: .gpu, program: program, tokenize: wordTokenizer)
         let text = (0..<200).map { "w\($0)" }.joined(separator: " ")
-        _ = try await model.classify(text, tasks: [try DecisionTask(name: "t", labels: ["x"])])
+        _ = try await model.classify(text, tasks: [try DecisionTask(name: "t", labels: ["x", "y"])])
         #expect(await program.calls.first?.function == "len256")
     }
 }

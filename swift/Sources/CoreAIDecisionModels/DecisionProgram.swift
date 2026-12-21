@@ -31,7 +31,11 @@ actor CoreAIDecisionProgram: DecisionProgram {
     init(url: URL, unit: DecisionComputeUnit) async throws {
         self.url = url
         self.unit = unit
-        let kind: ComputeUnitKind = unit == .gpu ? .gpu : .neuralEngine
+        let kind: ComputeUnitKind
+        switch unit {
+        case .gpu: kind = .gpu
+        case .neuralEngine: kind = .neuralEngine
+        }
         do {
             model = try await AIModel(contentsOf: url, options: SpecializationOptions(preferredComputeUnitKind: kind))
         } catch {

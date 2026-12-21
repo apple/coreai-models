@@ -22,18 +22,28 @@ struct RequestEncoder: Sendable {
     let tokenize: Tokenize
     private let wordPattern: NSRegularExpression
     private let markerPattern: NSRegularExpression
-    private let markerIds: [String: Int]
+    /// Text written by id, not tokenized: the tokenizer's added tokens and the markers (whose
+    /// ids come from the block).
+    private let tokenIds: [String: Int]
+    /// Added tokens a task's pieces may not hold (``AddedTokens/unmatched``).
+    private let unmatched: Set<String>
 
-    init(block: DecisionBlock, tokenize: @escaping Tokenize) throws {
+    /// - Parameter addedTokens: the tokenizer's added tokens, content to id; each is written by id
+    ///   wherever it appears in a piece, as the Hugging Face tokenizer does.
+    init(block: DecisionBlock, addedTokens: AddedTokens = AddedTokens(), tokenize: @escaping Tokenize) throws {
         self.block = block
         self.tokenize = tokenize
-        wordPattern = try NSRegularExpression(pattern: block.text.wordPattern, options: [.caseInsensitive])
-        // Longest first, so a marker that is a prefix of another never splits it.
-        let texts = block.markers.values.map(\.text).sorted { $0.count > $1.count }
+        wordPattern = try NSRegularExpression(
+            pattern: Self.pythonClasses(block.text.wordPattern), options: [.caseInsensitive])
+        // `DecisionBlock` refuses empty and repeated marker texts; a marker's id is the block's.
+        var ids = addedTokens.ids.filter { !$0.key.isEmpty }
+        unmatched = addedTokens.unmatched.subtracting(block.markers.values.map(\.text))
+        for marker in block.markers.values { ids[marker.text] = marker.id }
+        tokenIds = ids
+        // Longest first, so a token that is a prefix of another never splits it.
+        let texts = ids.keys.sorted { $0.count > $1.count }
         markerPattern = try NSRegularExpression(
             pattern: texts.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|"))
-        // `DecisionBlock` refuses empty and repeated marker texts.
-        markerIds = Dictionary(uniqueKeysWithValues: block.markers.values.map { ($0.text, $0.id) })
     }
 
     /// The task's pieces (C5): `(`, `[P]`, the prompt, `(`, then `[L]` and each label, `)`, `)`.
@@ -65,7 +75,7 @@ struct RequestEncoder: Sendable {
         }
     }
 
-    /// A piece's ids: marker text takes its marker id and is never tokenized.
+    /// A piece's ids: a marker or added token takes its id and is never tokenized.
     func ids(_ piece: String) -> [Int] {
         let ns = piece as NSString
         var out: [Int] = []
@@ -74,7 +84,7 @@ struct RequestEncoder: Sendable {
             if match.range.location > last {
                 out += tokenize(ns.substring(with: NSRange(location: last, length: match.range.location - last)))
             }
-            out.append(markerIds[ns.substring(with: match.range)]!)
+            out.append(tokenIds[ns.substring(with: match.range)]!)
             last = match.range.location + match.range.length
         }
         if last < ns.length { out += tokenize(ns.substring(from: last)) }
@@ -98,6 +108,10 @@ struct RequestEncoder: Sendable {
         for (index, task) in tasks.enumerated() {
             if index > 0 { ids.append(block.markerId("sep_struct")) }
             let pieces = pieces(task)
+            if let token = unmatched.first(where: { token in pieces.contains { $0.contains(token) } }) {
+                throw DecisionError.invalidTask(
+                    "task '\(task.name)' holds '\(token)', which this runtime cannot tokenize as the reference does")
+            }
             for (p, piece) in pieces.enumerated() {
                 // The `[L]` pieces: every second piece from the fifth, before the closing `)`, `)`.
                 if p >= 4 && p < pieces.count - 2 && p % 2 == 0 { positions.append(ids.count) }
@@ -121,5 +135,30 @@ struct RequestEncoder: Sendable {
             ids += wordIds
         }
         return EncodedRequest(inputIds: ids, labelPositions: positions, droppedWords: dropped)
+    }
+
+    /// `pattern` with `\w`, `\W`, `\s` and `\S` written out as Python's `re` reads them, which is
+    /// how the `gliner2` package splits words: `\w` is a letter, a number of any kind (`²`, `₂`,
+    /// `½`) or `_`, and `\s` also holds U+001C-U+001F. ICU's own `\w` drops the other numbers and
+    /// adds connector punctuation (`‿`). Nested sets keep each class valid inside `[...]` too.
+    static func pythonClasses(_ pattern: String) -> String {
+        let classes: [Character: String] = [
+            "w": #"[\p{L}\p{N}_]"#, "W": #"[^\p{L}\p{N}_]"#,
+            "s": #"[\s\x{1c}-\x{1f}]"#, "S": #"[^\s\x{1c}-\x{1f}]"#,
+        ]
+        var out = ""
+        var escaped = false
+        for character in pattern {
+            if escaped {
+                escaped = false
+                out += classes[character] ?? "\\\(character)"
+            } else if character == "\\" {
+                escaped = true
+            } else {
+                out.append(character)
+            }
+        }
+        if escaped { out += "\\" }
+        return out
     }
 }

@@ -71,8 +71,17 @@ struct RealBundleTests {
     func tokenRowsMatchTheReference(_ name: String) throws {
         guard let url = Self.url(name) else { return }
         let bundle = try DecisionBundle(at: url)
-        let tokenizer = try DecisionTokenizer.load(from: bundle.tokenizerURL)
-        let encoder = try RequestEncoder(block: bundle.block) { tokenizer.encode(text: $0, addSpecialTokens: false) }
+        let (tokenizer, addedTokens) = try DecisionTokenizer.load(from: bundle.tokenizerURL)
+        let encoder = try RequestEncoder(block: bundle.block, addedTokens: addedTokens) {
+            tokenizer.encode(text: $0, addSpecialTokens: false)
+        }
+        // Added tokens inside a piece take their ids, as the `gliner2` package's tokenizer gives them.
+        #expect(encoder.ids("fill the [MASK] slot") == [2173, 262, 128000, 4088])
+        #expect(encoder.ids("[C]x[E]") == [128004, 1204, 128005])
+        // `[UNK]` is a normalized added token, which a task may not hold.
+        #expect(throws: DecisionError.self) {
+            try encoder.encode(text: "x", tasks: [try DecisionTask(name: "is [UNK] here", labels: ["a", "b"])])
+        }
         for request in try Reference.load().requests {
             let encoded = try encoder.encode(text: request.text, tasks: request.tasks.map(\.task))
             #expect(encoded.inputIds == request.inputIds, "\(request.text.prefix(40))")

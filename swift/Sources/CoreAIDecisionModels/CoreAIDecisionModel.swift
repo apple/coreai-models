@@ -38,25 +38,25 @@ public actor CoreAIDecisionModel {
     public init(resourcesAt url: URL, computeUnit: DecisionComputeUnit? = nil) async throws {
         let bundle = try DecisionBundle(at: url)
         try bundle.bundle.validateModelAssets()
-        let tokenizer = try DecisionTokenizer.load(from: bundle.tokenizerURL)
+        let (tokenizer, addedTokens) = try DecisionTokenizer.load(from: bundle.tokenizerURL)
         let unit = try bundle.block.computeUnit(computeUnit)
         let program = try await CoreAIDecisionProgram(url: bundle.modelURL, unit: unit)
         try self.init(
             name: bundle.bundle.name, block: bundle.block, computeUnit: unit, program: program,
-            tokenize: { tokenizer.encode(text: $0, addSpecialTokens: false) })
+            addedTokens: addedTokens, tokenize: { tokenizer.encode(text: $0, addSpecialTokens: false) })
     }
 
     /// A model over `block` with logits from `program` and token ids from `tokenize`.
     init(
         name: String, block: DecisionBlock, computeUnit: DecisionComputeUnit, program: any DecisionProgram,
-        tokenize: @escaping RequestEncoder.Tokenize
+        addedTokens: AddedTokens = AddedTokens(), tokenize: @escaping RequestEncoder.Tokenize
     ) throws {
         self.name = name
         self.computeUnit = computeUnit
         self.maxTokens = block.maxTokens
         self.maxLabels = block.maxLabels
         self.block = block
-        self.encoder = try RequestEncoder(block: block, tokenize: tokenize)
+        self.encoder = try RequestEncoder(block: block, addedTokens: addedTokens, tokenize: tokenize)
         self.program = program
     }
 

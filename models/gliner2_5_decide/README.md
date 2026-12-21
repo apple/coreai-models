@@ -69,7 +69,7 @@ swift run -c release decision-runner --bundle exports/gliner2.5-decide \
             {"name": "topics", "labels": ["billing", "outage", "shipping"], "multi_label": true}]'
 ```
 
-`--tasks` is a JSON array (or `@file`); a task has a `name` and `labels`, and optionally
+`--tasks` is a JSON array (`--tasks-file` reads it from a file, and `--text-file` the text); a task has a `name` and `labels`, and optionally
 `multi_label`, `threshold`, a `prompt` question and `descriptions` (label -> description).
 `--compute-unit` (`gpu` or `neural_engine`) overrides the bundle's compute unit, and `--repeats N`
 times the request.

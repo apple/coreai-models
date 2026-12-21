@@ -9,7 +9,7 @@ import Foundation
 public enum DecisionError: Error, Equatable, CustomStringConvertible, LocalizedError {
     /// The `decision` block of `metadata.json` breaks the bundle contract (C2, C6).
     case invalidMetadata(String)
-    /// A task is malformed: no labels, a repeated label, a description of an unknown label, or a
+    /// A task is malformed: fewer than two labels, a repeated label, a description of an unknown label, or a
     /// threshold on a single-label task or outside [0, 1].
     case invalidTask(String)
     /// The request cannot run on the bundle: no tasks, too many labels, or tasks too long.
