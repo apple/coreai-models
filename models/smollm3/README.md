@@ -57,4 +57,3 @@ Perplexity score on the [`WikiText-2`](https://huggingface.co/datasets/EleutherA
 \* BPW includes the Embedding which is kept in FP16.
 
 [smollm3-mixed]: smollm3_mixed_4bit_8bit.yaml
-
