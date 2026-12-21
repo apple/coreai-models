@@ -61,6 +61,17 @@ struct ToolCallDialectTests {
         #expect((out[0]["content"] as? String) == "hi")
     }
 
+    @Test("applyToolsToSystemMessage attaches to a developer message passed to the template as it is")
+    func toolsAttachToDeveloper() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "developer", "content": "hi"],
+            ["role": "user", "content": "q"],
+        ]
+        let out = applyToolsToSystemMessage(messages, toolsJSON: "[TOOLS]")
+        #expect(out.count == 2)
+        #expect((out[0]["tools"] as? String) == "[TOOLS]")
+    }
+
     @Test("applyToolsToSystemMessage synthesizes a system message when none exists")
     func toolsSynthesizeSystem() {
         let messages: [[String: any Sendable]] = [["role": "user", "content": "q"]]
