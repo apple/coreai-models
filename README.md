@@ -38,10 +38,7 @@ Once installed successfully, refer to the README.md for each model or family of 
 
 - **Xcode 27.0+**
 
-For iOS, select a physical device or the generic iOS device destination in Xcode.
-The iOS Simulator SDK in Xcode 27.2 lacks the Core AI framework, so a Simulator
-build can fail with `no such module 'CoreAI'` even before inference runs
-([#49](https://github.com/apple/coreai-models/issues/49)).
+Core AI isn't available in the iOS Simulator; select a physical device or the generic iOS device destination.
 
 Core AI models are exported as standalone `.aimodel` files for integration into apps via the Core AI framework.
 
