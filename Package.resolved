@@ -1,5 +1,5 @@
 {
-  "originHash" : "274716ec6baa6cbbb10019f12b5447dc972f8b30be491022e831be0fde18a950",
+  "originHash" : "0344383e6192182d71827799b4077c8295ca9d221bc058845fda7f4097c43b15",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -150,8 +150,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/huggingface/swift-jinja.git",
       "state" : {
-        "revision" : "1e4d0dc69f7ec1277131fb3853808229c5991825",
-        "version" : "2.5.2"
+        "revision" : "6221a38fbf4719ef1b5cfe406eedf38d035edfde",
+        "version" : "3.4.0"
       }
     },
     {
