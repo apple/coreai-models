@@ -55,6 +55,10 @@ let package = Package(
             name: "CoreAIEmbeddings",
             targets: ["CoreAIEmbeddings"]
         ),
+        .library(
+            name: "CoreAIDecisionModels",
+            targets: ["CoreAIDecisionModels"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.2.0"),
@@ -110,6 +114,19 @@ let package = Package(
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ],
             path: "swift/Sources/CoreAIEmbeddings",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        // Decision models
+        .target(
+            name: "CoreAIDecisionModels",
+            dependencies: [
+                "CoreAIShared",
+                .product(name: "Hub", package: "swift-transformers"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "swift/Sources/CoreAIDecisionModels",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -255,6 +272,17 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "swift/Sources/Tools/object-detector",
+            swiftSettings: [
+                .enableUpcomingFeature("MemberImportVisibility")
+            ]
+        ),
+        .executableTarget(
+            name: "decision-runner",
+            dependencies: [
+                "CoreAIDecisionModels",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "swift/Sources/Tools/decision-runner",
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")
             ]
@@ -442,6 +470,17 @@ let package = Package(
             path: "swift/Tests/EmbeddingsTests",
             resources: [
                 .copy("Resources/Bundles")
+            ]
+        ),
+        .testTarget(
+            name: "DecisionModelTests",
+            dependencies: [
+                "CoreAIDecisionModels",
+                "CoreAIShared",
+            ],
+            path: "swift/Tests/DecisionModelTests",
+            resources: [
+                .copy("Resources/gliner2_5_decide_reference.json")
             ]
         ),
         .testTarget(

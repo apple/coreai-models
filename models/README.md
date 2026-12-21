@@ -304,8 +304,9 @@ uv run coreai.decision.export gliner2.5-decide --platform iOS               # fl
 The export writes a bundle directory `exports/<name>/`, or `exports/<name>-ios/` for iOS, with
 `model.aimodel` (one function per token length), `tokenizer/` and `metadata.json`, which says how
 a host writes the tasks and the text as tokens and turns the logits into per-label probabilities
-([contract](../python/src/coreai_models/decision/contract.py)). Details are in the
-[GLiNER2.5-Decide](gliner2_5_decide) model card.
+([contract](../python/src/coreai_models/decision/contract.py)). In Swift,
+`CoreAIDecisionModels` runs the bundle and `decision-runner` runs it from the command line.
+Details are in the [GLiNER2.5-Decide](gliner2_5_decide) model card.
 
 ### Standalone Export Scripts
 

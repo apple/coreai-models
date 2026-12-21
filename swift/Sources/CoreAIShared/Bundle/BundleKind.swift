@@ -23,4 +23,6 @@ public enum BundleKind: String, Codable, Sendable, CaseIterable {
     case speechRecognizer = "speech_recognizer"
     /// Embedding models (CLIP, CLAP, EmbeddingGemma 2): one vector per input.
     case embedding
+    /// Decision models (GLiNER2.5-Decide): a text and named tasks in, a probability per label out.
+    case decision
 }
