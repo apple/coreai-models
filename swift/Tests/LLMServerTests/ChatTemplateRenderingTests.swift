@@ -86,6 +86,7 @@ struct ChatTemplateRenderingTests {
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = tokenizeMessages(
             request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
-        #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=false")
+        // swift-jinja 3 prints a boolean as Python Jinja does.
+        #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=False")
     }
 }
