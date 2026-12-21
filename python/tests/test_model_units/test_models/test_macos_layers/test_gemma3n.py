@@ -268,14 +268,15 @@ class TestGemma3nForCausalLM:
         config = _make_gemma3n_config(num_hidden_layers=10, num_kv_shared_layers=2)
         model = Gemma3nForCausalLM(config, model_device="cpu")
 
-        state = model.new_eager_state(dtype=torch.float32, device="cpu", max_seq_len=16)
+        state = model.new_eager_state(dtype=torch.float32, device="meta", max_seq_len=16)
         assert len(state.tensors) == 2
         assert state.offset == 0
         expected_shape = (8, 1, config.num_key_value_heads, 16, config.head_dim)
         assert state.tensors[0].shape == expected_shape
         assert state.tensors[1].shape == expected_shape
         assert state.tensors[0].dtype == torch.float32
-        assert state.tensors[0].device == torch.device("cpu")
+        assert state.tensors[0].device == torch.device("meta")
+        assert state.tensors[1].device == torch.device("meta")
 
         default_state = model.new_eager_state(dtype=torch.float16, device="cpu")
         assert default_state.tensors[0].shape == (
@@ -286,6 +287,24 @@ class TestGemma3nForCausalLM:
             config.head_dim,
         )
         assert default_state.tensors[0].dtype == torch.float16
+
+        # Unshared config (num_kv_shared_layers=0) allocates one slot per layer.
+        unshared_cfg = _make_gemma3n_config(num_hidden_layers=5, num_kv_shared_layers=0)
+        unshared = Gemma3nForCausalLM(unshared_cfg, model_device="cpu")
+        unshared_state = unshared.new_eager_state(dtype=torch.float32, device="meta", max_seq_len=8)
+        assert unshared_state.tensors[0].shape[0] == 5
+
+        # Truncated config (num_hidden_layers <= num_kv_shared_layers, e.g. --num-layers 5 on E2B).
+        full_e2b = _make_gemma3n_config(num_hidden_layers=30, num_kv_shared_layers=10)
+        trunc_cfg = Gemma3nForCausalLM._get_reauthored_config(full_e2b, num_layers=5)
+        trunc = Gemma3nForCausalLM(trunc_cfg, model_device="cpu").eval()
+        k_cls, _ = Gemma3nForCausalLM.create_cache_tensors(trunc_cfg, seq_len=8)
+        assert k_cls.shape[0] == 5
+        trunc_state = trunc.new_eager_state(dtype=torch.float32, device="cpu", max_seq_len=8)
+        assert trunc_state.tensors[0].shape[0] == trunc.model.num_cache_slots == 5
+        with torch.no_grad():
+            logits = trunc.eager_step(torch.tensor([[1, 2, 3]], dtype=torch.int32), trunc_state)
+        assert logits.shape == (1, 3, trunc_cfg.vocab_size)
 
     def test_eager_step_matches_hf_prefill_and_decode(self):
         sparsity = [0.95, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]

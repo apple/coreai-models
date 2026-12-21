@@ -608,7 +608,11 @@ class Gemma3nForCausalLM(BaseForCausalLM):
         head_dim = config.head_dim
 
         first_kv_shared = config.num_hidden_layers - config.num_kv_shared_layers
-        n_slots = first_kv_shared if config.num_kv_shared_layers > 0 else config.num_hidden_layers
+        n_slots = (
+            first_kv_shared
+            if 0 < first_kv_shared < config.num_hidden_layers
+            else config.num_hidden_layers
+        )
 
         k_cache = torch.zeros(n_slots, 1, n_kv_heads, max_seq_len, head_dim, dtype=dtype)
         v_cache = torch.zeros(n_slots, 1, n_kv_heads, max_seq_len, head_dim, dtype=dtype)
@@ -618,11 +622,17 @@ class Gemma3nForCausalLM(BaseForCausalLM):
     def new_eager_state(
         self, *, dtype: torch.dtype, device: torch.device | str, max_seq_len: int | None = None
     ) -> EagerState:
-        """Compact KV caches for one sequence of at most ``max_seq_len`` tokens."""
+        """Compact KV caches for up to ``max_seq_len`` tokens (default: context)."""
+        seq_len = self.config.max_position_embeddings if max_seq_len is None else max_seq_len
+        shape = (
+            self.model.num_cache_slots,
+            1,
+            self.config.num_key_value_heads,
+            seq_len,
+            self.config.head_dim,
+        )
         with torch.device(device):
-            return EagerState(
-                self.create_cache_tensors(self.config, dtype=dtype, seq_len=max_seq_len)
-            )
+            return EagerState((torch.zeros(shape, dtype=dtype), torch.zeros(shape, dtype=dtype)))
 
     @BaseForCausalLM.cast_logits_bfloat16_to_float16
     def forward(
