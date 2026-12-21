@@ -9,7 +9,6 @@ import Synchronization
 import Tokenizers
 
 private let defaultMaxConstrainedTokens = 512
-private let maxConsecutiveDecodeFailures = 10
 
 private final class SingleUseFlag: Sendable {
     private let value = Atomic<Bool>(false)
@@ -171,7 +170,7 @@ extension PipelinedConstrainedSequence {
         /// The engine's stream, for why it ended when it ends without an error.
         private var engineStream: InferenceTokenSequence?
         private var generatedTokens: [Int32] = []
-        private var previousDecodedText: String = ""
+        private var textDecoder: StreamingTextDecoder
         private var recentTokens: [Int32] = []
         private var finished: Bool = false
         private let outcome: StopReasonStore
@@ -197,6 +196,7 @@ extension PipelinedConstrainedSequence {
             self.inputTokens = inputTokens
             self.maxTokens = maxTokens
             self.tokenizer = tokenizer
+            self.textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
             self.engine = engine
             self.samplingConfiguration = samplingConfiguration
             self.stopSequences = stopSequences
@@ -218,25 +218,22 @@ extension PipelinedConstrainedSequence {
             }
 
             do {
-                var consecutiveDecodeFailures = 0
                 while true {
                     try Task.checkCancellation()
 
                     // Safe to copy: AsyncThrowingStream.AsyncIterator is a class-backed
                     // reference type, so the copy shares the underlying stream state.
                     guard var iterator = self.innerIterator else {
-                        finished = true
-                        return nil
+                        return finish()
                     }
 
                     guard let tokenId = try await iterator.next() else {
-                        finished = true
                         self.innerIterator = nil
                         // The engine says when it was cancelled. Otherwise it stopped at the limit, or once
                         // the grammar accepted the end of sequence.
                         outcome.setIfUnset(
                             engineStream?.stopReason ?? (generatedTokens.count >= maxTokens ? .maxTokens : .eos))
-                        return nil
+                        return finish()
                     }
                     self.innerIterator = iterator
                     tokenCount.set(generatedTokens.count + 1)
@@ -248,34 +245,13 @@ extension PipelinedConstrainedSequence {
                         recentTokens.removeFirst()
                     }
                     if let matched = stopSequences.matchedSequence(recentTokens: recentTokens) {
-                        finished = true
                         self.innerIterator = nil
                         outcome.setIfUnset(.stopSequence(tokenizer.decode(tokens: matched.map(Int.init))))
-                        return nil
+                        return finish()
                     }
 
-                    // Decode text incrementally
                     generatedTokens.append(tokenId)
-                    let fullDecode = tokenizer.decode(tokens: generatedTokens.map { Int($0) })
-                    // Compare Unicode scalars: a Character-wise prefix re-emits the grapheme a token extends.
-                    let fullScalars = fullDecode.unicodeScalars
-                    let common = zip(fullScalars, previousDecodedText.unicodeScalars).prefix(while: { $0 == $1 }).count
-                    let delta = String(String.UnicodeScalarView(fullScalars.dropFirst(common)))
-
-                    if delta.unicodeScalars.contains(where: { $0 == "\u{FFFD}" }) {
-                        consecutiveDecodeFailures += 1
-                        if consecutiveDecodeFailures >= maxConsecutiveDecodeFailures {
-                            throw InferenceRuntimeError.invalidState(
-                                "Decoding produced \(maxConsecutiveDecodeFailures) consecutive "
-                                    + "incomplete codepoints — generation stream is likely corrupted")
-                        }
-                        continue
-                    }
-                    consecutiveDecodeFailures = 0
-
-                    previousDecodedText = fullDecode
-
-                    if !delta.isEmpty {
+                    if let delta = textDecoder.append(tokenId), !delta.isEmpty {
                         return GenerationResult(text: delta, tokenId: tokenId, rawLogits: nil)
                     }
                 }
@@ -285,6 +261,14 @@ extension PipelinedConstrainedSequence {
                 outcome.setIfUnset(.error)
                 throw error
             }
+        }
+
+        /// Ends the stream. Returns the text the decoder still holds because it ended in U+FFFD, if
+        /// there is any; the next call returns nil.
+        private func finish() -> GenerationResult? {
+            finished = true
+            let held = textDecoder.flush()
+            return held.isEmpty ? nil : GenerationResult(text: held, tokenId: 0, rawLogits: nil)
         }
     }
 }
