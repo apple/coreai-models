@@ -35,6 +35,10 @@ The graph contract, beyond the shared iOS one:
   bucket's cache separately.
 * Compression is k-means palettization driven by a coreai-opt YAML, one per checkpoint
   (``IOS_COMPRESSION_CONFIGS``).
+* ``--host-rope`` swaps ``position_ids`` for ``rope_cos``/``rope_sin`` ``(1, q, rotary_dim)``
+  inputs the runner builds from a (time, height, width) position per token (multimodal RoPE),
+  and records the table parameters as ``language.overrides.mrope``. By default RoPE is gathered
+  in the graph from ``position_ids``, which can express one position per token only.
 
 Developer overrides (comma-separated flags): ``--dev-extend-qlens`` / ``--dev-prompt-qlens``
 (per-family query lengths), ``--dev-ladder-only`` (restrict the context buckets). See
@@ -73,6 +77,8 @@ from coreai_models._constants import (
     LOAD_EMBEDDINGS_FUNCTION_NAME,
     POSITION_IDS_INPUT_NAME,
     PROMPT_OPT_FUNCTION_NAME,
+    ROPE_COS_INPUT_NAME,
+    ROPE_SIN_INPUT_NAME,
     TOKEN_IDS_INPUT_NAME,
     TRANSFORMER_INPUT_NAME,
     VALUE_CACHE_INPUT_NAME,
@@ -94,6 +100,8 @@ from coreai_models.models.ios.qwen3_5 import (
     RECURRENT_STATE_INPUT_NAME,
     SSM_UPDATE_FLAG_INPUT_NAME,
     Qwen3_5ForCausalLMForiOS,
+    Qwen3_5HostRoPEForCausalLMForiOS,
+    mrope_config,
 )
 from coreai_models.primitives.ios.sdpa import BlockedSDPA
 from coreai_models.primitives.ios.ssm_cache import MAX_QUERY_LEN
@@ -168,13 +176,26 @@ def _is_missing_file_error(exc: OSError) -> bool:
     return isinstance(exc, FileNotFoundError) or "does not appear to have a file named" in str(exc)
 
 
-def _ios_metadata_extras() -> dict[str, Any]:
+def _model_class(host_rope: bool) -> type[Qwen3_5ForCausalLMForiOS]:
+    """The model class whose graph contract the export follows (``--host-rope`` or not)."""
+    return Qwen3_5HostRoPEForCausalLMForiOS if host_rope else Qwen3_5ForCausalLMForiOS
+
+
+def _ios_metadata_extras(config: Any = None, host_rope: bool = False) -> dict[str, Any]:
     """Extra ``language`` metadata keys the iOS runner needs.
 
-    ``states`` is read through the model class's export contract, so the pin the runner sees
-    cannot drift from the states the graph declares.
+    * ``states`` is read through the model class's export contract, so the pin the runner
+      sees cannot drift from the states the graph declares.
+    * ``overrides.mrope`` (``--host-rope`` only) -- the graph takes ``rope_cos``/``rope_sin``
+      instead of ``position_ids``, so the runner needs the rotary dim, the RoPE base and the
+      section layout to build the rows from each token's (time, height, width) position.
     """
-    return {"states": Qwen3_5ForCausalLMForiOS.export_state_classification()}
+    extras: dict[str, Any] = {"states": _model_class(host_rope).export_state_classification()}
+    if host_rope:
+        if config is None:
+            raise ValueError("--host-rope metadata needs the text config")
+        extras["overrides"] = {"mrope": mrope_config(config)}
+    return extras
 
 
 def _patch_language_metadata(
@@ -355,10 +376,21 @@ def _forward_inputs(
 ) -> dict[str, torch.Tensor]:
     """Reference inputs for one ``(ctx, query_len)`` program, in ``forward`` order.
 
-    Order must match ``Qwen3_5Extend.forward``; the converter binds names positionally.
+    Order must match ``Qwen3_5Extend.forward`` (``Qwen3_5HostRoPEExtend.forward`` for
+    ``--host-rope``); the converter binds names positionally.
     """
     cls = Qwen3_5ForCausalLMForiOS
     dims = cls._deltanet_dims(config)
+    if isinstance(model, Qwen3_5HostRoPEForCausalLMForiOS):
+        # Zero rows are fine for tracing: the values never change the graph.
+        rope_shape = (1, query_len, mrope_config(config)["rotary_dim"])
+        rope: dict[str, torch.Tensor] = {
+            ROPE_COS_INPUT_NAME: torch.zeros(rope_shape, dtype=torch.float16),
+            ROPE_SIN_INPUT_NAME: torch.zeros(rope_shape, dtype=torch.float16),
+        }
+    else:
+        # uint16 caps the supported context at 65535; see IOS_MAX_CONTEXT_LENGTH.
+        rope = {POSITION_IDS_INPUT_NAME: torch.arange(query_len).to(torch.uint16).unsqueeze(0)}
 
     embedding_table = model.load_embeddings.embedding_table
     input_ids = torch.randint(1, config.vocab_size, (1, query_len), dtype=torch.int32)
@@ -372,8 +404,7 @@ def _forward_inputs(
 
     return {
         TRANSFORMER_INPUT_NAME: transformer_input,
-        # uint16 caps the supported context at 65535; see IOS_MAX_CONTEXT_LENGTH.
-        POSITION_IDS_INPUT_NAME: torch.arange(query_len).to(torch.uint16).unsqueeze(0),
+        **rope,
         IN_STEP_INPUT_NAME: in_step,
         CAUSAL_MASK_INPUT_NAME: torch.zeros(1, ctx, 1, query_len, dtype=torch.float16),
         SSM_UPDATE_FLAG_INPUT_NAME: torch.ones(1, query_len, dtype=torch.float16),
@@ -485,6 +516,7 @@ async def _convert_ladder_to_coreai(
     gather_program: torch.export.ExportedProgram,
     load_program: torch.export.ExportedProgram,
     include_debug_info: bool = DEFAULT_INCLUDE_DEBUG_INFO,
+    model_cls: type[Qwen3_5ForCausalLMForiOS] = Qwen3_5ForCausalLMForiOS,
 ) -> AIProgram:
     """Convert the ladder to a single multi-function ``AIProgram``.
 
@@ -501,9 +533,9 @@ async def _convert_ladder_to_coreai(
     # cannot drift apart. Each name hook is keyed by graph; the ladder registers every
     # bucket's pair of entrypoints against the single EXTEND entry, since all rungs share one
     # signature and differ only in shape.
-    names = Qwen3_5ForCausalLMForiOS.export_input_names()
-    states = Qwen3_5ForCausalLMForiOS.export_state_names()
-    outputs = Qwen3_5ForCausalLMForiOS.export_output_names()
+    names = model_cls.export_input_names()
+    states = model_cls.export_state_names()
+    outputs = model_cls.export_output_names()
 
     converter.add_exported_program(
         load_program,
@@ -571,6 +603,7 @@ async def _export_ladder(
         gather_program=gather_program,
         load_program=load_program,
         include_debug_info=include_debug_info,
+        model_cls=type(model),
     )
 
 
@@ -586,9 +619,11 @@ def _build_palettization_inputs(
     ctx = min(SHIPPING_CONTEXT_LADDER[0], max_context_length)
     graph_inputs = _forward_inputs(model, config, ctx, DECODE_QUERY_LEN)
     input_ids = torch.randint(1, config.vocab_size, (1, DECODE_QUERY_LEN), dtype=torch.int32)
+    # `position_ids`, or `rope_cos` then `rope_sin` for `--host-rope`.
+    rope_names = (POSITION_IDS_INPUT_NAME, ROPE_COS_INPUT_NAME, ROPE_SIN_INPUT_NAME)
     return (
         input_ids,
-        graph_inputs[POSITION_IDS_INPUT_NAME],
+        *(graph_inputs[name] for name in rope_names if name in graph_inputs),
         graph_inputs[IN_STEP_INPUT_NAME],
         graph_inputs[CAUSAL_MASK_INPUT_NAME],
         graph_inputs[SSM_UPDATE_FLAG_INPUT_NAME],
@@ -641,13 +676,19 @@ async def _export_ios(args: argparse.Namespace) -> str:
     # palettization and the long ladder conversion. The temp dir must outlive every read of the
     # weights, so it wraps the whole model lifetime (through ``del model``).
     with tempfile.TemporaryDirectory(prefix="qwen3_5_export_") as temp_dir:
-        model = Qwen3_5ForCausalLMForiOS.from_hf(
-            hf_model_id,
-            max_context_length=max_ctx,
-            target_dtype=target_dtype,
-            mmap_path=os.path.join(temp_dir, "weights"),
-            num_layers=args.num_layers,
-        ).eval()
+        if args.host_rope:
+            logger.info("Host RoPE: the graph takes rope_cos/rope_sin instead of position_ids")
+        model = (
+            _model_class(args.host_rope)
+            .from_hf(
+                hf_model_id,
+                max_context_length=max_ctx,
+                target_dtype=target_dtype,
+                mmap_path=os.path.join(temp_dir, "weights"),
+                num_layers=args.num_layers,
+            )
+            .eval()
+        )
 
         # The bundle advertises the requested max context. The top bucket is that value rounded
         # up to a power of two (see `context_ladder`), so the runner never asks past a bucket.
@@ -690,7 +731,9 @@ async def _export_ios(args: argparse.Namespace) -> str:
             compression=compression,
             name=output_name,
         )
-        _patch_language_metadata(bundle_path, hf_model_id, text_config, _ios_metadata_extras())
+        _patch_language_metadata(
+            bundle_path, hf_model_id, text_config, _ios_metadata_extras(config, args.host_rope)
+        )
 
     logger.info(f"Export complete: {bundle_path}")
     return str(bundle_path)
@@ -759,6 +802,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-name",
         default=None,
         help="Custom bundle name (without extension)",
+    )
+    parser.add_argument(
+        "--host-rope",
+        action="store_true",
+        help="Take precomputed multimodal-RoPE rope_cos/rope_sin graph inputs, built by the "
+        "runner from a (time, height, width) position per token, instead of gathering RoPE in "
+        "the graph from position_ids (the default).",
     )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing bundle")
     parser.add_argument(

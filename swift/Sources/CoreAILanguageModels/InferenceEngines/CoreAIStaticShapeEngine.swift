@@ -253,17 +253,32 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             ))
 
         if referenceDescriptor.inputNames.contains(DualRoPEInputHandler.cosInputName) {
-            guard let rope = configuration.overrides?.rope else {
+            switch (configuration.overrides?.rope, configuration.overrides?.mrope) {
+            case (let rope?, nil):
+                CLILogger.log("Input handler: precomputed dual-RoPE rows")
+                handlers.append(
+                    try DualRoPEInputHandler(
+                        rope: rope,
+                        cosDescriptors: .collect(DualRoPEInputHandler.cosInputName, from: functionsByKey),
+                        sinDescriptors: .collect(DualRoPEInputHandler.sinInputName, from: functionsByKey)))
+            case (nil, let mrope?):
+                CLILogger.log(
+                    "Input handler: precomputed M-RoPE rows (rotary dim \(mrope.rotaryDim), "
+                        + "section \(mrope.mropeSection), interleaved \(mrope.mropeInterleaved))")
+                handlers.append(
+                    try MRoPEInputHandler(
+                        mrope: mrope,
+                        cosDescriptors: .collect(MRoPEInputHandler.cosInputName, from: functionsByKey),
+                        sinDescriptors: .collect(MRoPEInputHandler.sinInputName, from: functionsByKey)))
+            case (_?, _?):
+                throw InferenceRuntimeError.invalidState(
+                    "The bundle config declares both `overrides.rope` and `overrides.mrope`; "
+                        + "'\(DualRoPEInputHandler.cosInputName)' can only follow one")
+            case (nil, nil):
                 throw InferenceRuntimeError.invalidState(
                     "Graph declares '\(DualRoPEInputHandler.cosInputName)' but the bundle config "
-                        + "has no `overrides.rope` block to build the table from")
+                        + "has no `overrides.rope` or `overrides.mrope` block to build the table from")
             }
-            CLILogger.log("Input handler: precomputed dual-RoPE rows")
-            handlers.append(
-                try DualRoPEInputHandler(
-                    rope: rope,
-                    cosDescriptors: .collect(DualRoPEInputHandler.cosInputName, from: functionsByKey),
-                    sinDescriptors: .collect(DualRoPEInputHandler.sinInputName, from: functionsByKey)))
         }
 
         let slidingMask = BucketedInputDescriptors.collect(

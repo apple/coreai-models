@@ -15,7 +15,9 @@ and asserts the comparison then fails.
 
 import functools
 import inspect
+import json
 import math
+import os
 import pathlib
 
 import pytest
@@ -25,18 +27,38 @@ pytest.importorskip("transformers")
 
 try:  # transformers>=5.5 (qwen3_5)
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5ForCausalLM,
+        Qwen3_5TextRotaryEmbedding,
+    )
 except Exception:  # pragma: no cover - requires transformers>=5.5
     Qwen3_5TextConfig = None
     Qwen3_5ForCausalLM = None
+    Qwen3_5TextRotaryEmbedding = None
 
-from coreai_models._constants import EXTEND_FUNCTION_NAME  # noqa: E402
+from coreai_models._constants import (  # noqa: E402
+    EXTEND_FUNCTION_NAME,
+    POSITION_IDS_INPUT_NAME,
+    ROPE_COS_INPUT_NAME,
+    ROPE_SIN_INPUT_NAME,
+)
 from coreai_models.models.ios.qwen3_5 import (  # noqa: E402
     Qwen3_5Extend,
     Qwen3_5ForCausalLMForiOS,
+    Qwen3_5HostRoPEExtend,
+    Qwen3_5HostRoPEForCausalLMForiOS,
     _chunk_gated_delta_rule,
     _l2norm,
     _layer_maps,
+    _rotary_dim,
+    host_rope_cos_sin,
+    mrope_config,
+    text_mrope_positions,
+)
+from coreai_models.primitives.ios.rope import (  # noqa: E402
+    mrope_axis_map,
+    mrope_cos_sin,
+    rope_inv_freq,
 )
 from coreai_models.primitives.ios.ssm_cache import (  # noqa: E402
     MAX_QUERY_LEN,
@@ -522,11 +544,13 @@ def _one_shot_logits(model, cfg, ids) -> torch.Tensor:
     return _block_call(model, state, ids, 0, torch.ones(n))
 
 
-def _engine_logits(model, cfg, ids, prompt_len, query_len, restore=True) -> torch.Tensor:
+def _engine_logits(
+    model, cfg, ids, prompt_len, query_len, restore=True, block_call=_block_call
+) -> torch.Tensor:
     """Every position's logits as the static-shape engine produces them: the prompt in
     query-length blocks, then one new token per step, each block starting on a multiple of
     ``query_len``. ``restore=False`` is the mutation: no saved state, and re-sent slots flagged
-    as processed (0) instead of new."""
+    as processed (0) instead of new. ``block_call`` runs one graph call."""
     n = ids.shape[1]
     state = [t.double() if torch.is_tensor(t) else t for t in fresh_state(cfg)]
     conv, rec = state[2], state[3]
@@ -552,7 +576,7 @@ def _engine_logits(model, cfg, ids, prompt_len, query_len, restore=True) -> torc
         block[0, :tokens] = ids[0, start : start + tokens]
         slots = torch.arange(query_len)
         flag = ((slots < tokens) & (start + slots >= new_from)).to(F64)
-        out = _block_call(model, state, block, start, flag)
+        out = block_call(model, state, block, start, flag)
         logits[cursor : start + tokens] = out[cursor - start : tokens]
         cursor = start + tokens
     return logits
@@ -1005,3 +1029,395 @@ class TestHuggingFaceParity:
         actual, _ = run_blocked(ios, ids, cfg, N_TOKENS)
         assert _psnr(expected, actual.to(torch.float32)) > 40.0
         assert int(expected.argmax()) == int(actual.argmax())
+
+
+# ---------------------------------------------------------------------------
+# Host-computed multimodal RoPE (`--host-rope`)
+# ---------------------------------------------------------------------------
+#
+# With `--host-rope` the graph takes `rope_cos`/`rope_sin` rows built from a (time, height,
+# width) position per token instead of gathering a 1-D table from `position_ids`. The rows are
+# pinned against HF's Qwen3.5 rotary embedding, for text and for image-grid positions; the
+# graph is pinned against the default (gather) graph for text, and against HF's decoder for
+# grid positions.
+
+# The Qwen3.5-2B / 4B text config's RoPE (`config.json`, `text_config.rope_parameters`).
+CHECKPOINT_ROPE = {
+    "rope_type": "default",
+    "rope_theta": 10_000_000,
+    "partial_rotary_factor": 0.25,
+    "mrope_section": [11, 11, 10],
+    "mrope_interleaved": True,
+}
+
+
+def checkpoint_rope_config() -> Qwen3_5TextConfig:
+    """A text config with the checkpoint's head dim and RoPE parameters (no weights)."""
+    cfg = Qwen3_5TextConfig(head_dim=256, rope_parameters=dict(CHECKPOINT_ROPE))
+    cfg.max_position_embeddings = 32768
+    return cfg
+
+
+def grid_positions(prefix: int, grid_h: int, grid_w: int, suffix: int) -> torch.Tensor:
+    """``(1, n, 3)`` positions of ``prefix`` text tokens, one ``grid_h x grid_w`` image, then
+    ``suffix`` text tokens, as Qwen-VL's ``get_rope_index`` lays them out: the image keeps one
+    time position and walks the grid on height and width, and text resumes after the image's
+    largest coordinate."""
+    rows = [[p, p, p] for p in range(prefix)]
+    rows += [[prefix, prefix + h, prefix + w] for h in range(grid_h) for w in range(grid_w)]
+    resume = prefix + max(grid_h, grid_w)
+    rows += [[p, p, p] for p in range(resume, resume + suffix)]
+    return torch.tensor(rows).unsqueeze(0)
+
+
+def hf_rotary(cfg, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """HF's Qwen3.5 cos/sin for ``(1, n, 3)`` positions, ``(1, n, rotary_dim)`` float32."""
+    rotary = Qwen3_5TextRotaryEmbedding(cfg)
+    x = torch.zeros(1, dtype=torch.float32)
+    return rotary(x, positions.permute(2, 0, 1))  # HF takes (3, B, n)
+
+
+class TestHostRoPERows:
+    """``host_rope_cos_sin`` (the runner's reference) against HF's rotary embedding."""
+
+    def test_metadata_records_the_checkpoint_layout(self):
+        assert mrope_config(checkpoint_rope_config()) == {
+            "rotary_dim": 64,
+            "rope_theta": 10_000_000.0,
+            "mrope_section": [11, 11, 10],
+            "mrope_interleaved": True,
+        }
+
+    def test_missing_section_falls_back_to_hfs_default(self):
+        cfg = Qwen3_5TextConfig(head_dim=256)
+        assert "mrope_section" not in cfg.rope_parameters
+        assert mrope_config(cfg)["mrope_section"] == [11, 11, 10]
+
+    def test_interleaving_is_hfs_even_when_the_config_says_chunked(self):
+        """HF's Qwen3.5 rotary embedding always interleaves; ``mrope_interleaved`` is ignored."""
+        cfg = Qwen3_5TextConfig(
+            head_dim=256, rope_parameters={**CHECKPOINT_ROPE, "mrope_interleaved": False}
+        )
+        assert mrope_config(cfg)["mrope_interleaved"] is True
+        pos = grid_positions(3, 4, 5, 2)
+        assert torch.equal(host_rope_cos_sin(cfg, pos, torch.float32)[0], hf_rotary(cfg, pos)[0])
+
+    def test_text_rows_match_hf_exactly(self):
+        cfg = checkpoint_rope_config()
+        pos = text_mrope_positions(0, 32768)
+        cos, sin = host_rope_cos_sin(cfg, pos, torch.float32)
+        hf_cos, hf_sin = hf_rotary(cfg, pos)
+        assert cos.shape == (1, 32768, 64)
+        assert torch.equal(cos, hf_cos) and torch.equal(sin, hf_sin)
+
+    @pytest.mark.parametrize(("prefix", "grid_h", "grid_w"), [(5, 4, 6), (0, 7, 3), (100, 16, 16)])
+    def test_grid_rows_match_hf_exactly(self, prefix, grid_h, grid_w):
+        cfg = checkpoint_rope_config()
+        pos = grid_positions(prefix, grid_h, grid_w, suffix=4)
+        assert not torch.equal(pos[..., 1], pos[..., 2]), "the grid must separate the axes"
+        cos, sin = host_rope_cos_sin(cfg, pos, torch.float32)
+        hf_cos, hf_sin = hf_rotary(cfg, pos)
+        assert torch.equal(cos, hf_cos) and torch.equal(sin, hf_sin)
+
+    @pytest.mark.parametrize("mutation", ["chunked", "swap_hw", "time_only"])
+    def test_a_wrong_layout_breaks_grid_parity(self, mutation):
+        """Mutation check: a layout that differs from HF's must fail the comparison above."""
+        cfg = checkpoint_rope_config()
+        pos = grid_positions(5, 4, 6, suffix=4)
+        spec = mrope_config(cfg)
+        axes = mrope_axis_map(32, spec["mrope_section"], interleaved=True)
+        if mutation == "chunked":
+            axes = mrope_axis_map(32, spec["mrope_section"], interleaved=False)
+        elif mutation == "swap_hw":
+            axes = [{1: 2, 2: 1}.get(a, a) for a in axes]
+        else:
+            axes = [0] * 32
+        cos, _ = mrope_cos_sin(pos, rope_inv_freq(64, spec["rope_theta"]), axes, torch.float32)
+        assert (cos - hf_rotary(cfg, pos)[0]).abs().max().item() > 0.1
+
+    def test_text_rows_are_the_gather_tables_bits(self, monkeypatch):
+        """For text, the host rows are the default export's in-graph table, in float16 too.
+
+        The export builds the table without ``USE_HF_IMPL``, which this directory turns on to
+        round the frequencies to the model dtype first."""
+        monkeypatch.setenv("USE_HF_IMPL", "false")
+        cfg = tiny_config(ctx=CTX)
+        model = Qwen3_5ForCausalLMForiOS(cfg, torch.device("cpu")).eval()
+        model.extend.rope.to(torch.float16)
+        rows = host_rope_cos_sin(cfg, text_mrope_positions(0, CTX), torch.float16)
+        assert torch.equal(rows[0][0], model.extend.rope.cos_cached)
+        assert torch.equal(rows[1][0], model.extend.rope.sin_cached)
+
+
+def _host_rope_twin(model: Qwen3_5ForCausalLMForiOS) -> Qwen3_5HostRoPEForCausalLMForiOS:
+    """A float64 ``--host-rope`` model with ``model``'s weights (see ``_float64_model``)."""
+    twin = Qwen3_5HostRoPEForCausalLMForiOS(model.config, torch.device("cpu")).eval().double()
+    twin.load_state_dict(model.state_dict(), strict=True)
+    return twin
+
+
+class TestHostRoPEGraphParity:
+    """The ``--host-rope`` graph against the default graph (text) and HF (grid positions)."""
+
+    @pytest.mark.parametrize("n", [N_TOKENS, MAX_QUERY_LEN + 9])
+    def test_text_logits_match_the_gather_graph(self, n):
+        """float64, every position, across a ``MAX_QUERY_LEN`` block boundary: identical."""
+        model = _float64_model(seed=n)
+        host = _host_rope_twin(model)
+        ids = torch.randint(1, model.config.vocab_size, (1, n), dtype=torch.int32)
+        expected = model.forward_sequence(ids, model.fresh_states(CTX, F64))
+        actual = host.forward_sequence(ids, host.fresh_states(CTX, F64))
+        assert expected.abs().max().item() > 1e-3
+        assert torch.equal(actual, expected)
+
+    def test_text_logits_match_on_the_engine_block_protocol(self):
+        """The decode walk (block-aligned starts, save/restore) through the host-rope graph."""
+        prompt_len = 13
+        model = _float64_model(seed=prompt_len)
+        host = _host_rope_twin(model)
+        cfg = model.config
+        ids = torch.randint(1, cfg.vocab_size, (1, prompt_len + 6), dtype=torch.int32)
+        reference = _one_shot_logits(model, cfg, ids)
+
+        def host_block_call(_, state, block, start, flag):
+            kv, v, conv, rec, dims = state
+            q = block.shape[1]
+            rope_cos, rope_sin = host_rope_cos_sin(cfg, text_mrope_positions(start, start + q), F64)
+            with torch.no_grad():
+                out = host(
+                    block,
+                    rope_cos,
+                    rope_sin,
+                    torch.tensor([start], dtype=torch.int32),
+                    causal_mask(CTX, start, q).to(F64),
+                    flag.to(F64).unsqueeze(0),
+                    torch.tensor([start % dims["ring_width"]], dtype=torch.int32),
+                    SSMStateHandler.build_seed_selector(
+                        dims["ring_width"], dims["kernel_window"], start, q, dtype=F64
+                    ),
+                    kv,
+                    v,
+                    conv,
+                    rec,
+                )
+            return out.reshape(q, -1)
+
+        got = _engine_logits(model, cfg, ids, prompt_len, QUERY_LEN, block_call=host_block_call)
+        scale = reference.abs().max().item()
+        assert (got - reference).abs().max().item() < 1e-9 * scale
+
+    @pytest.mark.parametrize("axis", [0, 1, 2])
+    def test_an_unfilled_axis_breaks_text_parity(self, axis, monkeypatch):
+        """Mutation check: one axis left at 0 (an unwritten row) must fail the comparison above.
+        Every axis drives at least one frequency (the tiny model has 4: T, H, W, T). A constant
+        offset would not do: RoPE only sees position differences."""
+        n = N_TOKENS
+        model = _float64_model(seed=n)
+        host = _host_rope_twin(model)
+        ids = torch.randint(1, model.config.vocab_size, (1, n), dtype=torch.int32)
+        expected = model.forward_sequence(ids, model.fresh_states(CTX, F64))
+
+        def shifted(self, start, stop, dtype, device):
+            pos = text_mrope_positions(start, stop, device).clone()
+            pos[..., axis] = 0
+            return host_rope_cos_sin(self.config, pos, dtype)
+
+        monkeypatch.setattr(Qwen3_5HostRoPEForCausalLMForiOS, "_rope_args", shifted)
+        actual = host.forward_sequence(ids, host.fresh_states(CTX, F64))
+        # Parity is exact, so anything far above float64 rounding is a detected mutation. The
+        # width axis, on the tiny model's 0.01 rad/token frequency, moves the logits least.
+        assert (actual - expected).abs().max().item() > 1e-6 * expected.abs().max().item()
+
+    @staticmethod
+    def _hf_and_host(seed: int):
+        """HF's decoder and a host-rope twin on the same weights, float64."""
+        torch.manual_seed(seed)
+        cfg = tiny_config()
+        hf = Qwen3_5ForCausalLM(cfg).to(F64).eval()
+        for p in hf.parameters():  # large enough that attention is far from uniform
+            p.data = torch.randn_like(p) * 0.3
+        host = Qwen3_5HostRoPEForCausalLMForiOS(
+            cfg, torch.device("cpu"), disable_embedding_quantization=True
+        ).eval()
+        state_dict = dict(hf.state_dict())
+        host._mutate_state_dict(state_dict)
+        host.load_state_dict(state_dict, assign=True, strict=True)
+        return hf, host.to(F64), cfg
+
+    @staticmethod
+    def _host_logits(host, cfg, ids, rope_cos, rope_sin) -> torch.Tensor:
+        states = host.fresh_states(CTX, F64)
+        args = list(host.block_forward_args(ids, states, 0))
+        args[1], args[2] = rope_cos, rope_sin
+        with torch.no_grad():
+            return host(*args).reshape(ids.shape[1], -1)
+
+    def test_grid_positions_match_hf(self):
+        """Image-style positions through the whole graph agree with HF's decoder given the
+        same ``(3, B, n)`` position ids; a wrong layout does not.
+
+        The tolerance is HF's: its delta rule runs in float32 even for a float64 model, which
+        leaves ~3e-6 relative error on text positions too. The mutations sit >100x above it."""
+        hf, host, cfg = self._hf_and_host(seed=11)
+        pos = grid_positions(prefix=3, grid_h=3, grid_w=4, suffix=3)
+        n = pos.shape[1]
+        assert n <= MAX_QUERY_LEN
+        ids = torch.randint(1, cfg.vocab_size, (1, n), dtype=torch.int32)
+        with torch.no_grad():
+            expected = hf(ids.to(torch.long), position_ids=pos.permute(2, 0, 1)).logits[0]
+
+        actual = self._host_logits(host, cfg, ids, *host_rope_cos_sin(cfg, pos, F64))
+        scale = expected.abs().max().item()
+        error = (actual - expected).abs().max().item()
+        assert scale > 1e-3
+        assert error < 1e-5 * scale
+
+        # Mutation: the chunked layout gives the grid's frequencies to the wrong axes.
+        spec = mrope_config(cfg)
+        chunked = mrope_axis_map(spec["rotary_dim"] // 2, [2, 1, 1], interleaved=False)
+        inv_freq = rope_inv_freq(spec["rotary_dim"], spec["rope_theta"])
+        wrong = self._host_logits(host, cfg, ids, *mrope_cos_sin(pos, inv_freq, chunked, F64))
+        assert (wrong - expected).abs().max().item() > 100 * error
+        # ... and so does the 1-D table of the text positions (what the gather path feeds).
+        text = self._host_logits(
+            host, cfg, ids, *host_rope_cos_sin(cfg, text_mrope_positions(0, n), F64)
+        )
+        assert (text - expected).abs().max().item() > 100 * error
+
+
+class TestHostRoPEExportContract:
+    def test_graph_io_names_match_the_forward_signature(self):
+        params = list(inspect.signature(Qwen3_5HostRoPEExtend.forward).parameters)[1:]
+        inputs = list(Qwen3_5HostRoPEForCausalLMForiOS.export_input_names()[EXTEND_FUNCTION_NAME])
+        states = list(Qwen3_5HostRoPEForCausalLMForiOS.export_state_names()[EXTEND_FUNCTION_NAME])
+        assert params == inputs[:-1] + states + [inputs[-1]]
+
+    def test_only_the_rope_inputs_differ_from_the_default(self):
+        default = list(Qwen3_5ForCausalLMForiOS.export_input_names()[EXTEND_FUNCTION_NAME])
+        host = list(Qwen3_5HostRoPEForCausalLMForiOS.export_input_names()[EXTEND_FUNCTION_NAME])
+        at = default.index(POSITION_IDS_INPUT_NAME)
+        assert host == default[:at] + [ROPE_COS_INPUT_NAME, ROPE_SIN_INPUT_NAME] + default[at + 1 :]
+        for hook in ("export_state_names", "export_output_names", "export_state_classification"):
+            assert (
+                getattr(Qwen3_5HostRoPEForCausalLMForiOS, hook)()
+                == getattr(Qwen3_5ForCausalLMForiOS, hook)()
+            )
+
+    def test_default_metadata_is_unchanged(self):
+        """Without ``--host-rope`` the bundle carries no ``overrides``, as before."""
+        recipe = _recipe()
+        assert recipe._ios_metadata_extras() == {
+            "states": {"conv_state": "fixed", "recurrent_state": "fixed"}
+        }
+        assert recipe._ios_metadata_extras(tiny_config(), host_rope=False) == (
+            recipe._ios_metadata_extras()
+        )
+
+    def test_host_rope_metadata_records_the_table(self):
+        recipe = _recipe()
+        extras = recipe._ios_metadata_extras(checkpoint_rope_config(), host_rope=True)
+        assert extras["states"] == recipe._ios_metadata_extras()["states"]
+        assert extras["overrides"] == {"mrope": mrope_config(checkpoint_rope_config())}
+        # JSON round trip: the bundle's metadata.json carries exactly this.
+        assert json.loads(json.dumps(extras)) == extras
+        with pytest.raises(ValueError, match="text config"):
+            recipe._ios_metadata_extras(host_rope=True)
+
+    def test_parser_defaults_to_the_gather_graph(self):
+        parser = _recipe().build_parser()
+        assert parser.parse_args(["--model", "m"]).host_rope is False
+        assert parser.parse_args(["--model", "m", "--host-rope"]).host_rope is True
+
+    def test_reference_inputs_follow_the_graph_contract(self):
+        recipe = _recipe()
+        cfg = tiny_config()
+        for cls in (Qwen3_5ForCausalLMForiOS, Qwen3_5HostRoPEForCausalLMForiOS):
+            model = cls(cfg, torch.device("cpu")).eval()
+            inputs = recipe._forward_inputs(model, cfg, CTX, QUERY_LEN)
+            names = list(cls.export_input_names()[EXTEND_FUNCTION_NAME])
+            states = list(cls.export_state_names()[EXTEND_FUNCTION_NAME])
+            assert list(inputs) == names[:-1] + states + [names[-1]]
+            assert (
+                len(recipe._build_palettization_inputs(model, cfg, CTX))
+                == len(inspect.signature(cls.forward).parameters) - 1
+            )
+        rope_shape = (1, QUERY_LEN, _rotary_dim(cfg))
+        for name in (ROPE_COS_INPUT_NAME, ROPE_SIN_INPUT_NAME):
+            assert inputs[name].shape == rope_shape and inputs[name].dtype == torch.float16
+
+    @pytest.mark.parametrize("host_rope", [False, True])
+    def test_traced_graph_gathers_rope_only_by_default(self, host_rope):
+        """The host-rope trace has no RoPE gather composite and takes the rows as inputs."""
+        recipe = _recipe()
+        cfg = tiny_config()
+        model = recipe._model_class(host_rope)(cfg, torch.device("cpu")).eval()
+        with torch.no_grad():
+            program = torch.export.export(
+                model.extend, args=(), kwargs=recipe._forward_inputs(model, cfg, CTX, QUERY_LEN)
+            )
+        targets = {str(node.target) for node in program.graph.nodes}
+        gathers = any("rope_gather_cached_cos_sin" in t for t in targets)
+        user_inputs = program.graph_signature.user_inputs
+        assert gathers is not host_rope
+        assert (POSITION_IDS_INPUT_NAME in user_inputs) is not host_rope
+        assert (ROPE_COS_INPUT_NAME in user_inputs) is host_rope
+
+
+# ---------------------------------------------------------------------------
+# Swift fixture
+# ---------------------------------------------------------------------------
+#
+# `MRoPEInputHandlerTests` (Swift) checks the runner's rows against these values, which come
+# from `host_rope_cos_sin` and `mrope_cos_sin`. Regenerate after a deliberate change with
+# `UPDATE_MROPE_FIXTURE=1 uv run pytest ... -k swift_fixture`.
+
+SWIFT_FIXTURE = (
+    pathlib.Path(__file__).resolve().parents[5]
+    / "swift/Tests/LanguageModelsTests/Resources/mrope_reference.json"
+)
+
+
+def _fixture_case(name: str, spec: dict, positions: torch.Tensor) -> dict:
+    inv_freq = rope_inv_freq(spec["rotary_dim"], spec["rope_theta"])
+    axes = mrope_axis_map(spec["rotary_dim"] // 2, spec["mrope_section"], spec["mrope_interleaved"])
+    cos, sin = mrope_cos_sin(positions, inv_freq, axes, torch.float32)
+    return {
+        "name": name,
+        "mrope": spec,
+        "inv_freq": inv_freq.tolist(),
+        "axes": axes,
+        "positions": positions.tolist(),
+        "cos": cos.tolist(),
+        "sin": sin.tolist(),
+    }
+
+
+def _swift_fixture() -> dict:
+    spec = mrope_config(checkpoint_rope_config())
+    text = text_mrope_positions(0, 3)[0]
+    tail = text_mrope_positions(32760, 32762)[0]
+    grid = grid_positions(prefix=2, grid_h=2, grid_w=3, suffix=1)[0]
+    # A host check that the checkpoint case is HF's table, not only ours.
+    for positions in (text, tail, grid):
+        cos, _ = host_rope_cos_sin(checkpoint_rope_config(), positions, torch.float32)
+        assert torch.equal(cos, hf_rotary(checkpoint_rope_config(), positions[None])[0][0])
+    chunked = {"rotary_dim": 16, "rope_theta": 10_000.0, "mrope_section": [2, 3, 3]}
+    return {
+        "cases": [
+            _fixture_case("qwen3_5_text", spec, torch.cat([text, tail])),
+            _fixture_case("qwen3_5_grid", spec, grid),
+            _fixture_case(
+                "chunked", {**chunked, "mrope_interleaved": False}, grid_positions(1, 2, 2, 1)[0]
+            ),
+        ]
+    }
+
+
+def test_swift_fixture_matches_python():
+    fixture = _swift_fixture()
+    if os.environ.get("UPDATE_MROPE_FIXTURE"):
+        SWIFT_FIXTURE.write_text(json.dumps(fixture, separators=(",", ":")) + "\n")
+    committed = json.loads(SWIFT_FIXTURE.read_text())
+    assert committed == json.loads(json.dumps(fixture)), (
+        "the Swift M-RoPE fixture is stale; regenerate it (see above)"
+    )

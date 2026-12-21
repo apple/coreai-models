@@ -351,6 +351,7 @@ let package = Package(
                 .copy("Resources/qwen4_language_metadata.json"),
                 .copy("Resources/qwen4_ngram_golden.json"),
                 .copy("Resources/qwen4_ngram_hf_golden.json"),
+                .copy("Resources/mrope_reference.json"),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")

@@ -18,7 +18,13 @@ from typing_extensions import Self
 
 from coreai_models.primitives.ios.rope import RoPECache as NERoPE
 from coreai_models.primitives.ios.rope import RoPECache as iOSRoPE
-from coreai_models.primitives.ios.rope import apply_rope, rope_cos_sin, rope_inv_freq
+from coreai_models.primitives.ios.rope import (
+    apply_rope,
+    mrope_axis_map,
+    mrope_cos_sin,
+    rope_cos_sin,
+    rope_inv_freq,
+)
 from tests._runner_infra.testing_utils import (
     MACOS_27_KNOWN_ISSUE,
     assert_close,
@@ -330,3 +336,102 @@ def test_rope_cos_sin_layouts():
     cache = iOSRoPE(8, 6, base=100.0)
     assert torch.equal(cos, cache.cos_cached[:, :4])
     assert torch.equal(sin, cache.sin_cached[:, :4])
+
+
+# ---------------------------------------------------------------------------
+# Multimodal RoPE (M-RoPE) tables
+# ---------------------------------------------------------------------------
+
+
+def _hf_interleaved_axes(num_freqs: int, mrope_section: list[int]) -> list[int]:
+    """The axis HF's ``apply_interleaved_mrope`` gives each frequency, read off by tagging
+    every axis's frequencies with its own index."""
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
+
+    tagged = torch.arange(3, dtype=torch.float32).view(3, 1, 1, 1).expand(3, 1, 1, num_freqs)
+    out = Qwen3_5TextRotaryEmbedding.apply_interleaved_mrope(None, tagged.clone(), mrope_section)
+    return out.reshape(-1).long().tolist()
+
+
+@pytest.mark.parametrize(
+    ("num_freqs", "section"),
+    [
+        (32, [11, 11, 10]),  # Qwen3.5-2B / 4B: rotary dim 64
+        (64, [24, 20, 20]),  # Qwen3-VL: head dim 128
+        (4, [11, 11, 10]),  # sections wider than the table (HF's default on a tiny model)
+        (12, [6, 3, 3]),
+    ],
+)
+def test_mrope_interleaved_axis_map_matches_hf(num_freqs, section):
+    pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    axes = mrope_axis_map(num_freqs, section, interleaved=True)
+    assert axes == _hf_interleaved_axes(num_freqs, section)
+
+
+def test_mrope_interleaved_axis_map_qwen3_5_layout():
+    """Spelled out for the shipping config, so the Swift fixture's layout is reviewable."""
+    axes = mrope_axis_map(32, [11, 11, 10], interleaved=True)
+    assert axes[:6] == [0, 1, 2, 0, 1, 2]
+    assert axes[29:] == [2, 0, 1]  # W stops at 3*10, H at 3*11
+    assert [axes.count(a) for a in range(3)] == [11, 11, 10]
+
+
+def test_mrope_chunked_matches_hf_qwen2_vl():
+    """The chunked layout reproduces Qwen2-VL's section split of the doubled table."""
+    from transformers.models.qwen2_vl.modeling_qwen2_vl import apply_multimodal_rotary_pos_emb
+
+    head_dim, section = 16, [2, 3, 3]
+    inv_freq = rope_inv_freq(head_dim, 10_000.0)
+    positions = torch.tensor([[[0, 0, 0], [4, 4, 4], [4, 5, 7], [4, 6, 2]]])  # [B, S, 3]
+
+    # HF builds one full table per axis, (3, B, S, head_dim), then picks sections of it.
+    angles = positions.permute(2, 0, 1).float().unsqueeze(-1) * inv_freq
+    per_axis = torch.cat((angles, angles), dim=-1)
+    ones = torch.ones(1, 1, positions.shape[1], head_dim)
+    zero = torch.zeros(3, *per_axis.shape[1:])
+    # With q = 1 and sin = 0, the rotated q is the selected cos table itself.
+    hf_cos, _ = apply_multimodal_rotary_pos_emb(ones, ones, per_axis.cos(), zero, section)
+    hf_sin, _ = apply_multimodal_rotary_pos_emb(ones, ones, per_axis.sin(), zero, section)
+
+    cos, sin = mrope_cos_sin(
+        positions, inv_freq, mrope_axis_map(head_dim // 2, section, False), torch.float32
+    )
+    assert torch.equal(cos, hf_cos[:, 0])
+    assert torch.equal(sin, hf_sin[:, 0])
+
+
+def test_mrope_equal_axes_is_1d_rope_bit_for_bit():
+    """Text tokens have equal coordinates; their rows must be the 1-D table's exact bits."""
+    inv_freq = rope_inv_freq(64, 10_000_000.0)
+    axes = mrope_axis_map(32, [11, 11, 10], interleaved=True)
+    pos = torch.arange(0, 32768, 7)
+    cos, sin = mrope_cos_sin(pos.unsqueeze(-1).expand(-1, 3), inv_freq, axes, torch.float32)
+    ref_cos, ref_sin = rope_cos_sin(pos, inv_freq, torch.float32, full=True)
+    assert torch.equal(cos, ref_cos) and torch.equal(sin, ref_sin)
+
+
+def test_mrope_rotates_each_frequency_by_its_own_axis():
+    inv_freq = rope_inv_freq(12, 10_000.0)  # 6 frequencies
+    axes = mrope_axis_map(6, [2, 2, 2], interleaved=True)  # [T, H, W, T, H, W]
+    positions = torch.tensor([3, 5, 11])
+    cos, _ = mrope_cos_sin(positions, inv_freq, axes, torch.float32)
+    angles = torch.stack([positions[a].float() * inv_freq[j] for j, a in enumerate(axes)])
+    assert torch.equal(cos, torch.cat((angles, angles)).cos())
+    # Mutation: swapping height and width changes the rows.
+    swapped = [{1: 2, 2: 1}.get(a, a) for a in axes]
+    cos_swapped, _ = mrope_cos_sin(positions, inv_freq, swapped, torch.float32)
+    assert not torch.allclose(cos, cos_swapped)
+
+
+def test_mrope_rejects_malformed_layouts():
+    with pytest.raises(ValueError, match="3 non-negative"):
+        mrope_axis_map(4, [2, 2], interleaved=True)
+    with pytest.raises(ValueError, match="3 non-negative"):
+        mrope_axis_map(4, [2, -1, 3], interleaved=True)
+    with pytest.raises(ValueError, match="must sum"):
+        mrope_axis_map(4, [2, 2, 2], interleaved=False)
+    inv_freq = rope_inv_freq(8, 10_000.0)
+    with pytest.raises(ValueError, match="3 axes"):
+        mrope_cos_sin(torch.zeros(2, 2), inv_freq, [0, 1, 2, 0], torch.float32)
+    with pytest.raises(ValueError, match="axis_map"):
+        mrope_cos_sin(torch.zeros(2, 3), inv_freq, [0, 1, 2], torch.float32)
