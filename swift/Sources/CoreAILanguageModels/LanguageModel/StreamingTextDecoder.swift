@@ -10,9 +10,9 @@ import Tokenizers
 /// output. Joined with `flush()`, the deltas are the decode of all the tokens at once.
 ///
 /// Decoding the whole reply at every step costs O(N²), so each step decodes only a short window:
-/// the newest tokens that decode on their own to complete text, plus the new token. In the steady
-/// state that is the previous token, which SentencePiece needs to restore the next token's leading
-/// space. When the previous token ends a character that byte-level BPE split across several
+/// the newest tokens that decode on their own to complete, non-empty text, plus the new token. In
+/// the steady state that is the previous token, which SentencePiece needs to restore the next
+/// token's leading space. When the previous token ends a character that byte-level BPE split across several
 /// tokens, it does not decode on its own, so the window reaches back to where the character starts.
 /// A one-token window there would start every later decode with U+FFFD, and the stream would
 /// never emit again. A run of decodes that end in U+FFFD (see `finalDelta(of:)`) is the one case
@@ -40,16 +40,28 @@ package struct StreamingTextDecoder {
 
         let delta = Self.delta(from: windowText, to: text)
 
-        // Keep the shortest suffix of the window that decodes to complete text. The whole window
-        // just did, so the search always ends.
+        // Keep the shortest suffix of the window that decodes to complete text that is not empty. The
+        // whole window just decoded to complete text, so the search always ends. A suffix that decodes
+        // to nothing can still change: the `Strip` decoder of Mistral and Phi-3 drops the space a lone
+        // `▁` decodes to, but not when a combining mark follows, because it strips whole Characters and
+        // the mark joins the space into one. The stream would then emit that space a second time. The
+        // window keeps an empty suffix only when no suffix of up to `keptHeldTokens` tokens has text
+        // (ids outside the vocabulary decode to nothing), so it stays bounded.
+        var shortest: (tokens: [Int], text: String)?
         for start in window.indices.reversed() {
             let suffix = Array(window[start...])
             let suffixText = start == window.startIndex ? text : tokenizer.decode(tokens: suffix)
-            if !Self.isIncomplete(suffixText) {
-                window = suffix
-                windowText = suffixText
+            guard !Self.isIncomplete(suffixText) else { continue }
+            if !suffixText.isEmpty || shortest == nil {
+                shortest = (suffix, suffixText)
+            }
+            if !suffixText.isEmpty || suffix.count >= Self.keptHeldTokens {
                 break
             }
+        }
+        if let shortest {
+            window = shortest.tokens
+            windowText = shortest.text
         }
         return delta
     }

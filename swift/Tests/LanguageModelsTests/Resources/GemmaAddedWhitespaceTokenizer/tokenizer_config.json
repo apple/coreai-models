@@ -1,0 +1,9 @@
+{
+ "tokenizer_class": "GemmaTokenizer",
+ "clean_up_tokenization_spaces": false,
+ "spaces_between_special_tokens": false,
+ "bos_token": "<bos>",
+ "eos_token": "<eos>",
+ "unk_token": "<unk>",
+ "pad_token": "<pad>"
+}
