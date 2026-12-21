@@ -11,7 +11,8 @@ Meta's Muse Glimmer 30B (1.0 and 1.5) for on-device agentic tasks via Core AI. A
 
 ## Muse Glimmer 1.5
 
-1.5 keeps the 1.0 text architecture and exports through the same decoder.
+1.5 keeps the 1.0 text architecture and exports through the same decoder. It is an instruct
+checkpoint: `llm-runner` applies its chat template by default.
 
 | Preset                      | Checkpoint                    | Weights                            |
 | --------------------------- | ----------------------------- | ---------------------------------- |
@@ -48,7 +49,9 @@ brew install uv
 
 ```bash
 # Defaults to macOS variant
-uv run coreai.llm.export muse-glimmer-30b
+uv run coreai.llm.export muse-glimmer-30b       # 1.0
+uv run coreai.llm.export muse-glimmer-1.5-30b   # 1.5, int4 per block of 32
+uv run coreai.llm.export muse-glimmer-1.5-30b-int4  # 1.5, Meta's QAT int4 codes
 ```
 
 **Options:**
@@ -105,5 +108,15 @@ Muse Glimmer 1.0:
 | ----- | ------------------------- | --------------------- | -------- | ---------------- |
 | 30B   | none (`float16`)          | 16.00                 | macOS    | 7.71             |
 | 30B   | [4-bit quantized][p-4bit] | 4.50                  | macOS    | 8.46             |
+
+Muse Glimmer 1.5, on the Core AI PyTorch models (MPS, float16, 4096-token window, no chat template), next to the
+HuggingFace model (`bfloat16`, CUDA) under the same lm-evaluation-harness settings. tinyMMLU is the 100-question
+MMLU subset, zero-shot:
+
+| Model | Compression                  | Bits Per Weight (BPW) | Platform | Perplexity Score | tinyMMLU |
+| ----- | ---------------------------- | --------------------- | -------- | ---------------- | -------- |
+| 30B   | HuggingFace (`bfloat16`)     | 16.00                 | —        | 8.33             | 76.25    |
+| 30B   | none (`float16`)             | 16.00                 | macOS    | 8.33             | 76.25    |
+| 30B   | [4-bit quantized][p-4bit]    | 4.50                  | macOS    | 8.93             | 75.77    |
 
 [p-4bit]: ../README.md#quantization-options
