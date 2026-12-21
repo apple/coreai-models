@@ -145,9 +145,32 @@ def test_every_macos_class_accepts_or_refuses_batched_mask(monkeypatch) -> None:
     for model_type, entry in entries:
         if "attn_mask" in inspect.signature(entry.macos_class.forward).parameters:
             _resolve_batched(monkeypatch, model_type, entry)
+            # Accepted, so build_model will pass use_attention_mask to the macOS factory.
+            factory = inspect.signature(entry.macos_class.from_hf_memory_efficient).parameters
+            assert "use_attention_mask" in factory or any(
+                p.kind is p.VAR_KEYWORD for p in factory.values()
+            ), model_type
         else:
             with pytest.raises(ValueError, match=f"not supported for '{model_type}'"):
                 _resolve_batched(monkeypatch, model_type, entry)
+
+
+def test_factory_without_use_attention_mask_is_refused(monkeypatch) -> None:
+    """A class whose forward takes ``attn_mask`` but whose factory override predates the flag is
+    refused at resolve time, not with a ``TypeError`` once the weights are loading."""
+    from coreai_models.models.registry import get_model_entry
+
+    entry = get_model_entry("qwen3")
+
+    class OldFactory(entry.macos_class):  # type: ignore[misc, valid-type]
+        @classmethod
+        def from_hf_memory_efficient(cls, model_id, max_context_length=None, target_dtype=None):  # type: ignore[override]
+            raise AssertionError("not reached")
+
+    assert "attn_mask" in inspect.signature(OldFactory.forward).parameters
+    monkeypatch.setattr(entry, "macos_class", OldFactory)
+    with pytest.raises(ValueError, match="from_hf_memory_efficient takes no use_attention_mask"):
+        _resolve_batched(monkeypatch, "qwen3", entry)
 
 
 def test_qwen2_refuses_batched_mask(monkeypatch) -> None:

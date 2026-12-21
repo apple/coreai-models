@@ -367,20 +367,38 @@ def warn_on_oversized_gather_tables(model: torch.nn.Module) -> None:
 
 
 def _check_attention_mask_support(config: ExportConfig, model_class: Any, model_type: str) -> None:
-    """Refuse an ``attn_mask`` export for a model class whose ``forward`` takes no ``attn_mask``.
+    """Refuse an ``attn_mask`` export for a model class that cannot build or run one.
+
+    The class's ``forward`` must take ``attn_mask``, and the factory ``build_model`` calls for the
+    variant (``from_hf_memory_efficient`` on macOS, ``from_hf`` otherwise) must take
+    ``use_attention_mask``; a factory override that predates the flag would otherwise fail with a
+    ``TypeError`` only once the weights are loading.
 
     Raises:
-        ValueError: if ``config`` emits an ``attn_mask`` input and ``model_class.forward`` does
-            not accept one.
+        ValueError: if ``config`` emits an ``attn_mask`` input and the class cannot take it.
     """
     if not config.emits_attn_mask:
         return
+    mode = config.attention_mask_mode.value
     if "attn_mask" not in inspect.signature(model_class.forward).parameters:
         raise ValueError(
-            f"attention_mask_mode={config.attention_mask_mode.value!r} is not supported for "
+            f"attention_mask_mode={mode!r} is not supported for "
             f"'{model_type}' ({model_class.__name__}): its forward takes no attn_mask input. "
             "Use --attention-mask default."
         )
+    factory_name = "from_hf_memory_efficient" if config.variant == "macOS" else "from_hf"
+    if not _accepts_keyword(getattr(model_class, factory_name), "use_attention_mask"):
+        raise ValueError(
+            f"attention_mask_mode={mode!r} is not supported for "
+            f"'{model_type}' ({model_class.__name__}): its {factory_name} takes no "
+            "use_attention_mask argument. Use --attention-mask default."
+        )
+
+
+def _accepts_keyword(function: Any, name: str) -> bool:
+    """Whether ``function`` takes the keyword argument ``name``, by name or through ``**kwargs``."""
+    parameters = inspect.signature(function).parameters
+    return name in parameters or any(p.kind is p.VAR_KEYWORD for p in parameters.values())
 
 
 def _stream_weights_kwargs(config: ExportConfig, model_class: Any) -> dict[str, bool]:
