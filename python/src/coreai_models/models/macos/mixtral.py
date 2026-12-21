@@ -66,7 +66,15 @@ class Attention(nn.Module):
         )
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
-        self.sdpa = SDPA(is_causal=True, scale=head_dim**-0.5)
+        # Same predicate as macOS Mistral and HF's sliding_window_causal_mask_function.
+        # A window at least as wide as the context is the full causal mask, which is
+        # Mixtral-8x7B and 8x22B (sliding_window is null).
+        sliding_window = getattr(config, "sliding_window", None)
+        max_pos = getattr(config, "max_position_embeddings", None)
+        if sliding_window and max_pos and sliding_window < max_pos:
+            self.sdpa = SDPA(is_causal=True, scale=head_dim**-0.5, window_size=sliding_window)
+        else:
+            self.sdpa = SDPA(is_causal=True, scale=head_dim**-0.5)
         assert is_default_rope_scaling(config), f"unsupported rope_scaling: {config.rope_scaling}"
         self.rope = initialize_rope(base=resolve_rope_theta(config))
 
