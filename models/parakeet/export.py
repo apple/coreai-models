@@ -10,7 +10,7 @@
 #     "coreai-torch==0.4.3",
 #     "transformers[audio]>=5.9.0,<5.10.1",
 #     "protobuf",
-#     "torch<=2.13.0",
+#     "torch<2.14",
 # ]
 #
 # [tool.uv]
