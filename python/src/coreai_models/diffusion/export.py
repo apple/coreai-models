@@ -16,7 +16,7 @@ from coreai_models.diffusion.pipeline import (
     export_diffusion,
     resolve_palettization,
 )
-from coreai_models.diffusion.presets import DEFAULT_COMPRESSION_PRESET
+from coreai_models.diffusion.presets import DEFAULT_COMPRESSION_PRESET, list_presets
 from coreai_models.export.paths import default_export_dir
 from coreai_models.model_registry import try_lookup_preset, try_lookup_preset_by_hf_id
 
@@ -55,10 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compression",
         default=None,
-        help=(
-            "Compression preset name, JSON config, or 'none' "
-            "(list presets with coreai.llm.export --list-presets)"
-        ),
+        help=f"Compression preset ({', '.join(list_presets())}) or JSON config",
     )
     parser.add_argument(
         "--overwrite",
