@@ -407,5 +407,14 @@ def test_dataflow_reads_value_names_with_dots():
         "%add.1 = coreai.add %decomposable.broadcasting_mul, %arg1 : tensor<1xf16>",
         "coreai.return %add.1 : tensor<1xf16>",
     ]
-    assert _dataflow(ops) == _dataflow([ops[0], ops[1], ops[2]])
-    assert sum(_dataflow(ops).values()) == 3
+    # The same body under plain names: every operand resolves to the same defining op.
+    plain = [
+        "%0 = coreai.mul %arg0, %arg0 : tensor<1xf16>",
+        "%1 = coreai.add %0, %arg1 : tensor<1xf16>",
+        "coreai.return %1 : tensor<1xf16>",
+    ]
+    assert _dataflow(ops) == _dataflow(plain)
+    # A different operand gives a different multiset, so a regex that dropped or merged
+    # operands would not pass the check above.
+    other = [plain[0], plain[1].replace("%arg1", "%arg2"), plain[2]]
+    assert _dataflow(other) != _dataflow(plain)
