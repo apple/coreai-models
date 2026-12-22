@@ -87,6 +87,7 @@ from coreai_models.export.bundle import bundle_llm_asset
 from coreai_models.export.compression import palettize_pytorch_model
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.mlir_ops import (
+    place_state_reads_first,
     register_custom_torch_lowering,
     remove_functionalization,
 )
@@ -575,6 +576,7 @@ async def _convert_ladder_to_coreai(
     for name in ladder_programs:
         ctx = int(name.rsplit("_", 2)[1])
         coreai_program.set_hardware_constraints(name, forward_constraints(ctx))
+        place_state_reads_first(coreai_program, name)
 
     return coreai_program
 

@@ -65,6 +65,55 @@ struct StreamingTextDecoderTests {
         #expect(decoder.flush() == "\u{FFFD}")
     }
 
+    @Test("A run of U+FFFD streams before flush")
+    func streamsReplacementCharacterRun() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        // 0xFF never occurs in UTF-8, so each token decodes to a final U+FFFD of its own.
+        let deltas = [UInt8](repeating: 0xFF, count: 5).map { decoder.append(Int32($0)) }
+        #expect(deltas.contains { $0 != nil })
+        #expect(deltas.compactMap { $0 }.joined() + decoder.flush() == String(repeating: "\u{FFFD}", count: 5))
+    }
+
+    @Test(
+        "A character split over two or three tokens streams only once complete",
+        arguments: ["\u{00E9}", "\u{20AC}"])
+    func holdsShortPartialSequence(character: String) {
+        let bytes = Array(character.utf8)
+
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        #expect(decoder.append(Int32(UInt8(ascii: "a"))) == "a")
+        for byte in bytes.dropLast() {
+            #expect(decoder.append(Int32(byte)) == nil)
+        }
+        #expect(decoder.append(Int32(bytes.last!)) == character)
+        #expect(decoder.flush() == "")
+
+        // After a run of U+FFFD, the tokens before the last may stream earlier U+FFFD, never the character.
+        decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let run = [UInt8](repeating: 0xFF, count: 5)
+        let heldDeltas = (run + bytes.dropLast()).compactMap { decoder.append(Int32($0)) }
+        #expect(heldDeltas.allSatisfy { delta in delta.unicodeScalars.allSatisfy { $0 == "\u{FFFD}" } })
+        let last = decoder.append(Int32(bytes.last!))
+        #expect(last?.hasSuffix(character) == true)
+        let output = heldDeltas.joined() + (last ?? "") + decoder.flush()
+        #expect(output == String(repeating: "\u{FFFD}", count: 5) + character)
+    }
+
+    @Test("Runs of U+FFFD stream without duplicated or lost text")
+    func replacementCharacterRunsConcatenate() {
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let run = [UInt8](repeating: 0xFF, count: 5)
+        var tokens = Array("a ".utf8) + run + Array("\u{1F600} b ".utf8)
+        tokens += [0x80, 0x80]
+        tokens += Array("\u{FFFD}".utf8)
+        tokens += run.dropLast()
+        let deltas = tokens.compactMap { decoder.append(Int32($0)) }
+        let flushed = decoder.flush()
+        #expect(deltas.joined() + flushed == tokenizer.decode(tokens: tokens.map(Int.init)))
+        // Only the U+FFFD that an incomplete sequence could still change wait for flush.
+        #expect(flushed.unicodeScalars.count <= 3)
+    }
+
     @Test("Flush returns nothing when no text is held back")
     func flushAfterCompleteText() {
         var decoder = StreamingTextDecoder(tokenizer: tokenizer)

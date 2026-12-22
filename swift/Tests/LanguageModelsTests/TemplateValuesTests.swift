@@ -281,6 +281,26 @@ struct TemplateValuesTests {
         )
     }
 
+    // swift-jinja 3.4.0 or later: `| string` writes a mapping as Python's str() does. 2.x wrote
+    // keys and strings unquoted ({type: function, ...}), so a template that lists its tools with
+    // `tool | string` (SmolLM3's) showed the model a schema in neither Python nor JSON form.
+
+    @Test("A tool listed with `| string` reads as Python writes it (SmolLM3's template)")
+    func stringFilterWritesPythonRepr() throws {
+        let template = try Template("{{ tool | string }}")
+        let tool: [String: Any] = [
+            "type": "function",
+            "function": [
+                "name": "read", "description": "Read a file's contents",
+                "parameters": ["type": "object", "required": ["path"], "strict": true],
+            ],
+        ]
+        #expect(
+            try template.render(["tool": Value(any: tool)])
+                == #"{'function': {'description': "Read a file's contents", 'name': 'read', 'parameters': {'required': ['path'], 'strict': True, 'type': 'object'}}, 'type': 'function'}"#
+        )
+    }
+
     @Test("A tool result opens its turn, which needs loop.previtem (Qwen3.5's template)")
     func loopKnowsThePreviousItem() throws {
         let template = try Template(
