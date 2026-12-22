@@ -214,7 +214,7 @@ def _tiny_gemma2() -> torch.nn.Module:
         head_dim=16,
         query_pre_attn_scalar=16,
         sliding_window=4096,
-        attn_implementation="sdpa",
+        attn_implementation="eager",
     )
     src = Gemma2Model(cfg).eval()
     _randomize(src, seed=3)

@@ -42,6 +42,7 @@ from coreai_models.models.ios.gemma4_text import (  # noqa: E402
     _check_native_nbits,
     _check_native_widths,
     _compute_kv_layout,
+    _global_head_dim,
     _is_quantized_hf_model,
     _make_proj_conv,
     _native_mlp_nbits,
@@ -210,7 +211,7 @@ def _combined_rope(cfg, max_ctx: int, dtype: torch.dtype) -> Gemma4CombinedRoPE:
     as ``rope_cos``/``rope_sin`` rows."""
     return Gemma4CombinedRoPE(
         sliding_head_dim=cfg.head_dim,
-        global_head_dim=cfg.global_head_dim,
+        global_head_dim=_global_head_dim(cfg),
         max_cache_size=max_ctx,
         sliding_base=cfg.rope_parameters["sliding_attention"]["rope_theta"],
         global_base=cfg.rope_parameters["full_attention"]["rope_theta"],
@@ -226,7 +227,9 @@ def _chunked_prefill_logits(ios, hf, cfg, token_ids, q_len, S, ctx):
     seq = len(token_ids)
     rope = _combined_rope(cfg, ctx, DTYPE)
 
-    key_cache = torch.zeros(len(global_storing), 1, n_kv * cfg.global_head_dim, 1, ctx, dtype=DTYPE)
+    key_cache = torch.zeros(
+        len(global_storing), 1, n_kv * _global_head_dim(cfg), 1, ctx, dtype=DTYPE
+    )
     value_cache = key_cache.clone()
     skey_cache = torch.zeros(len(sliding_storing), 1, n_kv * cfg.head_dim, 1, S, dtype=DTYPE)
     svalue_cache = skey_cache.clone()
@@ -454,7 +457,7 @@ def test_emit_hidden_states_adds_the_final_hidden_output():
 
     def forward():
         key_cache = torch.zeros(
-            len(global_storing), 1, n_kv * cfg.global_head_dim, 1, ctx, dtype=DTYPE
+            len(global_storing), 1, n_kv * _global_head_dim(cfg), 1, ctx, dtype=DTYPE
         )
         skey_cache = torch.zeros(len(sliding_storing), 1, n_kv * cfg.head_dim, 1, S, dtype=DTYPE)
         with torch.no_grad():

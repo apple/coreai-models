@@ -250,7 +250,7 @@ def _memory_attention(
     output = output.transpose(0, 1)
     memory = memory.transpose(0, 1).unsqueeze(1)
     memory_position_embeddings = memory_position_embeddings.transpose(0, 1).unsqueeze(1)
-    rope_position_embeddings = memory_attention.rotary_emb()
+    rope_position_embeddings = memory_attention.rotary_emb(output, memory_attention.position_ids)
 
     for layer in memory_attention.layers:
         output = _memory_attention_layer(
