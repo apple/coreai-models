@@ -110,6 +110,20 @@ def truncate_layer_lists(config, num_layers: int) -> None:
             setattr(config, name, list(values[:num_layers]))
 
 
+def _reauthor_text_config(hf_config, max_context_length=None, num_layers=None):
+    """The text sub-config of ``hf_config``, with the context and the layer count overridden.
+
+    Mutates and returns the text config. ``num_layers`` also truncates the per-layer lists.
+    """
+    text_config = hf_config.text_config if hasattr(hf_config, "text_config") else hf_config
+    if max_context_length is not None:
+        text_config.max_position_embeddings = max_context_length
+    if num_layers is not None:
+        text_config.num_hidden_layers = num_layers
+        truncate_layer_lists(text_config, num_layers)
+    return text_config
+
+
 def _check_supported_text_config(config) -> None:
     """Refuse text-config values this decoder would otherwise ignore.
 
@@ -410,6 +424,16 @@ class MuseGlimmerModel(nn.Module):
         return h
 
 
+def _lm_head_logits(
+    lm_head: nn.Linear, softcap: float | None, hidden: torch.Tensor
+) -> torch.Tensor:
+    """The LM head's logits, softcapped (``tanh(x / cap) * cap``) when ``softcap`` is set."""
+    logits: torch.Tensor = lm_head(hidden)
+    if softcap:
+        logits = torch.tanh(logits / softcap) * softcap
+    return logits
+
+
 def _fractional_q4_module_names(num_layers: int) -> list[str]:
     """This model's names for the modules a fractional_q4 checkpoint quantizes: the token
     embedding, the LM head, and every attention (with its gate) and MLP projection."""
@@ -438,13 +462,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
 
     @classmethod
     def _get_reauthored_config(cls, hf_config, max_context_length=None, num_layers=None):
-        text_config = hf_config.text_config if hasattr(hf_config, "text_config") else hf_config
-        if max_context_length is not None:
-            text_config.max_position_embeddings = max_context_length
-        if num_layers is not None:
-            text_config.num_hidden_layers = num_layers
-            truncate_layer_lists(text_config, num_layers)
-        return text_config
+        return _reauthor_text_config(hf_config, max_context_length, num_layers)
 
     @override
     @classmethod
@@ -487,6 +505,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         hf_config_attr: str | None = "text_config",
         hf_state_dict_prefix: str = "model.language_model.",
         disable_embedding_quantization: bool = False,
+        use_attention_mask: bool = False,
         backend: BackendName = "huggingface",
         checkpoint_quantization: str | None = None,
     ) -> Self:
@@ -502,10 +521,15 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         pages the OS can evict rather than anonymous memory.
 
         Raises:
-            ValueError: if ``checkpoint_quantization`` and the checkpoint disagree.
+            ValueError: if ``use_attention_mask`` is set (this loader never builds the explicit
+                additive mask, so it refuses rather than ignores it), or if
+                ``checkpoint_quantization`` and the checkpoint disagree.
         """
         import re
 
+        # This loader never builds the explicit additive mask; refuse it rather than ignore it.
+        if use_attention_mask:
+            raise ValueError(f"{cls.__name__} does not support use_attention_mask=True.")
         model_dir = get_backend(backend).snapshot(
             resolve_download_id(huggingface_model_id_or_path, backend),
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
@@ -661,10 +685,34 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
 
     def _head(self, hidden: torch.Tensor) -> torch.Tensor:
         """The LM head and the optional logit softcap."""
-        logits: torch.Tensor = self.lm_head(hidden)
-        if self._softcap:
-            logits = torch.tanh(logits / self._softcap) * self._softcap
-        return logits
+        return _lm_head_logits(self.lm_head, self._softcap, hidden)
+
+    @classmethod
+    def create_cache_tensors(
+        cls,
+        config,
+        dtype: torch.dtype,
+        seq_len: int,
+        device: torch.device | str = "cpu",
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zeroed ``(global_k, global_v, sliding_k, sliding_v)`` caches for ``config``.
+
+        The global layers hold ``seq_len`` keys each, the sliding layers their ring of
+        ``config.sliding_window``. The layer counts follow the first ``num_hidden_layers``
+        entries of ``config.layer_types``, as the model's own layer split does.
+        """
+        layer_types = config.layer_types[: config.num_hidden_layers]
+        n_sliding = sum(1 for t in layer_types if t == "sliding_attention")
+        n_global = config.num_hidden_layers - n_sliding
+        heads, head_dim = config.num_key_value_heads, config.head_dim
+        global_shape = (n_global, 1, heads, seq_len, head_dim)
+        ring_shape = (n_sliding, 1, heads, config.sliding_window, head_dim)
+        return (
+            torch.zeros(global_shape, dtype=dtype, device=device),
+            torch.zeros(global_shape, dtype=dtype, device=device),
+            torch.zeros(ring_shape, dtype=dtype, device=device),
+            torch.zeros(ring_shape, dtype=dtype, device=device),
+        )
 
     @override
     def new_eager_state(
@@ -672,12 +720,7 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
     ) -> EagerState:
         """Global caches for ``max_seq_len`` tokens (default: the context) and the sliding ring."""
         seq_len = max_seq_len or self.config.max_position_embeddings
-        heads, head_dim = self.config.num_key_value_heads, self.config.head_dim
-        global_shape = (self.model.n_global_layers, 1, heads, seq_len, head_dim)
-        ring_shape = (self.model.n_sliding_layers, 1, heads, self.config.sliding_window, head_dim)
-        with torch.device(device):
-            shapes = (global_shape, global_shape, ring_shape, ring_shape)
-            return EagerState(tuple(torch.zeros(shape, dtype=dtype) for shape in shapes))
+        return EagerState(self.create_cache_tensors(self.config, dtype, seq_len, device))
 
     @override
     @BaseForCausalLM.cast_logits_bfloat16_to_float16
@@ -744,26 +787,10 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         Global caches are dynamic at ``spec.cache_seq_len`` (grow up to context).
         Sliding caches are STATIC at ``config.sliding_window`` -- they never grow.
         """
-        n_global = self.model.n_global_layers
-        n_sliding = self.model.n_sliding_layers
-        n_kv_heads = config.num_key_value_heads
-        head_dim = config.head_dim
-        window_size = config.sliding_window
-
         input_ids = torch.randint(1, config.vocab_size, (1, spec.query_len), dtype=torch.int32)
         position_ids = torch.arange(spec.query_len + spec.offset, dtype=torch.int32).unsqueeze(0)
-
-        global_k_cache = torch.zeros(
-            n_global, 1, n_kv_heads, spec.cache_seq_len, head_dim, dtype=target_dtype
-        )
-        global_v_cache = torch.zeros(
-            n_global, 1, n_kv_heads, spec.cache_seq_len, head_dim, dtype=target_dtype
-        )
-        sliding_k_cache = torch.zeros(
-            n_sliding, 1, n_kv_heads, window_size, head_dim, dtype=target_dtype
-        )
-        sliding_v_cache = torch.zeros(
-            n_sliding, 1, n_kv_heads, window_size, head_dim, dtype=target_dtype
+        global_k_cache, global_v_cache, sliding_k_cache, sliding_v_cache = (
+            self.create_cache_tensors(config, target_dtype, spec.cache_seq_len)
         )
 
         return {
@@ -946,9 +973,7 @@ class MuseGlimmerForCausalLMWithDrafter(MuseGlimmerForCausalLM):
             input_ids, position_ids, global_cache, sliding_cache, prefill_mode=self.prefill_mode
         )
 
-        logits = self.lm_head(hidden)
-        if self._softcap:
-            logits = torch.tanh(logits / self._softcap) * self._softcap
+        logits = _lm_head_logits(self.lm_head, self._softcap, hidden)
 
         fused = self.encoder_fc(torch.cat(extracted, dim=-1))
         drafter_features = self.encoder_norm(fused)
@@ -1047,13 +1072,7 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
     @classmethod
     @override
     def _get_reauthored_config(cls, hf_config, max_context_length=None, num_layers=None):
-        text_config = hf_config.text_config if hasattr(hf_config, "text_config") else hf_config
-        if max_context_length is not None:
-            text_config.max_position_embeddings = max_context_length
-        if num_layers is not None:
-            text_config.num_hidden_layers = num_layers
-            truncate_layer_lists(text_config, num_layers)
-        return text_config
+        return _reauthor_text_config(hf_config, max_context_length, num_layers)
 
     @override
     @classmethod
@@ -1195,10 +1214,7 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
     ) -> torch.Tensor:
         cache = KVCache(k_cache, v_cache)
         out = self.model(inputs_embeds, position_ids, cache)
-        logits = self.lm_head(out)
-        if self._softcap:
-            logits = torch.tanh(logits / self._softcap) * self._softcap
-        return logits
+        return _lm_head_logits(self.lm_head, self._softcap, out)
 
     @override
     def build_reference_inputs(

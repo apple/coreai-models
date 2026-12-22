@@ -25,7 +25,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -43,6 +42,7 @@ from coreai_models.export.bundle import write_tokenizer
 from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.paths import default_export_dir
+from coreai_models.models.base import resolve_safetensors_files
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
 from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
 from coreai_models.models.macos.qwen3_vl import Qwen3VLForCausalLMEmbeddings
@@ -137,19 +137,6 @@ SUPPORTED_MODELS: dict[str, VLMSpec] = {
 # ---------------------------------------------------------------------------
 
 
-def _get_safetensors_files(model_dir: str) -> list[str]:
-    index_path = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.exists(index_path):
-        with open(index_path) as f:
-            idx = json.load(f)
-        shards = sorted(set(idx["weight_map"].values()))
-        return [os.path.join(model_dir, s) for s in shards]
-    single = os.path.join(model_dir, "model.safetensors")
-    if os.path.exists(single):
-        return [single]
-    raise FileNotFoundError(f"No safetensors in {model_dir}")
-
-
 def load_model_from_safetensors(
     model_class: type,
     hf_config,
@@ -183,7 +170,7 @@ def load_model_from_safetensors(
         "model.vision_projection.",
     )
     layer_pattern = re.compile(r"layers\.(\d+)\.")
-    st_files = _get_safetensors_files(model_dir)
+    st_files = resolve_safetensors_files(model_dir)
 
     state_dict: dict[str, torch.Tensor] = {}
     for path in st_files:
@@ -284,7 +271,7 @@ class EmbedTokensNormed(torch.nn.Module):
 def _load_embed_weight(model_dir: str) -> torch.Tensor:
     """Read the f16 embed_tokens weight table [vocab, hidden] from safetensors."""
     embed_key = "model.language_model.embed_tokens.weight"
-    for path in _get_safetensors_files(model_dir):
+    for path in resolve_safetensors_files(model_dir):
         with safe_open(path, framework="pt", device="cpu") as f:
             if embed_key in f.keys():  # noqa: SIM118 — safe_open has no __contains__
                 return f.get_tensor(embed_key).to(torch.float16)

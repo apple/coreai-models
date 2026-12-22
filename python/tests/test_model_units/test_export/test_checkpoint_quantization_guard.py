@@ -20,7 +20,6 @@ from coreai_models.models.macos.muse_glimmer import (
     MuseGlimmerForCausalLM,
     MuseGlimmerForCausalLMEmbeddings,
 )
-from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
 from coreai_models.vlm.export import load_model_from_safetensors
 
 from ..test_models._tiny_muse_glimmer import (
@@ -33,9 +32,9 @@ _INT4 = {"quant_method": "fractional_q4", "format": "packed", "bits": 4, "group_
 _NATIVE = {"compression": "native_quantized"}
 
 
-def _resolve(monkeypatch, *, quantization=_INT4, model_type="muse_glimmer", **options):  # type: ignore[no-untyped-def]
+def _resolve(monkeypatch, *, quantization=_INT4, **options):  # type: ignore[no-untyped-def]
     hf_config = SimpleNamespace(
-        model_type=model_type,
+        model_type="muse_glimmer",
         text_config=SimpleNamespace(vocab_size=64),
         vocab_size=64,
         quantization_config=quantization,
@@ -51,18 +50,12 @@ def _resolve(monkeypatch, *, quantization=_INT4, model_type="muse_glimmer", **op
     ("options", "match"),
     [
         ({"compression": "4bit"}, "--compression native_quantized"),
-        ({"compression": "none"}, "--compression native_quantized"),
-        (
-            {"compression": "my_recipe", "compression_config_object": object()},
-            "--compression native_quantized",
-        ),
         ({**_NATIVE, "quantization": None}, "declares quant_method None"),
-        ({**_NATIVE, "model_type": "qwen3"}, "Qwen3ForCausalLM imports none"),
-        ({**_NATIVE, "quantization_mode": "eager"}, "--quantization-mode does not apply"),
         ({**_NATIVE, "compute_precision": "bfloat16"}, "float16 or float32"),
+        ({**_NATIVE, "quantization_mode": "eager"}, "--quantization-mode does not apply"),
         ({**_NATIVE, "with_drafter": True}, "--with-drafter"),
     ],
-    ids=["4bit", "none", "yaml", "float", "qwen3", "eager", "bf16", "drafter"],
+    ids=["packed-under-float", "float-under-native", "bf16", "eager", "drafter"],
 )
 def test_resolve_refuses(monkeypatch, options, match):
     with pytest.raises(ValueError, match=match):
@@ -91,20 +84,18 @@ def test_native_quantized_resolves_and_hands_the_import_to_the_loader(monkeypatc
     ("load", "match"),
     [
         (MuseGlimmerForCausalLM.from_hf_memory_efficient, "native_quantized"),
-        (MuseGlimmerForCausalLMEmbeddings.from_hf_memory_efficient, "fractional_q4"),
         (
             lambda path: load_model_from_safetensors(
                 MuseGlimmerForCausalLMEmbeddings,
                 SimpleNamespace(quantization_config=_INT4),
-                path,
+                str(path),
                 128,
                 None,
             ),
             "fractional_q4",
         ),
-        (MuseGlimmerVisionModel.from_pretrained, "vision encoder"),
     ],
-    ids=["text", "vl-text", "vl-safetensors", "vision"],
+    ids=["text", "vl-safetensors"],
 )
 def test_loaders_refuse_a_packed_checkpoint(tmp_path, monkeypatch, load, match):
     save_tiny_int4_checkpoint(tmp_path, tiny_int4_config())

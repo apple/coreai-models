@@ -3,12 +3,11 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-"""Tiny Muse Glimmer 1.5 decoders, a packed INT4 checkpoint, and the Swift prefill schedule.
+"""Tiny Muse Glimmer 1.5 decoders and a packed INT4 checkpoint, shared by the Muse tests.
 
 The configs are the published 1.5 ``text_config`` with only the sizes and the window shrunk.
-``swift_schedule`` mirrors how the Swift engines run a conversation: all but the last prompt
-token go through ``prefill`` in chunks that end at ring boundaries (``prefillChunkSizes`` in
-``PrefillGraph.swift``), then each remaining token is one ``main`` step.
+``swift_schedule`` mirrors how the Swift engines run a conversation (``prefillChunkSizes`` in
+``PrefillGraph.swift``): prefill chunks end at ring boundaries, then each token is one ``main``.
 """
 
 from __future__ import annotations
@@ -34,23 +33,19 @@ from coreai_models._constants import (
 )
 from coreai_models.models.macos import muse_glimmer
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
-from coreai_models.primitives.macos.fractional_q4 import dequantize_fractional_q4
+from coreai_models.primitives.macos.fractional_q4 import unpack_fractional_q4
 
-#: ``config.json`` and ``processor_config.json`` of
-#: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B (Apache 2.0), lists reflowed.
+#: ``config.json`` of https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B (Apache 2.0).
 MUSE_GLIMMER_1_5_DIR = Path(__file__).parent / "data" / "muse_glimmer_1_5"
 
 #: The ring decoder's states, in ``muse_caches`` order.
 STATE_NAMES = (KEY_CACHE_NAME, VALUE_CACHE_NAME, SLIDING_KEY_CACHE_NAME, SLIDING_VALUE_CACHE_NAME)
 
-#: Swift's default prefill chunk (``defaultPrefillChunkSize``); the ring caps it at the window.
-SWIFT_PREFILL_CHUNK = 2048
-
 #: Two turns of (prompt tokens, decoded tokens): 4197 positions, the second turn starting
 #: mid-ring (2093 % 64 == 45).
 LONG_TURNS = [(2085, 8), (2100, 4)]
 
-#: The packed checkpoint's weight group, and its key prefix for the text decoder.
+#: The packed checkpoint's weight group (``packed_quant_config.json``), and the text key prefix.
 GROUP = 256
 PREFIX = "model.language_model."
 
@@ -97,12 +92,9 @@ def tiny_int4_config(**overrides) -> SimpleNamespace:
     return tiny_muse_glimmer_1_5_config(**(fields | overrides))
 
 
-def random_tiny_muse_glimmer(config, seed: int = 0):  # type: ignore[no-untyped-def]
-    """A float32 ``MuseGlimmerForCausalLM`` with seeded random weights.
-
-    The four ``1 + w`` sandwich norms get small random ``w``; ``qk_norm`` is ones, as the loader
-    sets it (the checkpoint has no tensor for it).
-    """
+def random_tiny_muse_glimmer(config, seed: int = 0) -> MuseGlimmerForCausalLM:
+    """A float32 ``MuseGlimmerForCausalLM`` with seeded random weights, the ``1 + w`` sandwich
+    norms small and ``qk_norm`` ones, as the loader sets it (the checkpoint has no tensor)."""
     torch.manual_seed(seed)
     model = MuseGlimmerForCausalLM(config, model_device="cpu").float().eval()
     with torch.no_grad():
@@ -116,20 +108,7 @@ def random_tiny_muse_glimmer(config, seed: int = 0):  # type: ignore[no-untyped-
 
 def muse_caches(model, config, max_ctx: int, dtype: torch.dtype):  # type: ignore[no-untyped-def]
     """Zeroed (global_k, global_v, sliding_k, sliding_v) caches for ``model``."""
-
-    def zeros(n_layers: int, seq_len: int) -> torch.Tensor:
-        return torch.zeros(
-            n_layers, 1, config.num_key_value_heads, seq_len, config.head_dim, dtype=dtype
-        )
-
-    n_global, n_sliding = model.model.n_global_layers, model.model.n_sliding_layers
-    window = config.sliding_window
-    return (
-        zeros(n_global, max_ctx),
-        zeros(n_global, max_ctx),
-        zeros(n_sliding, window),
-        zeros(n_sliding, window),
-    )
+    return model.create_cache_tensors(config, dtype, max_ctx)
 
 
 @dataclass(frozen=True)
@@ -141,20 +120,18 @@ class Step:
     end: int
 
 
-def swift_schedule(
-    turns: list[tuple[int, int]], ring: int | None, chunk_size: int = SWIFT_PREFILL_CHUNK
-) -> list[Step]:
+def swift_schedule(turns: list[tuple[int, int]], ring: int | None) -> list[Step]:
     """The steps for ``turns`` of ``(prompt_tokens, decoded_tokens)``, as Swift runs them.
 
-    Prefill chunks end at ring boundaries; ``ring=None`` is the VL decoder's schedule, plain
-    2048-token chunks, so one chunk spans many windows.
+    Prefill chunks are Swift's 2048 tokens, cut at ring boundaries; ``ring=None`` is the VL
+    decoder's schedule, plain 2048-token chunks, so one chunk spans many windows.
     """
     steps: list[Step] = []
     position = 0
     for prompt, decoded in turns:
         remaining = prompt - 1
         while remaining > 0:
-            size = min(chunk_size, remaining, ring - position % ring if ring else remaining)
+            size = min(2048, remaining, ring - position % ring if ring else remaining)
             steps.append(Step(PREFILL_GRAPH_NAME, position, position + size))
             position += size
             remaining -= size
@@ -186,8 +163,8 @@ def normed_embeddings(text_model, input_ids, eps: float) -> torch.Tensor:  # typ
 
 
 def run_embeds_schedule_eager(model, config, embeds, steps, max_ctx: int) -> torch.Tensor:  # type: ignore[no-untyped-def]
-    """``run_schedule_eager`` for the inputs_embeds decoder over zeroed linear caches in
-    ``embeds.dtype``. It has one graph, so prefill chunks run on ``main`` too."""
+    """``run_schedule_eager`` for the inputs_embeds decoder over zeroed linear caches. It has one
+    graph, so prefill chunks run on ``main`` too."""
     shape = (config.num_hidden_layers, 1, config.num_key_value_heads, max_ctx, config.head_dim)
     k = torch.zeros(shape, dtype=embeds.dtype)
     v = torch.zeros_like(k)
@@ -259,13 +236,12 @@ def quantize_fractional_q4(
 
 
 def save_tiny_int4_checkpoint(
-    path: Path, config: SimpleNamespace, *, quantized: bool = True, seed: int = 0
+    path: Path, config: SimpleNamespace, seed: int = 0
 ) -> dict[str, torch.Tensor]:
     """Write a packed checkpoint of ``config`` to ``path``; return the tensors written.
 
     Every Linear and Embedding is packed by the spec, the norms are bfloat16, and one INT8
-    vision tensor stands in for the vision tower, which the text loaders must skip.
-    ``quantized=False`` leaves ``quantization_config`` out of config.json.
+    tensor stands in for the vision tower, which the text loaders must skip.
     """
     torch.manual_seed(seed)
     model = MuseGlimmerForCausalLM(config, model_device="meta")
@@ -285,14 +261,17 @@ def save_tiny_int4_checkpoint(
     tensors["model.vision_tower.layers.0.attn.v_proj.weight"] = torch.randint(
         -127, 128, (32, 32), dtype=torch.int8
     )
-    raw: dict = {"model_type": "muse_glimmer", "text_config": vars(config), "vision_config": {}}
-    if quantized:
-        raw["quantization_config"] = {
+    raw = {
+        "model_type": "muse_glimmer",
+        "text_config": vars(config),
+        "vision_config": {},
+        "quantization_config": {
             "quant_method": "fractional_q4",
             "format": "packed",
             "bits": 4,
             "group_size": GROUP,
-        }
+        },
+    }
     path.mkdir(parents=True, exist_ok=True)
     (path / "config.json").write_text(json.dumps(raw))
     save_file(tensors, str(path / "model.safetensors"))
@@ -317,6 +296,20 @@ def load_int4_model(
     return MuseGlimmerForCausalLM.from_hf_memory_efficient(
         str(path), target_dtype=dtype, checkpoint_quantization="fractional_q4"
     ).eval()
+
+
+def dequantize_fractional_q4(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """The weights ``[N, K]`` as the checkpoint defines them: ``(q + offset) * scale`` in float32,
+    cast to ``dtype``. bfloat16, the default, is the trained values bit for bit."""
+    rows = packed.shape[0]
+    q = unpack_fractional_q4(packed).float().view(rows, -1, GROUP)
+    weight = (q + offset.float()[..., None]) * scale.float()[..., None]
+    return weight.view(rows, -1).to(dtype)
 
 
 def dense_reference_model(
@@ -346,12 +339,10 @@ def dense_reference_model(
 
 
 def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no-untyped-def]
-    """A float16 graph strays from float32 no further than a few times float16 eager does, in size
-    (plus 1e-2 of the range) and in direction (mean per-row cosine miss within mean_room times
-    float16 eager's mean, plus 1e-4; worst row under 0.05). Two float16 implementations (CPU eager,
-    the graph) each drift about that far from float32, in different directions, and how far depends
-    on the GPU; the runtime bundled with coreai-core rounds further still, so it gets more
-    room. A wrong cache slot or window costs far more than either bound."""
+    """A float16 graph strays from float32 no further than a few times float16 eager does: in size
+    (plus 1e-2 of the range) and in direction (mean per-row cosine miss, plus 1e-4; worst row under
+    0.05). Two float16 implementations drift about that far, in different directions. The bundled
+    runtime rounds further, so it gets more room. A wrong cache slot or window costs far more."""
     from tests._runner_infra.testing_utils import uses_os_coreai
 
     room = 2 if uses_os_coreai() else 4
@@ -366,8 +357,7 @@ def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no
     miss16 = 1 - cosine(want16.float(), want32, dim=-1)
     miss = 1 - cosine(got, want32, dim=-1)
     # Per row the bundled runtime rounds about 5.5x further than float16 eager (median; p99 ~24x),
-    # so a max-over-rows bound fails at random as more rows are checked. Bound the mean instead,
-    # and guard the worst row: a wrong cache slot or window costs ~0.15 on average.
+    # so bound the mean and guard only the worst row.
     mean_room = 2 if uses_os_coreai() else 8
     assert miss.mean().item() < mean_room * miss16.mean().item() + 1e-4, (
         f"cosine: mean 1 - {miss.mean().item():.4g}, "

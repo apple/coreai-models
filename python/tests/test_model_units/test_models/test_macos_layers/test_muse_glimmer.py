@@ -18,9 +18,7 @@ import torch
 from coreai_models.models.macos.muse_glimmer import (
     MuseGlimmerForCausalLM,
     MuseGlimmerForCausalLMEmbeddings,
-    _sliding_window_mask,
 )
-from coreai_models.primitives.macos.cache import KVCache, RingKVCache, linear_window_causal_mask
 
 from .._tiny_muse_glimmer import muse_glimmer_1_5_text_config, tiny_muse_glimmer_1_5_config
 
@@ -28,38 +26,8 @@ _DECODERS = (MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings)
 
 
 def _make_glimmer_config(**overrides) -> SimpleNamespace:
-    defaults = dict(
-        hidden_size=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        num_hidden_layers=8,
-        intermediate_size=128,
-        vocab_size=200,
-        max_position_embeddings=32,
-        head_dim=16,
-        attention_bias=False,
-        hidden_activation="silu",
-        rms_norm_eps=1e-5,
-        sliding_window=8,
-        final_logit_softcapping=20.0,
-        tie_word_embeddings=False,
-        output_multiplier=0.196,
-        post_norm_eps=1e-8,
-        qk_scale_factor=3.87,
-        layer_types=[
-            "sliding_attention",
-            "sliding_attention",
-            "sliding_attention",
-            "full_attention",
-            "sliding_attention",
-            "sliding_attention",
-            "sliding_attention",
-            "full_attention",
-        ],
-        layer_rope_theta=[500000, 500000, 500000, 0, 500000, 500000, 500000, 0],
-    )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+    """The tiny published-1.5 config (8 layers, window 64); see ``tiny_muse_glimmer_1_5_config``."""
+    return tiny_muse_glimmer_1_5_config(**overrides)
 
 
 def _make_caches(
@@ -69,20 +37,9 @@ def _make_caches(
 
     Returns (global_k, global_v, sliding_k, sliding_v).
     """
-    n_kv_heads = config.num_key_value_heads
-    head_dim = config.head_dim
-    max_seq = config.max_position_embeddings
-    window = config.sliding_window
-
-    # Count layers per pool
-    n_global = sum(1 for t in config.layer_types if t == "full_attention")
-    n_sliding = sum(1 for t in config.layer_types if t == "sliding_attention")
-
-    global_k = torch.zeros(n_global, 1, n_kv_heads, max_seq, head_dim, dtype=dtype)
-    global_v = torch.zeros(n_global, 1, n_kv_heads, max_seq, head_dim, dtype=dtype)
-    sliding_k = torch.zeros(n_sliding, 1, n_kv_heads, window, head_dim, dtype=dtype)
-    sliding_v = torch.zeros(n_sliding, 1, n_kv_heads, window, head_dim, dtype=dtype)
-    return global_k, global_v, sliding_k, sliding_v
+    return MuseGlimmerForCausalLM.create_cache_tensors(
+        config, dtype, config.max_position_embeddings
+    )
 
 
 class TestMuseGlimmerForCausalLM:
@@ -325,65 +282,3 @@ class TestMuseGlimmer15Config:
         for model_class in _DECODERS:
             with pytest.raises(ValueError, match=match):
                 model_class(config, model_device="meta")
-
-
-_WINDOW = 8
-_OFFSET = 2 * _WINDOW  # the ring has wrapped twice, so every row's p - W is cached
-
-
-@pytest.mark.parametrize(
-    "ring, query_len",
-    [(True, 1), (True, _WINDOW), (False, 1), (False, _WINDOW)],
-    ids=["ring-decode", "ring-prefill", "linear-decode", "linear-prefill"],
-)
-def test_sliding_window_boundary(ring, query_len):
-    """A sliding query at p reads the keys at (p - W, p]: perturbing the cached key at p - W leaves
-    its row unchanged, perturbing p - W + 1 changes it. The ring is the text decoder's cache; the
-    linear cache with the window in SDPA is the VL decoder's."""
-    config = tiny_muse_glimmer_1_5_config(sliding_window=_WINDOW)
-    model_class = MuseGlimmerForCausalLM if ring else MuseGlimmerForCausalLMEmbeddings
-    attn = model_class(config, model_device="cpu").float().eval().model.layers[0].self_attn
-    assert attn.is_sliding == ring  # layer 0 is sliding; the linear path masks the window
-    torch.manual_seed(0)
-    capacity = _WINDOW if ring else _OFFSET + query_len
-    x = torch.randn(1, query_len, config.hidden_size)
-    kv = torch.randn(2, 1, 1, config.num_key_value_heads, capacity, config.head_dim)
-    position_ids = torch.arange(_OFFSET + query_len, dtype=torch.int32).unsqueeze(0)
-
-    def attend(position: int | None = None) -> torch.Tensor:
-        k, v = kv.clone()
-        if position is not None:
-            index = position % _WINDOW if ring else position
-            k[0, 0, :, index] += 1.0
-            v[0, 0, :, index] += 1.0
-        with torch.no_grad():
-            if not ring:
-                mask = linear_window_causal_mask(query_len, capacity, _OFFSET, _WINDOW, x.device)
-                return attn(
-                    x,
-                    position_ids,
-                    _OFFSET,
-                    query_len,
-                    global_cache=KVCache(k, v),
-                    attn_mask=mask,
-                )
-            prefill = query_len > 1
-            mask = _sliding_window_mask(prefill, query_len, capacity, _OFFSET, _WINDOW, x.device)
-            ring_cache = RingKVCache(k, v)
-            return attn(
-                x,
-                position_ids,
-                _OFFSET,
-                query_len,
-                sliding_kv_cache=ring_cache,
-                sliding_mask=mask,
-                prefill_mode=prefill,
-            )
-
-    base = attend()
-    for row in range(query_len):
-        p = _OFFSET + row
-        # Outside the window the key gets exactly zero weight, so the row is unchanged.
-        torch.testing.assert_close(attend(p - _WINDOW)[:, row], base[:, row], rtol=0, atol=1e-6)
-        if p - _WINDOW + 1 < _OFFSET:  # otherwise that key is in this chunk, not the cache
-            assert (attend(p - _WINDOW + 1)[:, row] - base[:, row]).abs().max() > 1e-3

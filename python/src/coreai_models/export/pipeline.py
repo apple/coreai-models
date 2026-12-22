@@ -54,7 +54,6 @@ from coreai_models.export.presets import (
 )
 from coreai_models.hub import FULL_PATTERNS, SNAPSHOT_PATTERNS, BackendName, resolve_local
 from coreai_models.model_registry import ModelPreset
-from coreai_models.models.macos.muse_glimmer import truncate_layer_lists
 from coreai_models.models.registry import ModelEntry, get_model_entry
 
 logger = logging.getLogger(__name__)
@@ -390,8 +389,6 @@ def resolve_model(config: ExportConfig) -> ResolvedModel:
         hf_config.max_position_embeddings = max_context_length
     if config.num_layers is not None:
         hf_config.num_hidden_layers = config.num_layers
-        if model_type in ("muse_glimmer", "muse_glimmer_text"):
-            truncate_layer_lists(hf_config, config.num_layers)
 
     # ---- 3. Resolve compression preset ----
     imports_checkpoint_quantization = False

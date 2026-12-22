@@ -60,7 +60,6 @@ import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 
-from coreai_models._hf import refuse_import_only_checkpoint
 from coreai_models.models.base import (
     load_tensors_for_keys,
     resolve_safetensors_files,
@@ -573,16 +572,6 @@ class MuseGlimmerMultiModalProjector(nn.Module):
 
 _SUPPORTED_VISION_LAYER_TYPES = frozenset({"window_attention", "full_attention"})
 
-# vision_config keys the encoder does not read, and why none of them changes image features.
-# Every other key is either read by ``from_pretrained`` or checked here.
-_VISION_CONFIG_IGNORED_KEYS = {
-    "model_type": "identifies the block; the loader does not dispatch on it",
-    "max_position_embeddings": (
-        "the position table is sized by pos_emb_height * pos_emb_width, which is read"
-    ),
-    "video_compression_ratio": "used by video only; this encoder takes single images",
-}
-
 
 def _check_supported_vision_config(raw_config: dict) -> None:
     """Refuse vision and projector values this encoder would otherwise ignore.
@@ -773,7 +762,6 @@ class MuseGlimmerVisionModel(nn.Module):
         # --- 2. Read configs ---
         with open(os.path.join(model_dir, "config.json")) as f:
             raw_config = json.load(f)
-        refuse_import_only_checkpoint(raw_config, "The Muse Glimmer vision encoder export")
 
         _check_supported_vision_config(raw_config)
         vision_cfg = raw_config["vision_config"]

@@ -23,7 +23,6 @@ import torch.nn.functional as F
 
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
 from coreai_models.models.macos.muse_glimmer_vision import (
-    _VISION_CONFIG_IGNORED_KEYS,
     MuseGlimmerVisionModel,
     VisionPatchEmbedder,
     _check_supported_vision_config,
@@ -45,30 +44,13 @@ from .._tiny_muse_glimmer import (
 
 
 def _make_glimmer_config(**overrides) -> SimpleNamespace:
-    """Minimal Muse Glimmer config for fast unit tests (tiny dims)."""
-    defaults = dict(
-        hidden_size=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+    """The tiny published-1.5 config with two layers: one sliding, one NoPE full attention."""
+    two_layers = dict(
         num_hidden_layers=2,
-        intermediate_size=128,
-        vocab_size=200,
-        max_position_embeddings=32,
-        head_dim=16,
-        attention_bias=False,
-        hidden_activation="silu",
-        rms_norm_eps=1e-5,
-        sliding_window=8,
-        final_logit_softcapping=20.0,
-        tie_word_embeddings=False,
-        output_multiplier=0.196,
-        post_norm_eps=1e-8,
-        qk_scale_factor=3.87,
         layer_types=["sliding_attention", "full_attention"],
         layer_rope_theta=[500000, 0],
     )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+    return tiny_muse_glimmer_1_5_config(**(two_layers | overrides))
 
 
 class TestMuseGlimmerForCausalLMEmbeddings:
@@ -183,34 +165,33 @@ class TestMuseGlimmerForCausalLMEmbeddings:
         assert all("embed_tokens" not in k for k in sd)
 
 
+def _tiny_vision_model() -> MuseGlimmerVisionModel:
+    """A small vision model (4x4 position table, 14-pixel patches) with random weights."""
+    return MuseGlimmerVisionModel(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        patch_size=14,
+        patch_temporal=2,
+        merge_size=2,
+        pos_emb_height=4,
+        pos_emb_width=4,
+        layer_norm_eps=1e-5,
+        rope_theta=10000.0,
+        out_hidden_size=32 * 4,  # hidden_size * merge_size^2
+        projector_hidden_size=32,
+        text_hidden_size=64,
+        rms_norm_eps=1e-5,
+    ).eval()
+
+
 class TestMuseGlimmerVisionModel:
     """Test the ViT-G/14 vision encoder + multi-modal projector."""
 
-    def _make_tiny_vision_model(self) -> MuseGlimmerVisionModel:
-        """Create a small vision model with random weights for testing."""
-        return MuseGlimmerVisionModel(
-            # Tiny encoder config
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            patch_size=14,
-            patch_temporal=2,
-            merge_size=2,
-            pos_emb_height=4,
-            pos_emb_width=4,
-            layer_norm_eps=1e-5,
-            rope_theta=10000.0,
-            # Tiny projector config
-            out_hidden_size=32 * 4,  # hidden_size * merge_size^2 = 32 * 4
-            projector_hidden_size=32,
-            text_hidden_size=64,
-            rms_norm_eps=1e-5,
-        ).eval()
-
     def test_forward_produces_finite_output(self):
         """Forward with random pixel_values should produce finite image features."""
-        model = self._make_tiny_vision_model()
+        model = _tiny_vision_model()
         # Image size must match the grid: pos_emb_height * patch_size = 4 * 14 = 56
         image_size = 4 * 14  # 56x56
         pixel_values = torch.randn(1, 3, image_size, image_size)
@@ -225,7 +206,7 @@ class TestMuseGlimmerVisionModel:
 
     def test_patchify_shape(self):
         """Patchify should produce the right number of patches."""
-        model = self._make_tiny_vision_model()
+        model = _tiny_vision_model()
         image_size = 4 * 14  # 56
         pixel_values = torch.randn(1, 3, image_size, image_size)
 
@@ -239,7 +220,7 @@ class TestMuseGlimmerVisionModel:
 
     def test_output_is_normalized(self):
         """Vision output should be RMSNorm'd (perception norm) with controlled magnitude."""
-        model = self._make_tiny_vision_model()
+        model = _tiny_vision_model()
         image_size = 4 * 14
         pixel_values = torch.randn(1, 3, image_size, image_size)
 
@@ -404,36 +385,20 @@ def test_vision_positions_match_grid_sample_on_non_square_grids(use_ij, grid):
 
 
 def test_vision_refuses_a_grid_larger_than_one_window():
-    model = MuseGlimmerVisionModel(
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        patch_size=14,
-        patch_temporal=2,
-        merge_size=2,
-        pos_emb_height=4,
-        pos_emb_width=4,
-        out_hidden_size=128,
-        projector_hidden_size=32,
-        text_hidden_size=64,
-    ).eval()
     with pytest.raises(NotImplementedError, match="Window attention is not implemented"):
-        model(torch.randn(1, 3, 8 * 14, 4 * 14))
+        _tiny_vision_model()(torch.randn(1, 3, 8 * 14, 4 * 14))
 
 
 def _published_1_5_config() -> dict:
     return json.loads((MUSE_GLIMMER_1_5_DIR / "config.json").read_text())
 
 
-@pytest.mark.parametrize("release", ["1.5", "1.0", "1.5-ignored-keys-changed"])
+@pytest.mark.parametrize("release", ["1.5", "1.0"])
 def test_vision_config_check_accepts_the_published_configs(release):
     raw = _published_1_5_config()
-    vision = raw["vision_config"]
     if release == "1.0":  # 1.0's config.json has neither 1.5 vision key
+        vision = raw["vision_config"]
         del vision["use_ij_pos_encoding"], vision["video_compression_ratio"]
-    elif release == "1.5-ignored-keys-changed":
-        vision.update(dict.fromkeys(_VISION_CONFIG_IGNORED_KEYS, "changed"))
     _check_supported_vision_config(raw)
 
 

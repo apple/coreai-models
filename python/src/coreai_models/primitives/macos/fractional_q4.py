@@ -36,15 +36,8 @@ _UINT4: torch.dtype = torch.uint4  # type: ignore[attr-defined]
 #: Weights per stored scale and offset.
 FRACTIONAL_Q4_GROUP_SIZE = 256
 
-#: Block size of the exported constants. A divisor of the group size repeats each group's scale
-#: and offset across its sub-blocks, which dequantizes to the same values.
-FRACTIONAL_Q4_EXPORT_BLOCK_SIZE = 256
-
 _PACKED, _SCALE, _OFFSET = ".weight_packed", ".weight_scale", ".weight_offset"
 _SUFFIXES = (_PACKED, _SCALE, _OFFSET)
-
-#: Compute dtypes the constants export in: the float16 scales are exact in both.
-_EXPORT_DTYPES = (torch.float16, torch.float32)
 
 
 def is_fractional_q4_key(key: str) -> bool:
@@ -85,56 +78,25 @@ def _check_group_tensors(packed: torch.Tensor, scale: torch.Tensor, offset: torc
     return in_features
 
 
-def dequantize_fractional_q4(
-    packed: torch.Tensor,
-    scale: torch.Tensor,
-    offset: torch.Tensor,
-    dtype: torch.dtype = torch.bfloat16,
-) -> torch.Tensor:
-    """The weights ``[N, K]`` as the checkpoint defines them: ``(q + offset) * scale`` in float32,
-    cast to ``dtype``. bfloat16, the default, is the trained values bit for bit; float32 is the
-    product before that rounding."""
-    codes = unpack_fractional_q4(packed)
-    in_features = _check_group_tensors(packed, scale, offset)
-    rows = packed.shape[0]
-    q = codes.float().view(rows, -1, FRACTIONAL_Q4_GROUP_SIZE)
-    weight = (q + offset.float()[..., None]) * scale.float()[..., None]
-    return weight.view(rows, in_features).to(dtype)
-
-
 def fractional_q4_buffers(
     packed: torch.Tensor,
     scale: torch.Tensor,
     offset: torch.Tensor,
     dtype: torch.dtype,
-    block_size: int = FRACTIONAL_Q4_EXPORT_BLOCK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(quantized_data, scale, minval)`` buffers of a ``FractionalQ4Linear`` or
     ``FractionalQ4Embedding`` for one module's checkpoint tensors.
 
     ``quantized_data`` is the stored codes, one per uint8. ``scale`` and ``minval``
-    (``offset * scale``) are ``[N, K / block_size]`` in ``dtype``; a ``block_size`` below the
-    group size repeats each group's values across its sub-blocks.
+    (``offset * scale``) are ``[N, K / 256]`` in ``dtype``: one pair per stored group.
 
     Raises:
-        ValueError: for a malformed module, a ``dtype`` other than float16 or float32, or a
-            ``block_size`` that does not divide the group size.
+        ValueError: for a malformed module.
     """
-    if dtype not in _EXPORT_DTYPES:
-        raise ValueError(
-            f"fractional_q4 weights export in float16 or float32, not {dtype}: the float16 "
-            "scales are not exact in it."
-        )
-    if block_size <= 0 or FRACTIONAL_Q4_GROUP_SIZE % block_size:
-        raise ValueError(f"block_size must divide {FRACTIONAL_Q4_GROUP_SIZE}, got {block_size}")
     codes = unpack_fractional_q4(packed)
     _check_group_tensors(packed, scale, offset)
     minval = (offset.float() * scale.float()).to(dtype)
     scale = scale.to(dtype)
-    repeats = FRACTIONAL_Q4_GROUP_SIZE // block_size
-    if repeats > 1:
-        scale = scale.repeat_interleave(repeats, dim=1)
-        minval = minval.repeat_interleave(repeats, dim=1)
     return codes, scale.contiguous(), minval.contiguous()
 
 
@@ -151,16 +113,15 @@ class _FractionalQ4Weight(nn.Module):
         rows: int,
         cols: int,
         *,
-        block_size: int,
         dtype: torch.dtype,
         device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
-        if dtype not in _EXPORT_DTYPES:
-            raise ValueError(f"fractional_q4 weights export in float16 or float32, not {dtype}")
-        if block_size <= 0 or cols % block_size:
-            raise ValueError(f"{cols} columns are not a multiple of block_size {block_size}")
-        blocks = cols // block_size
+        if cols % FRACTIONAL_Q4_GROUP_SIZE:
+            raise ValueError(
+                f"{cols} columns are not a multiple of the {FRACTIONAL_Q4_GROUP_SIZE}-weight group"
+            )
+        blocks = cols // FRACTIONAL_Q4_GROUP_SIZE
         self.register_buffer(
             "quantized_data", torch.zeros(rows, cols, dtype=torch.uint8, device=device)
         )
@@ -183,13 +144,10 @@ class FractionalQ4Linear(_FractionalQ4Weight):
         in_features: int,
         out_features: int,
         *,
-        block_size: int = FRACTIONAL_Q4_EXPORT_BLOCK_SIZE,
         dtype: torch.dtype = torch.float16,
         device: torch.device | str | None = None,
     ) -> None:
-        super().__init__(
-            out_features, in_features, block_size=block_size, dtype=dtype, device=device
-        )
+        super().__init__(out_features, in_features, dtype=dtype, device=device)
         self.in_features, self.out_features = in_features, out_features
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -204,25 +162,17 @@ class FractionalQ4Embedding(_FractionalQ4Weight):
         num_embeddings: int,
         embedding_dim: int,
         *,
-        block_size: int = FRACTIONAL_Q4_EXPORT_BLOCK_SIZE,
         dtype: torch.dtype = torch.float16,
         device: torch.device | str | None = None,
     ) -> None:
-        super().__init__(
-            num_embeddings, embedding_dim, block_size=block_size, dtype=dtype, device=device
-        )
+        super().__init__(num_embeddings, embedding_dim, dtype=dtype, device=device)
         self.num_embeddings, self.embedding_dim = num_embeddings, embedding_dim
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         return nn.functional.embedding(input_ids, self.dequantized_weight())
 
 
-def replace_with_fractional_q4(
-    model: nn.Module,
-    names: list[str],
-    dtype: torch.dtype,
-    block_size: int = FRACTIONAL_Q4_EXPORT_BLOCK_SIZE,
-) -> None:
+def replace_with_fractional_q4(model: nn.Module, names: list[str], dtype: torch.dtype) -> None:
     """Swap each named bias-free ``nn.Linear`` / ``nn.Embedding`` of ``model`` for its 4-bit
     counterpart, with empty buffers on the meta device for ``load_state_dict(assign=True)``.
 
@@ -237,7 +187,6 @@ def replace_with_fractional_q4(
             new: nn.Module = FractionalQ4Linear(
                 old.in_features,
                 old.out_features,
-                block_size=block_size,
                 dtype=dtype,
                 device="meta",
             )
@@ -245,7 +194,6 @@ def replace_with_fractional_q4(
             new = FractionalQ4Embedding(
                 old.num_embeddings,
                 old.embedding_dim,
-                block_size=block_size,
                 dtype=dtype,
                 device="meta",
             )
@@ -258,9 +206,7 @@ def replace_with_fractional_q4(
 
 
 def fractional_q4_state_dict(
-    tensors: dict[str, torch.Tensor],
-    dtype: torch.dtype,
-    block_size: int = FRACTIONAL_Q4_EXPORT_BLOCK_SIZE,
+    tensors: dict[str, torch.Tensor], dtype: torch.dtype
 ) -> dict[str, torch.Tensor]:
     """The buffers of every packed module in ``tensors`` (checkpoint name -> uncast tensor).
 
@@ -277,11 +223,7 @@ def fractional_q4_state_dict(
         if missing:
             raise ValueError(f"{module}: the checkpoint has no {', '.join(missing)}")
         codes, scale, minval = fractional_q4_buffers(
-            tensors[module + _PACKED],
-            tensors[module + _SCALE],
-            tensors[module + _OFFSET],
-            dtype,
-            block_size,
+            tensors[module + _PACKED], tensors[module + _SCALE], tensors[module + _OFFSET], dtype
         )
         buffers[f"{module}.quantized_data"] = codes
         buffers[f"{module}.scale"] = scale
