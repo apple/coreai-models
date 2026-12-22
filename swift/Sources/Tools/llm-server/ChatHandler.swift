@@ -936,9 +936,9 @@ func checkMessageRoles(_ chatRequest: ChatCompletionRequest) throws {
     }
 }
 
-/// A 400 `invalid_request_error` response with `message`.
-func badRequestResponse(_ message: String) throws -> Response {
-    let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: nil))
+/// A 400 `invalid_request_error` response with `message` and an optional error `code`.
+func badRequestResponse(_ message: String, code: String? = nil) throws -> Response {
+    let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: code))
     return Response(
         status: .badRequest, headers: [.contentType: "application/json"],
         body: .init(byteBuffer: ByteBuffer(data: try JSONEncoder().encode(err))))
