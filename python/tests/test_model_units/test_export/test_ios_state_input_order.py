@@ -340,13 +340,19 @@ class TestReorderKeepsResults:
 
 
 def _zero(array) -> None:
-    """Zero a runtime-allocated state buffer.
+    """Zero a runtime-allocated state buffer, or skip when the runtime gives no view of it.
 
     An interleaved buffer reports its interleave groups' strides, which overrun the buffer
     if read as a dense array, so it is zeroed as the flat run of elements its outer
     stride covers.
     """
-    view = np.from_dlpack(array._tensor.to_dlpack())
+    try:
+        view = np.from_dlpack(array._tensor.to_dlpack())
+    except (RuntimeError, SystemError) as error:
+        # Newer Core AI frameworks refuse DLPack for interleaved buffers, and the buffer protocol
+        # refuses non-contiguous ones, so Python has no view to zero. An unzeroed cache can hold
+        # NaN bit patterns that the causal mask does not hide, so the comparison cannot run.
+        pytest.skip(f"this Core AI runtime exposes no view of an interleaved state buffer: {error}")
     count = view.shape[0] * view.strides[0] // view.itemsize
     np.lib.stride_tricks.as_strided(view, shape=(count,), strides=(view.itemsize,))[...] = 0
 
