@@ -44,7 +44,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 _GRAPH = re.compile(r"^  coreai\.graph (?:\w+ )*@(\w+)\((.*)$")
 _ARG_NAME = re.compile(r'%arg(\d+): [^%]*?\{[^{}]*?coreai\.name = "(\w+)"')
-_VALUE = re.compile(r"%[\w#]+")
+_VALUE = re.compile(r"%[\w$.\-]+(?:#\d+)?")
 # A composite graph is named after its op and a random 8-letter suffix, which differs from
 # export to export, e.g. `@rope_gather_lmvhodyh_spec_...`.
 _COMPOSITE_SUFFIX = re.compile(r"(@\w+?)_[a-z]{8}(?=_spec|\(|\s|$)")
@@ -394,3 +394,18 @@ async def _decode_twice(
             result = await extend(arrays, state=state)
             outputs.append(result["out_logits"].numpy().copy())
         return outputs
+
+
+def test_dataflow_reads_value_names_with_dots():
+    """Value names may contain `.`, `$` and `-`: one compiler names each result after its op
+    (`%decomposable.broadcasting_mul`). The whole name must be read, or the operand lookup in
+    `_dataflow` misses its defining op."""
+    line = "%decomposable.broadcasting_mul = coreai.mul %arg0, %0#1, %a$b-c : tensor<1xf16>"
+    assert _VALUE.findall(line) == ["%decomposable.broadcasting_mul", "%arg0", "%0#1", "%a$b-c"]
+    ops = [
+        "%decomposable.broadcasting_mul = coreai.mul %arg0, %arg0 : tensor<1xf16>",
+        "%add.1 = coreai.add %decomposable.broadcasting_mul, %arg1 : tensor<1xf16>",
+        "coreai.return %add.1 : tensor<1xf16>",
+    ]
+    assert _dataflow(ops) == _dataflow([ops[0], ops[1], ops[2]])
+    assert sum(_dataflow(ops).values()) == 3
