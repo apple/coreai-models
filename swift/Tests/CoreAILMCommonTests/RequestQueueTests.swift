@@ -237,4 +237,52 @@ struct RequestQueueTests {
         #expect(queue.isActive == true)
         permit1.release()
     }
+
+    @Test("An already-cancelled task does not acquire a free queue")
+    func alreadyCancelledAcquireThrows() async throws {
+        let queue = RequestQueue(maxDepth: 4)
+        let task = Task { () async throws -> QueuePermit in
+            while !Task.isCancelled { await Task.yield() }
+            // Cancellation has landed and the queue is free.
+            return try await queue.acquire()
+        }
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        #expect(queue.isActive == false)
+        #expect(queue.queuedCount == 0)
+
+        // The slot was not consumed by the cancelled task.
+        let permit = try await queue.acquire()
+        #expect(queue.isActive == true)
+        permit.release()
+    }
+
+    @Test(
+        "Cancelling a waiter as the slot is granted never corrupts the queue",
+        .timeLimit(.minutes(1)))
+    func cancelAtGrantKeepsQueueConsistent() async throws {
+        for _ in 0..<100 {
+            let queue = RequestQueue(maxDepth: 4)
+            let permit0 = try await queue.acquire()
+            let waiter = Task { try await queue.acquire() }
+            try await waitUntil { queue.queuedCount == 1 }
+
+            // Race the grant against cancellation: either outcome is valid,
+            // but the slot must end up owned exactly once or free.
+            permit0.release()
+            waiter.cancel()
+            if let permit = try? await waiter.value {
+                #expect(queue.isActive == true)
+                permit.release()
+            }
+            #expect(queue.isActive == false)
+            #expect(queue.queuedCount == 0)
+
+            let permit = try await queue.acquire()
+            permit.release()
+        }
+    }
 }
