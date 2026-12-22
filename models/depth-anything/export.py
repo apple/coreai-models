@@ -11,6 +11,7 @@
 #     "coreai-torch==0.4.3",
 #     "depth-anything-3 @ git+https://github.com/ByteDance-Seed/Depth-Anything-3.git",
 #     "scipy<1.15",
+#     "torch<2.14",
 # ]
 #
 # [tool.uv]
