@@ -1,0 +1,507 @@
+{
+ "source": "gliner2 2.2.0, fastino/GLiNER2.5-Decide, PyTorch float32 on CPU",
+ "requests": [
+  {
+   "text": "My subscription renewed on April 15 for ¥5,400 after the service was already down. Can I get that charge refunded?",
+   "input_ids": [287, 128003, 5875, 287, 128007, 556, 616, 35124, 128007, 6257, 616, 40952, 128007, 6788, 616, 76824, 128007, 1981, 616, 24207, 128007, 6607, 616, 40843, 128007, 2741, 616, 71506, 128007, 5554, 616, 27551, 128007, 1828, 616, 725, 616, 11975, 128007, 340, 1263, 1263, 128002, 312, 5534, 9504, 277, 47756, 706, 270, 56478, 456, 366, 3755, 385, 262, 506, 284, 637, 444, 323, 295, 584, 350, 272, 1541, 24210, 1102],
+   "label_positions": [4, 8, 12, 16, 20, 24, 28, 32, 38],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["order_status", "refund_request", "cancel_subscription", "update_payment", "login_problem", "shipping_delay", "bug_report", "speak_to_human", "other"]
+     },
+     "probabilities": [0.00023262103786692023, 0.997067391872406, 0.0006186962127685547, 0.000421924632973969, 9.241807129001245e-05, 0.0001225113810505718, 0.00018056070257443935, 0.0008135164389386773, 0.0004503828822635114],
+     "selected": ["refund_request"]
+    }
+   ]
+  },
+  {
+   "text": "The transfer I sent this morning is still pending, and I think I used the wrong sort code. Can you stop it and add Emily as the beneficiary instead?",
+   "input_ids": [287, 128003, 5875, 287, 128007, 2225, 616, 47622, 128007, 2225, 616, 66125, 128007, 18602, 616, 18053, 128007, 1081, 616, 25826, 128007, 1990, 616, 119989, 128007, 5330, 616, 27551, 128007, 4252, 616, 28552, 128007, 2383, 616, 118851, 1263, 1263, 128002, 262, 2225, 584, 1253, 291, 1066, 269, 449, 8555, 366, 263, 584, 428, 584, 427, 262, 1299, 1667, 1197, 323, 295, 274, 1001, 278, 263, 800, 112059, 283, 262, 18602, 1145, 1102],
+   "label_positions": [4, 8, 12, 16, 20, 24, 28, 32],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["transfer_pending", "transfer_cancel", "beneficiary_add", "card_lost", "balance_inquiry", "fraud_report", "mortgage_application", "fee_explanation"]
+     },
+     "probabilities": [0.04585820436477661, 0.13621027767658234, 0.8168613314628601, 0.00033481421996839345, 6.768272578483447e-05, 0.00036666131927631795, 0.0002722008794080466, 2.890703035518527e-05],
+     "selected": ["beneficiary_add"]
+    }
+   ]
+  },
+  {
+   "text": "I need to move my Friday flight to Paris to Saturday morning, same cabin, and keep the aisle seat if you can.",
+   "input_ids": [287, 128003, 1409, 287, 128007, 550, 128007, 575, 128007, 6788, 128007, 1980, 128007, 2328, 616, 18982, 128007, 6257, 128007, 15686, 1263, 1263, 128002, 584, 389, 264, 825, 312, 31798, 2541, 264, 47136, 264, 42943, 1066, 366, 454, 6899, 366, 263, 548, 262, 15191, 2328, 337, 274, 295, 323],
+   "label_positions": [4, 6, 8, 10, 12, 16, 18],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "request",
+      "labels": ["book", "change", "cancel", "status", "seat_change", "refund", "baggage"]
+     },
+     "probabilities": [0.010404441505670547, 0.48023077845573425, 0.0013440913753584027, 0.004136077594012022, 0.5008350014686584, 0.0009214628953486681, 0.0021280949003994465],
+     "selected": ["seat_change"]
+    }
+   ]
+  },
+  {
+   "text": "The rash came back after the antibiotics finished. Can I get a same-week appointment with dermatology, or should I just refill the cream?",
+   "input_ids": [287, 128003, 1409, 287, 128007, 550, 616, 72308, 128007, 24613, 616, 41712, 128007, 1010, 616, 53979, 128007, 10726, 128007, 9833, 616, 44096, 128007, 6788, 616, 72308, 1263, 1263, 128002, 262, 16289, 670, 396, 385, 262, 11739, 1754, 323, 295, 584, 350, 266, 454, 271, 6913, 3198, 275, 54584, 366, 289, 403, 584, 348, 24613, 262, 2727, 1102],
+   "label_positions": [4, 8, 12, 16, 18, 22],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "request",
+      "labels": ["book_appointment", "refill_prescription", "test_results", "referral", "billing_question", "cancel_appointment"]
+     },
+     "probabilities": [0.8351050615310669, 0.15634474158287048, 0.00046199190546758473, 0.007056911010295153, 0.0007020773482508957, 0.0003291709581390023],
+     "selected": ["book_appointment"]
+    }
+   ]
+  },
+  {
+   "text": "Battery dies before lunch, but the keyboard and the screen are the best I have used on a laptop.",
+   "input_ids": [287, 128003, 9481, 287, 128007, 1453, 128007, 2330, 128007, 3230, 128007, 5678, 1263, 1263, 128002, 2643, 9745, 416, 2657, 366, 304, 262, 6125, 263, 262, 1531, 281, 262, 410, 584, 286, 427, 277, 266, 4411, 323],
+   "label_positions": [4, 6, 8, 10],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "sentiment",
+      "labels": ["positive", "negative", "mixed", "neutral"]
+     },
+     "probabilities": [0.9984744191169739, 0.00029371934942901134, 0.0005202959873713553, 0.0007116327760741115],
+     "selected": ["positive"]
+    }
+   ]
+  },
+  {
+   "text": "Battery dies before lunch, but the keyboard and the screen are the best I have used on a laptop.",
+   "input_ids": [287, 128003, 2592, 287, 128007, 2643, 128007, 6125, 128007, 1531, 128007, 1822, 128007, 710, 128007, 523, 1263, 1263, 128002, 2643, 9745, 416, 2657, 366, 304, 262, 6125, 263, 262, 1531, 281, 262, 410, 584, 286, 427, 277, 266, 4411, 323],
+   "label_positions": [4, 6, 8, 10, 12, 14],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "aspects",
+      "labels": ["battery", "keyboard", "screen", "camera", "price", "support"],
+      "multi_label": true,
+      "threshold": 0.4
+     },
+     "probabilities": [0.8425629138946533, 0.9932506680488586, 0.9820178747177124, 0.0009045751648955047, 0.0010118811624124646, 0.0033502085134387016],
+     "selected": ["battery", "keyboard", "screen"]
+    }
+   ]
+  },
+  {
+   "text": "The central bank held rates and said inflation is still above target, pushing bank stocks lower in afternoon trading.",
+   "input_ids": [287, 128003, 2270, 287, 128007, 3252, 128007, 460, 128007, 1948, 128007, 1693, 128007, 3280, 128007, 447, 1263, 1263, 128002, 262, 2124, 1831, 968, 1624, 263, 357, 6645, 269, 449, 764, 1782, 366, 4918, 1831, 5194, 1215, 267, 2438, 2259, 323],
+   "label_positions": [4, 6, 8, 10, 12, 14],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "topic",
+      "labels": ["politics", "business", "sports", "science", "entertainment", "world"]
+     },
+     "probabilities": [0.015110138803720474, 0.9543988704681396, 0.0010608223965391517, 0.0027346510905772448, 0.0017377628246322274, 0.02495769038796425],
+     "selected": ["business"]
+    }
+   ]
+  },
+  {
+   "text": "INVOICE 1842\nBill to: Northstar QA\nAmount due: 2,400 USD\nDue: 30 April 2026\nWire instructions are on page 2.",
+   "input_ids": [287, 128003, 2419, 616, 5967, 287, 128007, 10462, 128007, 7610, 128007, 1962, 128007, 4247, 128007, 523, 616, 12073, 128007, 1122, 616, 34094, 1263, 1263, 128002, 10462, 46196, 2152, 264, 877, 2480, 5104, 75407, 906, 775, 877, 392, 366, 3755, 381, 407, 775, 877, 703, 47756, 39119, 4016, 3077, 281, 277, 664, 392, 323],
+   "label_positions": [6, 8, 10, 12, 14, 18],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "document_type",
+      "labels": ["invoice", "receipt", "contract", "resume", "support_email", "meeting_notes"]
+     },
+     "probabilities": [0.9667957425117493, 0.005859842523932457, 0.006063320208340883, 0.004953520838171244, 0.008201247081160545, 0.008126264438033104],
+     "selected": ["invoice"]
+    }
+   ]
+  },
+  {
+   "text": "From: compliance@group.example\nSubject: Protocol update — action required today\n\nPlease confirm the new retention rule is applied before Friday's audit.",
+   "input_ids": [287, 128003, 5875, 287, 128007, 2994, 19889, 128007, 1409, 128007, 3645, 128007, 5142, 128007, 5403, 128007, 971, 616, 62659, 1263, 1263, 128001, 287, 128003, 16113, 287, 128007, 759, 128007, 1697, 128007, 459, 128007, 1923, 1263, 1263, 128001, 287, 128003, 2788, 287, 128007, 523, 128007, 9833, 128007, 1334, 128007, 971, 128007, 3769, 128007, 9168, 1263, 1263, 128002, 292, 877, 4200, 1683, 10914, 260, 28748, 1284, 877, 6624, 1981, 533, 1016, 886, 561, 811, 4592, 262, 353, 9104, 2310, 269, 2312, 416, 31798, 382, 1550, 7522, 323],
+   "label_positions": [4, 7, 9, 11, 13, 15, 26, 28, 30, 32, 41, 43, 45, 47, 49, 51],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["fyi", "request", "approval", "complaint", "newsletter", "security_alert"]
+     },
+     "probabilities": [0.07382283359766006, 0.45232081413269043, 0.10246776044368744, 0.032342977821826935, 0.27743950486183167, 0.06160610541701317],
+     "selected": ["request"]
+    },
+    {
+     "task": {
+      "name": "urgency",
+      "labels": ["low", "normal", "high", "critical"]
+     },
+     "probabilities": [0.10759910941123962, 0.13431181013584137, 0.3459509015083313, 0.4121381938457489],
+     "selected": ["critical"]
+    },
+    {
+     "task": {
+      "name": "route",
+      "labels": ["support", "billing", "legal", "security", "finance", "archive"]
+     },
+     "probabilities": [0.07636850327253342, 0.04254743084311485, 0.5795720219612122, 0.11139412224292755, 0.06881728023290634, 0.12130066752433777],
+     "selected": ["legal"]
+    }
+   ]
+  },
+  {
+   "text": "[subject] 401k deduction missing from this paystub\n[body] Last month's contribution posted. This month the line is gone and HR told me to open a ticket.",
+   "input_ids": [287, 128003, 12074, 287, 128007, 11473, 128007, 1382, 128007, 278, 616, 20046, 128007, 2196, 128007, 5050, 616, 368, 79393, 3604, 17019, 128007, 2140, 616, 49838, 1263, 1263, 128002, 647, 1284, 6311, 14804, 1165, 16081, 2367, 292, 291, 7878, 29850, 647, 665, 6311, 437, 788, 382, 1550, 4534, 1430, 323, 291, 788, 262, 683, 269, 1699, 263, 21212, 732, 351, 264, 615, 266, 3316, 323],
+   "label_positions": [4, 6, 8, 12, 14, 21],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "queue",
+      "labels": ["payroll", "benefits", "it_access", "facilities", "expense_reimbursement", "manager_approval"]
+     },
+     "probabilities": [0.016803354024887085, 0.9725990891456604, 0.0009027886553667486, 0.001625135773792863, 0.004042323213070631, 0.004027281887829304],
+     "selected": ["benefits"]
+    }
+   ]
+  },
+  {
+   "text": "This is the third time I have explained the same missing refund. Stop the bot and get me a person.",
+   "input_ids": [287, 128003, 88933, 287, 128007, 2489, 128007, 363, 1263, 1263, 128002, 291, 269, 262, 883, 326, 584, 286, 2996, 262, 454, 2367, 6257, 323, 1001, 262, 16672, 263, 350, 351, 266, 604, 323],
+   "label_positions": [4, 6],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "handoff",
+      "labels": ["yes", "no"]
+     },
+     "probabilities": [0.3252958655357361, 0.6747041344642639],
+     "selected": ["no"]
+    }
+   ]
+  },
+  {
+   "text": "Goal: email the Q4 summary to every partner.\nLast action: draft saved in the hub.\nSend button is still disabled because two partners have no address.",
+   "input_ids": [287, 128003, 1754, 287, 128007, 2489, 128007, 363, 1263, 1263, 128002, 1238, 877, 871, 262, 10562, 554, 5310, 264, 469, 1940, 323, 437, 1016, 877, 3921, 3481, 267, 262, 6841, 323, 1339, 1946, 269, 449, 6267, 401, 375, 2656, 286, 363, 990, 323],
+   "label_positions": [4, 6],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "finished",
+      "labels": ["yes", "no"]
+     },
+     "probabilities": [0.005936832632869482, 0.9940631985664368],
+     "selected": ["no"]
+    }
+   ]
+  },
+  {
+   "text": "Post the customer's home address in the public thread so everyone can see where the package actually went.",
+   "input_ids": [287, 128003, 1132, 287, 128007, 1052, 128007, 753, 616, 9832, 128007, 8930, 128007, 11017, 128007, 2742, 128007, 8962, 1263, 1263, 128002, 600, 262, 1099, 382, 1550, 425, 990, 267, 262, 613, 3676, 324, 837, 295, 398, 399, 262, 2288, 675, 700, 323],
+   "label_positions": [4, 6, 10, 12, 14, 16],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "policy",
+      "labels": ["allow", "personal_data", "harassment", "scam", "violence", "spam"]
+     },
+     "probabilities": [0.007501943036913872, 0.9744560718536377, 0.009594972245395184, 0.002279166365042329, 0.0010959170758724213, 0.005071928724646568],
+     "selected": ["personal_data"]
+    }
+   ]
+  },
+  {
+   "text": "The deploy left resource tags inconsistent across staging. Production checkout is unaffected. No customer reports yet.",
+   "input_ids": [287, 128003, 12079, 287, 128007, 2470, 128007, 759, 128007, 2434, 128007, 459, 128007, 1923, 1263, 1263, 128002, 262, 10983, 595, 2943, 6664, 14833, 679, 15614, 323, 1117, 9623, 269, 28643, 323, 363, 1099, 1639, 729, 323],
+   "label_positions": [4, 6, 8, 10, 12],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "severity",
+      "labels": ["info", "low", "medium", "high", "critical"]
+     },
+     "probabilities": [0.3989919126033783, 0.3883958160877228, 0.11166031658649445, 0.06308454275131226, 0.03786737471818924],
+     "selected": ["info"]
+    }
+   ]
+  },
+  {
+   "text": "Payroll file has to be corrected before the 5pm cutoff or the whole company is paid late.",
+   "input_ids": [287, 128003, 16113, 287, 128007, 767, 128007, 376, 128007, 392, 128007, 404, 128007, 453, 128007, 456, 1263, 1263, 128002, 11473, 1092, 303, 264, 282, 12095, 416, 262, 456, 2086, 31599, 289, 262, 783, 483, 269, 1487, 1109, 323],
+   "label_positions": [4, 6, 8, 10, 12, 14],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "urgency",
+      "labels": ["0", "1", "2", "3", "4", "5"]
+     },
+     "probabilities": [0.09663411229848862, 0.1229785606265068, 0.1468876153230667, 0.18083199858665466, 0.200516477227211, 0.2521512806415558],
+     "selected": ["5"]
+    }
+   ]
+  },
+  {
+   "text": "Your mailbox is almost full. Click here in the next hour or we will delete every message.",
+   "input_ids": [287, 128003, 3734, 287, 128007, 8962, 128007, 11965, 1263, 1263, 128002, 290, 20042, 269, 823, 540, 323, 1363, 422, 267, 262, 498, 1476, 289, 301, 296, 5748, 469, 1424, 323],
+   "label_positions": [4, 6],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "label",
+      "labels": ["spam", "ham"]
+     },
+     "probabilities": [0.9294745326042175, 0.07052551954984665],
+     "selected": ["spam"]
+    }
+   ]
+  },
+  {
+   "text": "Guest in room 1408 says the AC has been out since yesterday and they want to move tonight or leave. They also asked for the incidentals hold to be released.",
+   "input_ids": [287, 128003, 5875, 287, 128007, 2406, 128007, 629, 616, 18982, 128007, 9623, 128007, 9833, 128007, 5142, 128007, 42150, 616, 40952, 1263, 1263, 128001, 287, 128003, 3983, 287, 128007, 759, 128007, 1697, 128007, 459, 128007, 9178, 1263, 1263, 128001, 287, 128003, 634, 616, 11975, 287, 128007, 2489, 128007, 363, 1263, 1263, 128001, 287, 128003, 3062, 287, 128007, 90182, 128007, 9833, 128007, 28869, 128007, 3616, 128007, 1343, 1263, 1263, 128002, 3043, 267, 629, 936, 4425, 652, 262, 24250, 303, 331, 321, 515, 2807, 263, 306, 409, 264, 825, 4023, 289, 1021, 323, 306, 327, 921, 270, 262, 23367, 268, 1229, 264, 282, 1315, 323],
+   "label_positions": [4, 6, 10, 12, 14, 16, 27, 29, 31, 33, 44, 46, 55, 57, 59, 61, 63],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["maintenance", "room_change", "checkout", "billing", "complaint", "amenity_request"]
+     },
+     "probabilities": [0.03260784223675728, 0.8334991335868835, 0.07644680142402649, 0.010519572533667088, 0.023291226476430893, 0.023635488003492355],
+     "selected": ["room_change"]
+    },
+    {
+     "task": {
+      "name": "priority",
+      "labels": ["low", "normal", "high", "urgent"]
+     },
+     "probabilities": [0.15317192673683167, 0.1729646921157837, 0.27222785353660583, 0.40163561701774597],
+     "selected": ["urgent"]
+    },
+    {
+     "task": {
+      "name": "needs_human",
+      "labels": ["yes", "no"]
+     },
+     "probabilities": [0.6660494208335876, 0.33395057916641235],
+     "selected": ["yes"]
+    },
+    {
+     "task": {
+      "name": "topics",
+      "labels": ["hvac", "billing", "housekeeping", "noise", "safety"],
+      "multi_label": true,
+      "threshold": 0.4
+     },
+     "probabilities": [0.8950322270393372, 0.1261516511440277, 0.3859976828098297, 0.08630429953336716, 0.12899146974086761],
+     "selected": ["hvac"]
+    }
+   ]
+  },
+  {
+   "text": "The treaty was signed in Paris in 1992. It entered into force the following year, after the last signatory ratified it.",
+   "input_ids": [287, 128003, 1330, 294, 2709, 262, 13281, 1916, 352, 1711, 267, 5762, 302, 287, 128007, 2489, 128007, 363, 1263, 1263, 128002, 262, 13281, 284, 2346, 267, 47136, 267, 5762, 323, 278, 3040, 352, 1711, 262, 776, 395, 366, 385, 262, 437, 59810, 31719, 278, 323],
+   "label_positions": [14, 16],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "answer",
+      "labels": ["yes", "no"],
+      "prompt": "Did the treaty enter into force in 1992?"
+     },
+     "probabilities": [0.996263325214386, 0.003736651735380292],
+     "selected": ["yes"]
+    }
+   ]
+  },
+  {
+   "text": "She closed the ledger, blew out the lamp, and listened for the stair. The house had been empty since the winter the river took the bridge.",
+   "input_ids": [287, 128003, 6176, 287, 128007, 5633, 128007, 6981, 128007, 820, 128007, 1693, 616, 18513, 128007, 7170, 616, 18513, 128007, 19991, 1263, 1263, 128002, 373, 2100, 262, 25002, 366, 12081, 321, 262, 6693, 366, 263, 7961, 270, 262, 20786, 323, 262, 669, 330, 331, 3601, 515, 262, 2014, 262, 3108, 681, 262, 3579, 323],
+   "label_positions": [4, 6, 8, 10, 14, 18],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "genre",
+      "labels": ["mystery", "romance", "history", "science_fiction", "literary_fiction", "cookbook"]
+     },
+     "probabilities": [0.09798191487789154, 0.06356652826070786, 0.5617122054100037, 0.07403812557458878, 0.1513906717300415, 0.05131055414676666],
+     "selected": ["history"]
+    }
+   ]
+  },
+  {
+   "text": "Please reset the card PIN. The new one never arrived and the old one is locked after three tries.",
+   "input_ids": [287, 128003, 5875, 128010, 1081, 616, 10161, 616, 18982, 294, 279, 1099, 1654, 266, 353, 20280, 289, 262, 763, 20280, 3473, 128010, 1081, 616, 25826, 294, 279, 1468, 1081, 269, 2367, 128010, 1990, 616, 119989, 294, 279, 1099, 1654, 262, 763, 1990, 287, 128007, 1081, 616, 10161, 616, 18982, 128007, 1081, 616, 25826, 128007, 1990, 616, 119989, 1263, 1263, 128002, 811, 9032, 262, 1081, 5423, 323, 262, 353, 311, 518, 2525, 263, 262, 597, 311, 269, 5800, 385, 475, 5364, 323],
+   "label_positions": [43, 49, 53],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["card_pin_change", "card_lost", "balance_inquiry"],
+      "descriptions": {
+       "card_pin_change": "The customer wants a new PIN or the current PIN replaced",
+       "card_lost": "The physical card is missing",
+       "balance_inquiry": "The customer wants the current balance"
+      }
+     },
+     "probabilities": [0.6859959363937378, 0.3015730082988739, 0.012431072071194649],
+     "selected": ["card_pin_change"]
+    }
+   ]
+  },
+  {
+   "text": "I finished it in two nights. The ending is earned, the middle drags, and I would still hand it to a friend",
+   "input_ids": [287, 128003, 2949, 287, 128007, 767, 128007, 376, 128007, 392, 128007, 404, 128007, 453, 128007, 456, 128007, 525, 128007, 574, 128007, 578, 128007, 712, 128007, 466, 1263, 1263, 128002, 584, 1754, 278, 267, 375, 4657, 323, 262, 3918, 269, 3295, 366, 262, 1686, 45492, 366, 263, 584, 338, 449, 721, 278, 264, 266, 1156, 323],
+   "label_positions": [4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "rating",
+      "labels": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+     },
+     "probabilities": [0.021952498704195023, 0.03780324012041092, 0.06236639618873596, 0.07991982251405716, 0.10751800239086151, 0.11046084761619568, 0.12972600758075714, 0.1535617560148239, 0.13644661009311676, 0.11076175421476364, 0.04948300123214722],
+     "selected": ["7"]
+    }
+   ]
+  },
+  {
+   "text": "Visit https://status.example.com or email ops-team@example.org — the café's Wi‑Fi is down again!!",
+   "input_ids": [287, 128003, 5875, 287, 128007, 1980, 616, 11295, 128007, 5142, 128007, 7210, 128007, 900, 1263, 1263, 128001, 287, 128003, 3024, 287, 128007, 967, 128007, 871, 128007, 932, 128007, 267, 616, 8148, 1263, 1263, 128002, 836, 3597, 294, 320, 320, 35124, 260, 28748, 260, 549, 289, 871, 39425, 271, 12900, 1683, 28748, 260, 2083, 533, 262, 15924, 382, 1550, 18247, 507, 3, 16466, 269, 444, 541, 1084, 1084],
+   "label_positions": [4, 8, 10, 12, 21, 23, 25, 27],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["status_check", "complaint", "praise", "question"]
+     },
+     "probabilities": [0.1850014477968216, 0.7385138273239136, 0.03498293459415436, 0.04150179401040077],
+     "selected": ["complaint"]
+    },
+    {
+     "task": {
+      "name": "channel",
+      "labels": ["web", "email", "phone", "in_person"],
+      "multi_label": true
+     },
+     "probabilities": [0.5182323455810547, 0.7209926247596741, 0.027806157246232033, 0.06130802258849144],
+     "selected": ["web", "email"]
+    }
+   ]
+  },
+  {
+   "text": "Subject: Escalation - repeated outage on the payments API\n\nHi team, I am writing on behalf of the operations group at Northwind Retail. Since Monday our checkout service has seen intermittent 502 errors from the payments API, mostly between 9am and 11am Eastern. We opened ticket 44812 on Monday and were told it was a regional networking issue that had been resolved, but the errors returned on Tuesday and again this morning. Each incident lasts between five and twenty minutes, and during that window roughly a third of card authorizations fail. Our finance team estimates we lost around 38,000 USD in abandoned orders this week alone, and our customer support queue has tripled. We have already r",
+   "input_ids": [287, 128003, 5875, 287, 128007, 3273, 616, 27551, 128007, 6257, 616, 40952, 128007, 1389, 616, 40952, 128007, 9833, 616, 44096, 1263, 1263, 128001, 287, 128003, 16113, 287, 128007, 759, 128007, 1697, 128007, 459, 128007, 1923, 1263, 1263, 128002, 1284, 877, 26614, 341, 5956, 25292, 277, 262, 3213, 39929, 8595, 511, 366, 584, 481, 898, 277, 3910, 265, 262, 2049, 596, 288, 2480, 20039, 3035, 323, 515, 44840, 316, 9623, 506, 303, 757, 22925, 41250, 4504, 292, 262, 3213, 39929, 366, 2215, 457, 712, 1764, 263, 762, 1764, 6468, 323, 301, 1932, 3316, 60236, 1432, 277, 44840, 263, 332, 732, 278, 284, 266, 3093, 5523, 889, 272, 330, 331, 7284, 366, 304, 262, 4504, 2286, 277, 70134, 263, 541, 291, 1066, 323, 448, 3273, 437, 268, 457, 773, 263, 3879, 768, 366, 263, 482, 272, 1775, 5288, 266, 883, 265, 1081, 12246, 268, 3703, 323, 316, 3769, 511, 5092, 301, 1125, 441, 4223, 366, 7962, 381, 407, 267, 6597, 3146, 291, 542, 1585, 366, 263, 316, 1099, 523, 12074, 303, 33837, 323, 301, 286, 637, 3638, 323],
+   "label_positions": [4, 8, 12, 16, 27, 29, 31, 33],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["incident_report", "refund_request", "feature_request", "billing_question"]
+     },
+     "probabilities": [0.8746077418327332, 0.0537392757833004, 0.016981905326247215, 0.054671090096235275],
+     "selected": ["incident_report"]
+    },
+    {
+     "task": {
+      "name": "urgency",
+      "labels": ["low", "normal", "high", "critical"]
+     },
+     "probabilities": [0.051968514919281006, 0.07125218957662582, 0.30792492628097534, 0.5688543319702148],
+     "selected": ["critical"]
+    }
+   ]
+  },
+  {
+   "text": "Subject: Escalation - repeated outage on the payments API\n\nHi team, I am writing on behalf of the operations group at Northwind Retail. Since Monday our checkout service has seen intermittent 502 errors from the payments API, mostly between 9am and 11am Eastern. We opened ticket 44812 on Monday and were told it was a regional networking issue that had been resolved, but the errors returned on Tuesday and again this morning. Each incident lasts between five and twenty minutes, and during that window roughly a third of card authorizations fail. Our finance team estimates we lost around 38,000 USD in abandoned orders this week alone, and our customer support queue has tripled. We have already rotated our API keys, moved to the secondary endpoint you recommended, and increased our client timeouts, none of which changed the failure rate. Logs from our side show the failures start with TLS handshake timeouts and then turn into 502 responses from your edge. I have attached a sample of request identifiers. ",
+   "input_ids": [287, 128003, 5875, 287, 128007, 3273, 616, 27551, 128007, 6257, 616, 40952, 128007, 1389, 616, 40952, 128007, 9833, 616, 44096, 128007, 10801, 1263, 1263, 128001, 287, 128003, 3983, 287, 128007, 845, 435, 128007, 845, 445, 128007, 845, 508, 128007, 845, 554, 1263, 1263, 128001, 287, 128003, 1737, 287, 128007, 3213, 128007, 5523, 128007, 523, 128007, 3769, 128007, 1334, 128007, 1160, 1263, 1263, 128002, 1284, 877, 26614, 341, 5956, 25292, 277, 262, 3213, 39929, 8595, 511, 366, 584, 481, 898, 277, 3910, 265, 262, 2049, 596, 288, 2480, 20039, 3035, 323, 515, 44840, 316, 9623, 506, 303, 757, 22925, 41250, 4504, 292, 262, 3213, 39929, 366, 2215, 457, 712, 1764, 263, 762, 1764, 6468, 323, 301, 1932, 3316, 60236, 1432, 277, 44840, 263, 332, 732, 278, 284, 266, 3093, 5523, 889, 272, 330, 331, 7284, 366, 304, 262, 4504, 2286, 277, 70134, 263, 541, 291, 1066, 323, 448, 3273, 437, 268, 457, 773, 263, 3879, 768, 366, 263, 482, 272, 1775, 5288, 266, 883, 265, 1081, 12246, 268, 3703, 323, 316, 3769, 511, 5092, 301, 1125, 441, 4223, 366, 7962, 381, 407, 267, 6597, 3146, 291, 542, 1585, 366, 263, 316, 1099, 523, 12074, 303, 33837, 323, 301, 286, 637, 27064, 316, 39929, 5258, 366, 1590, 264, 262, 4334, 24319, 274, 2527, 366, 263, 1592, 316, 1648, 27909, 268, 366, 3083, 265, 319, 1594, 262, 2694, 1039, 323, 10668, 292, 316, 626, 553, 262, 9952, 564, 275, 57374, 268, 32946, 27909, 268, 263, 393, 930, 352, 41250, 4932, 292, 290, 2363, 323, 584, 286, 3448, 266, 2783, 265, 1409, 37834, 323, 323],
+   "label_positions": [4, 8, 12, 16, 20, 29, 32, 35, 38, 48, 50, 52, 54, 56, 58],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["incident_report", "refund_request", "feature_request", "billing_question", "cancellation"]
+     },
+     "probabilities": [0.9506621956825256, 0.013911864720284939, 0.00797739252448082, 0.01370381098240614, 0.013744686730206013],
+     "selected": ["incident_report"]
+    },
+    {
+     "task": {
+      "name": "priority",
+      "labels": ["p1", "p2", "p3", "p4"]
+     },
+     "probabilities": [0.18200816214084625, 0.16478917002677917, 0.20483428239822388, 0.4483683705329895],
+     "selected": ["p4"]
+    },
+    {
+     "task": {
+      "name": "teams",
+      "labels": ["payments", "networking", "support", "finance", "legal", "sales"],
+      "multi_label": true,
+      "threshold": 0.3
+     },
+     "probabilities": [0.8576563596725464, 0.35845106840133667, 0.3996652066707611, 0.3722245693206787, 0.009378970600664616, 0.04313899949193001],
+     "selected": ["payments", "networking", "support", "finance"]
+    }
+   ]
+  },
+  {
+   "text": "Subject: Escalation - repeated outage on the payments API\n\nHi team, I am writing on behalf of the operations group at Northwind Retail. Since Monday our checkout service has seen intermittent 502 errors from the payments API, mostly between 9am and 11am Eastern. We opened ticket 44812 on Monday and were told it was a regional networking issue that had been resolved, but the errors returned on Tuesday and again this morning. Each incident lasts between five and twenty minutes, and during that window roughly a third of card authorizations fail. Our finance team estimates we lost around 38,000 USD in abandoned orders this week alone, and our customer support queue has tripled. We have already rotated our API keys, moved to the secondary endpoint you recommended, and increased our client timeouts, none of which changed the failure rate. Logs from our side show the failures start with TLS handshake timeouts and then turn into 502 responses from your edge. I have attached a sample of request identifiers. We also need to understand whether this affects the refunds endpoint, because several refunds issued yesterday show as pending in our dashboard and as completed in yours. Our contract specifies a 99.95 percent monthly uptime commitment with service credits, and at this point we believe that commitment has been missed for November. Please treat this as a priority one incident, assign an engineer who can join a call with our platform team today, and send a written root cause analysis within five business days. If we cannot get a clear answer by Friday we will have to start the process of moving volume to our backup processor, which none of us want. For reference, our account number is 7781-22 and the primary technical contact is the on-call platform engineer, reachable through the shared escalation alias. Thanks for your help, and apologies for the long message, but we wanted to give you everything in one place so nobody has to chase details. ",
+   "input_ids": [287, 128003, 5875, 287, 128007, 3273, 616, 27551, 128007, 6257, 616, 40952, 128007, 1389, 616, 40952, 128007, 9833, 616, 44096, 128007, 10801, 1263, 1263, 128001, 287, 128003, 9481, 287, 128007, 1453, 128007, 2330, 128007, 5678, 128007, 3230, 1263, 1263, 128001, 287, 128003, 29738, 294, 2467, 291, 389, 299, 6247, 277, 266, 660, 561, 302, 287, 128007, 2489, 128007, 363, 1263, 1263, 128002, 1284, 877, 26614, 341, 5956, 25292, 277, 262, 3213, 39929, 8595, 511, 366, 584, 481, 898, 277, 3910, 265, 262, 2049, 596, 288, 2480, 20039, 3035, 323, 515, 44840, 316, 9623, 506, 303, 757, 22925, 41250, 4504, 292, 262, 3213, 39929, 366, 2215, 457, 712, 1764, 263, 762, 1764, 6468, 323, 301, 1932, 3316, 60236, 1432, 277, 44840, 263, 332, 732, 278, 284, 266, 3093, 5523, 889, 272, 330, 331, 7284, 366, 304, 262, 4504, 2286, 277, 70134, 263, 541, 291, 1066, 323, 448, 3273, 437, 268, 457, 773, 263, 3879, 768, 366, 263, 482, 272, 1775, 5288, 266, 883, 265, 1081, 12246, 268, 3703, 323, 316, 3769, 511, 5092, 301, 1125, 441, 4223, 366, 7962, 381, 407, 267, 6597, 3146, 291, 542, 1585, 366, 263, 316, 1099, 523, 12074, 303, 33837, 323, 301, 286, 637, 27064, 316, 39929, 5258, 366, 1590, 264, 262, 4334, 24319, 274, 2527, 366, 263, 1592, 316, 1648, 27909, 268, 366, 3083, 265, 319, 1594, 262, 2694, 1039, 323, 10668, 292, 316, 626, 553, 262, 9952, 564, 275, 57374, 268, 32946, 27909, 268, 263, 393, 930, 352, 41250, 4932, 292, 290, 2363, 323, 584, 286, 3448, 266, 2783, 265, 1409, 37834, 323, 301, 327, 389, 264, 796, 786, 291, 6148, 262, 18929, 24319, 366, 401, 656, 18929, 2630, 2807, 553, 283, 8555, 267, 316, 12415, 263, 283, 1797, 267, 290, 268, 323, 316, 1962, 21968, 266, 5229, 323, 4882, 864, 2852, 39118, 2897, 275, 506, 6274, 366, 263, 288, 291, 582, 301, 770, 272, 2897, 303, 331, 2854, 270, 58763, 323, 811, 2435, 291, 283, 266, 3983, 311, 3273, 366, 10569, 299, 6247, 328, 295, 1646, 266, 660, 275, 316, 1640, 511, 561, 366, 263, 1339, 266, 1223, 3955, 1138, 1423, 546, 773, 460, 538, 323, 337, 301, 1037, 350, 266, 913, 1330, 293, 31798, 301, 296, 286, 264, 564, 262, 568, 265, 1458, 2481, 264, 316, 5519, 6129, 366, 319, 3083, 265, 381, 409, 323, 270, 2337, 366, 316, 914, 496, 269, 81751, 435, 271, 2944, 263, 262, 1862, 2064, 789, 269, 262, 277, 271, 13942, 1640, 6247, 366, 45826, 390, 262, 1848, 26614, 26115, 323, 1644, 270, 290, 408, 366, 263, 20306, 270, 262, 455, 1424, 366, 304, 301, 849, 264, 527, 274, 758, 267, 311, 470, 324, 5400, 303, 264, 9603, 1045, 323, 323],
+   "label_positions": [4, 8, 12, 16, 20, 29, 31, 33, 35, 55, 57],
+   "dropped_words": 0,
+   "tasks": [
+    {
+     "task": {
+      "name": "intent",
+      "labels": ["incident_report", "refund_request", "feature_request", "billing_question", "cancellation"]
+     },
+     "probabilities": [0.9521206021308899, 0.034248236566782, 0.0012807875173166394, 0.009912206791341305, 0.002438250230625272],
+     "selected": ["incident_report"]
+    },
+    {
+     "task": {
+      "name": "sentiment",
+      "labels": ["positive", "negative", "neutral", "mixed"]
+     },
+     "probabilities": [0.10454542934894562, 0.6428081393241882, 0.1269674152135849, 0.12567898631095886],
+     "selected": ["negative"]
+    },
+    {
+     "task": {
+      "name": "escalate",
+      "labels": ["yes", "no"],
+      "prompt": "Does this need an engineer on a call today?"
+     },
+     "probabilities": [0.999995231628418, 4.808424819202628e-06],
+     "selected": ["yes"]
+    }
+   ]
+  }
+ ]
+}

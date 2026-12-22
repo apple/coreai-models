@@ -308,7 +308,8 @@ public func applyToolsToSystemMessage(
     toolsJSON: String
 ) -> [[String: any Sendable]] {
     var out = messages
-    if let idx = out.firstIndex(where: { ($0["role"] as? String) == "system" }) {
+    // A `developer` message is the system message when the template takes that role as it is.
+    if let idx = out.firstIndex(where: { ["system", "developer"].contains($0["role"] as? String) }) {
         out[idx]["tools"] = toolsJSON
     } else {
         // Content is empty by design: Phi's template renders a system message's tools as

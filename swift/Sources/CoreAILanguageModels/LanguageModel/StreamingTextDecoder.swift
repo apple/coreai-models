@@ -23,8 +23,9 @@ struct StreamingTextDecoder {
         self.tokenizer = tokenizer
     }
 
-    /// The text that `token` adds, or `nil` while the decode ends in U+FFFD, which an incomplete
-    /// UTF-8 sequence that a later token completes decodes to.
+    /// The text that `token` adds, or `nil` when it adds none. A decode that ends in U+FFFD, which
+    /// an incomplete UTF-8 sequence that a later token completes decodes to, adds only the text
+    /// before its last few U+FFFD (see `finalDelta(of:)`).
     mutating func append(_ token: Int32) -> String? {
         window.append(Int(token))
         let text = tokenizer.decode(tokens: window)
@@ -32,7 +33,7 @@ struct StreamingTextDecoder {
         // per decode of an incomplete sequence rather than one per byte, so two partial tokens in a
         // row can decode to the same text and leave no new text to check. A U+FFFD before the end
         // is final (a generated U+FFFD, a stray continuation byte), and the next token streams it.
-        guard !Self.isIncomplete(text) else { return nil }
+        guard !Self.isIncomplete(text) else { return finalDelta(of: text) }
 
         let delta = Self.delta(from: windowText, to: text)
 
@@ -51,14 +52,32 @@ struct StreamingTextDecoder {
     }
 
     /// The text held back since the last delta, as the full decode renders it. Call once after the
-    /// last token: a reply that ends in U+FFFD (generated, or a sequence cut off by the token limit)
-    /// is otherwise never streamed.
+    /// last token: the last U+FFFD of a reply that ends in U+FFFD (generated, or a sequence cut off
+    /// by the token limit) are otherwise never streamed.
     mutating func flush() -> String {
         let delta = Self.delta(from: windowText, to: tokenizer.decode(tokens: window))
         window = []
         windowText = ""
         return delta
     }
+
+    /// The new text of a decode that ends in U+FFFD, up to its last three U+FFFD. An incomplete
+    /// UTF-8 sequence is at most three bytes and decodes to at most one U+FFFD per byte, so only
+    /// those can still become a different character; any U+FFFD before them is final (generated,
+    /// or invalid bytes) and streams now rather than at `flush()`. The window keeps its tokens
+    /// until a decode ends in complete text, and `windowText` holds the part already streamed.
+    private mutating func finalDelta(of text: String) -> String? {
+        let pending = text.unicodeScalars.reversed().prefix(Self.maxIncompleteSequenceBytes)
+            .prefix(while: { $0 == "\u{FFFD}" }).count
+        let settled = String(String.UnicodeScalarView(text.unicodeScalars.dropLast(pending)))
+        let delta = Self.delta(from: windowText, to: settled)
+        guard !delta.isEmpty else { return nil }
+        windowText = settled
+        return delta
+    }
+
+    /// The most bytes a UTF-8 sequence can hold while a later byte can still complete it.
+    private static let maxIncompleteSequenceBytes = 3
 
     /// Compares Unicode scalars, not Characters: a token can join the previous Character (the \n of
     /// a \r\n, a combining mark, a ZWJ sequence), and a Character diff then drops it.
