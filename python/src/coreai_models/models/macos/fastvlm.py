@@ -73,7 +73,8 @@ class FastVLMForCausalLMEmbeddings(BaseForCausalLM):
 
     Loaded from bare ``model.*`` keys (plus ``lm_head.weight``): FastVLM checkpoints have
     no ``model.language_model.*`` wrapper, unlike Qwen3-VL. The vision tower, projector and
-    embed_tokens weights are dropped; all remaining text-decoder weights are fused and loaded.
+    embed_tokens weights are dropped (embed_tokens becomes ``lm_head.weight`` if the embeddings
+    are tied and none is stored); all remaining text-decoder weights are fused and loaded.
     """
 
     _HF_MODEL_CLASS = HFQwen2ForCausalLM
@@ -128,10 +129,16 @@ class FastVLMForCausalLMEmbeddings(BaseForCausalLM):
             elif key.startswith("model.vision_tower.") or key.startswith("model.mm_projector."):
                 del state_dict[key]
 
-        # Drop embed_tokens — lives in embed.aimodel.
+        # Drop embed_tokens (lives in embed.aimodel), or promote it to lm_head.weight when the
+        # embeddings are tied and the checkpoint stores no lm_head.
         for k in list(state_dict.keys()):
             if "embed_tokens" in k:
-                del state_dict[k]
+                embed_tokens = state_dict.pop(k)
+                if (
+                    getattr(self.config, "tie_word_embeddings", False)
+                    and "lm_head.weight" not in state_dict
+                ):
+                    state_dict["lm_head.weight"] = embed_tokens
 
         fuse_qkv_proj(state_dict, expects_bias=getattr(self.config, "attention_bias", True))
 

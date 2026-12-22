@@ -196,6 +196,43 @@ class TestMutateStateDict:
         assert not any("self_attn" in key and key.endswith(".bias") for key in state_dict)
         model.load_state_dict(state_dict, strict=True)
 
+    @pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
+    def test_promotes_embed_tokens_when_tied_without_lm_head(self, prefix):
+        model = _model(tie_word_embeddings=True)
+        state_dict = _checkpoint(prefix)
+        del state_dict["lm_head.weight"]
+        embedding_table = state_dict[f"{prefix}embed_tokens.weight"].clone()
+
+        model._mutate_state_dict(state_dict)
+
+        assert torch.equal(state_dict["lm_head.weight"], embedding_table)
+        assert not any("embed_tokens" in key for key in state_dict)
+        model.load_state_dict(state_dict, strict=True)
+
+    @pytest.mark.parametrize("prefix", ["model.", "model.language_model."])
+    def test_keeps_a_stored_lm_head_when_tied(self, prefix):
+        model = _model(tie_word_embeddings=True)
+        state_dict = _checkpoint(prefix)
+        lm_head = state_dict["lm_head.weight"]
+
+        model._mutate_state_dict(state_dict)
+
+        assert state_dict["lm_head.weight"] is lm_head
+        assert not any("embed_tokens" in key for key in state_dict)
+
+    def test_missing_lm_head_stays_missing_when_untied(self):
+        """An untied head cannot be recovered from the embeddings, so the load must fail."""
+        model = _model(tie_word_embeddings=False)
+        state_dict = _checkpoint()
+        del state_dict["lm_head.weight"]
+
+        model._mutate_state_dict(state_dict)
+
+        assert "lm_head.weight" not in state_dict
+        assert not any("embed_tokens" in key for key in state_dict)
+        with pytest.raises(RuntimeError, match="lm_head.weight"):
+            model.load_state_dict(state_dict, strict=True)
+
     def test_rejects_a_state_dict_with_no_layers(self):
         with pytest.raises(ValueError, match="invalid state_dict"):
             _model()._mutate_state_dict(_checkpoint(num_layers=0))
