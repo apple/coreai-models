@@ -404,7 +404,7 @@ def _write_fastvlm_tokenizer(dest: Path, model_dir: str, expected_image_token_id
     runner never finds the image injection point and the model gets no image context. The
     assigned ID depends on the base vocabulary (151646 for 0.5B/1.5B, 151665 for 7B), so it
     is read back rather than trusted from the spec. Loads ``Qwen2TokenizerFast`` directly to
-    avoid ``trust_remote_code`` and a timm dependency; otherwise mirrors ``write_tokenizer``.
+    avoid ``trust_remote_code``; otherwise mirrors ``write_tokenizer``.
     """
     logging.info(f"Saving FastVLM tokenizer from {model_dir}...")
     tokenizer = Qwen2TokenizerFast.from_pretrained(model_dir)
@@ -501,7 +501,7 @@ async def export_text_bundle(
     )
     if spec.short_name.startswith("fastvlm-"):
         # FastVLM config.json has hidden_size/vocab_size at the top level.
-        # Read directly to avoid trust_remote_code and a timm dependency.
+        # Read directly to avoid trust_remote_code.
         with open(os.path.join(model_dir, "config.json")) as f:
             _cfg_json = json.load(f)
         raw_cfg = types.SimpleNamespace(**_cfg_json)

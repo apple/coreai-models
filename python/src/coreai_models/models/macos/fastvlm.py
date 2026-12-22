@@ -19,7 +19,7 @@ Text decoder architecture (all three variants share the same topology):
 
 Key differences from the LLM export path (Qwen2ForCausalLM):
   - forward() takes inputs_embeds, not input_ids (embed_tokens is excluded)
-  - Weights loaded from model.language_model.* prefix (VL checkpoint layout)
+  - Weights loaded from bare model.* keys, next to the vision tower and projector weights
   - embed_tokens weights are dropped (live in embed.aimodel)
   - No prefill_graph export (VLM path uses a single graph)
 """
@@ -70,9 +70,9 @@ class FastVLMForCausalLMEmbeddings(BaseForCausalLM):
     Takes pre-computed token + image embeddings as inputs_embeds.
     The token embedding lookup lives in the separate embed.aimodel component.
 
-    Loaded from the VL checkpoint key prefix ``model.language_model.*``
-    (same layout as Qwen3-VL). embed_tokens weights are dropped; all
-    remaining text-decoder weights are fused and loaded.
+    Loaded from bare ``model.*`` keys (plus ``lm_head.weight``): FastVLM checkpoints have
+    no ``model.language_model.*`` wrapper, unlike Qwen3-VL. The vision tower, projector and
+    embed_tokens weights are dropped; all remaining text-decoder weights are fused and loaded.
     """
 
     _HF_MODEL_CLASS = HFQwen2ForCausalLM

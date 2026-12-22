@@ -5,7 +5,7 @@ directly from the HF safetensors checkpoint.
 
 Architecture::
 
-  pixel_values [1, 3, 1024, 1024]  (fp32 input, cast to fp16 on entry)
+  pixel_values [1, 3, 1024, 1024]  (fp32; the export runs the encoder in fp32)
     -> FastViTHD (timm ``fastvit_mci3``, patched — see note below)
        - stem: convolutional stem
        - stages: RepMixer and attention stages
@@ -13,7 +13,11 @@ Architecture::
     -> reshape + transpose        [B, 256, 3072]
     -> mlp2x_gelu projector
        - Linear(3072, hidden) + GELU + Linear(hidden, hidden)
-  -> image_features [1, 256, hidden_size]
+  -> image_features [1, 256, hidden_size]  (fp32; CastF16VisionEncoder casts it to fp16)
+
+The encoder stays in fp32 to match the other VLM exporters (Qwen3-VL, Muse Glimmer), and
+because in the 7B the squares inside the final stage's layer norms exceed the fp16 range,
+so fp16 would rely on the converter computing the norm statistics in fp32.
 
 Variant specs (from HF config.json):
 
@@ -207,14 +211,15 @@ class FastVLMVisionModel(nn.Module):
     """FastVLM vision encoder + projector for Core AI export.
 
     Combines FastViTHD (patched for the Neural Engine) with the mlp2x_gelu projector
-    into a single module, matching the CastF16VisionEncoder contract:
+    into a single module:
 
       Input:  pixel_values float32 [1, 3, 1024, 1024]
-      Output: image_features float16 [1, 256, hidden_size]
+      Output: image_features [1, 256, hidden_size], in the parameters' dtype
 
-    The input is fp32 per the Swift runner contract. The internal cast to fp16
-    happens as the first op inside forward(), so the compiled aimodel accepts
-    fp32 pixel values while running fp16 internally.
+    The input is fp32 per the Swift runner contract. The export loads the weights in
+    fp32, so the encoder and projector run in fp32 and the converted graph stores fp32
+    weights. Only the output becomes fp16, cast by the CastF16VisionEncoder wrapper in
+    ``vlm/export.py``.
 
     The tower is timm's ``fastvit_mci3`` unless ``vision_tower`` is given. A tower passed
     in must be a timm FastVit in inference mode with ``config.mm_hidden_size`` output
@@ -255,9 +260,10 @@ class FastVLMVisionModel(nn.Module):
             pixel_values: float32 [1, 3, 1024, 1024]  (Swift runner contract)
 
         Returns:
-            image_features: float16 [1, 256, hidden_size]
+            image_features: [1, 256, hidden_size] in the parameters' dtype (float32 in the
+                export, where CastF16VisionEncoder then casts it to float16)
         """
-        # Cast to fp16 as first op; runs fp16 internally.
+        # Match the parameters' dtype (fp32 in the export, so this changes nothing there).
         x = pixel_values.to(dtype=next(self.parameters()).dtype)
 
         # FastViTHD forward — matches MobileCLIPVisionTower.feature_select()
