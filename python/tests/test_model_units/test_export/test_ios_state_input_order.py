@@ -339,24 +339,6 @@ class TestReorderKeepsResults:
                 np.testing.assert_allclose(after, before, atol=NEURAL_ENGINE_LOGIT_ATOL, rtol=0)
 
 
-def _zero(array) -> None:
-    """Zero a runtime-allocated state buffer, or skip when the runtime gives no view of it.
-
-    An interleaved buffer reports its interleave groups' strides, which overrun the buffer
-    if read as a dense array, so it is zeroed as the flat run of elements its outer
-    stride covers.
-    """
-    try:
-        view = np.from_dlpack(array._tensor.to_dlpack())
-    except (RuntimeError, SystemError) as error:
-        # Newer Core AI frameworks refuse DLPack for interleaved buffers, and the buffer protocol
-        # refuses non-contiguous ones, so Python has no view to zero. An unzeroed cache can hold
-        # NaN bit patterns that the causal mask does not hide, so the comparison cannot run.
-        pytest.skip(f"this Core AI runtime exposes no view of an interleaved state buffer: {error}")
-    count = view.shape[0] * view.strides[0] // view.itemsize
-    np.lib.stride_tricks.as_strided(view, shape=(count,), strides=(view.itemsize,))[...] = 0
-
-
 #: Largest logit difference allowed between the reordered and the converter-order programs on the
 #: Neural Engine, which compiles each separately (float16 logits of the tiny test model).
 NEURAL_ENGINE_LOGIT_ATOL = 5e-2
@@ -381,10 +363,8 @@ async def _decode_twice(
             name: rt.NDArray.from_descriptor(extend.desc.state_descriptor(name))
             for name in extend.desc.state_names
         }
-        for array in state.values():
-            _zero(array)
-        outputs = []
-        for offset in (0, query_len):
+
+        async def step(offset: int, generator: torch.Generator) -> np.ndarray:
             inputs = {
                 "transformer_input": torch.randn(
                     1, query_len, 1, config.hidden_size, generator=generator
@@ -398,8 +378,17 @@ async def _decode_twice(
             arrays = {name: rt.NDArray(data=value.numpy()) for name, value in inputs.items()}
             arrays["embedding_table"] = table
             result = await extend(arrays, state=state)
-            outputs.append(result["out_logits"].numpy().copy())
-        return outputs
+            return result["out_logits"].numpy().copy()
+
+        # A fresh state buffer holds whatever its memory held, which can include NaN bit
+        # patterns: a NaN key makes its score NaN even under the causal mask. Python cannot
+        # zero the buffer on every runtime (an interleaved buffer has no DLPack or buffer
+        # protocol view on newer Core AI frameworks), so the model writes every cache slot
+        # first. The measured steps then mask finite values, which contribute exactly zero.
+        warmup = torch.Generator().manual_seed(2)
+        for offset in range(0, MAX_CTX, query_len):
+            await step(offset, warmup)
+        return [await step(offset, generator) for offset in (0, query_len)]
 
 
 def test_dataflow_reads_value_names_with_dots():
