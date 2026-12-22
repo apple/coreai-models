@@ -44,7 +44,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 _GRAPH = re.compile(r"^  coreai\.graph (?:\w+ )*@(\w+)\((.*)$")
 _ARG_NAME = re.compile(r'%arg(\d+): [^%]*?\{[^{}]*?coreai\.name = "(\w+)"')
-_VALUE = re.compile(r"%[\w#]+")
+_VALUE = re.compile(r"%[\w$.\-]+(?:#\d+)?")
 # A composite graph is named after its op and a random 8-letter suffix, which differs from
 # export to export, e.g. `@rope_gather_lmvhodyh_spec_...`.
 _COMPOSITE_SUFFIX = re.compile(r"(@\w+?)_[a-z]{8}(?=_spec|\(|\s|$)")
@@ -338,17 +338,21 @@ class TestReorderKeepsResults:
             else:
                 np.testing.assert_allclose(after, before, atol=NEURAL_ENGINE_LOGIT_ATOL, rtol=0)
 
+    def test_warmup_clears_a_nan_cache(self, tmp_path: Path) -> None:
+        """A cache that starts all NaN decodes exactly as one that starts finite, so the warm-up
+        covers every layer (one pass leaves the second layer's entries NaN)."""
+        import coreai.runtime as rt
 
-def _zero(array) -> None:
-    """Zero a runtime-allocated state buffer.
-
-    An interleaved buffer reports its interleave groups' strides, which overrun the buffer
-    if read as a dense array, so it is zeroed as the flat run of elements its outer
-    stride covers.
-    """
-    view = np.from_dlpack(array._tensor.to_dlpack())
-    count = view.shape[0] * view.strides[0] // view.itemsize
-    np.lib.stride_tricks.as_strided(view, shape=(count,), strides=(view.itemsize,))[...] = 0
+        if not rt.SpecializationOptions.is_supported():
+            pytest.skip("the Core AI runtime cannot run programs here")
+        program, model = _exported("qwen3")
+        path = tmp_path / "reordered.aimodel"
+        program.save_asset(path)
+        clean = asyncio.run(_decode_twice(path, model.config))
+        poisoned = asyncio.run(_decode_twice(path, model.config, poison_cache=True))
+        for expected, got in zip(clean, poisoned, strict=True):
+            assert np.isfinite(got).all()
+            np.testing.assert_array_equal(got, expected)
 
 
 #: Largest logit difference allowed between the reordered and the converter-order programs on the
@@ -357,7 +361,7 @@ NEURAL_ENGINE_LOGIT_ATOL = 5e-2
 
 
 async def _decode_twice(
-    path: Path, config, compute_unit: str = "gpu", query_len: int = 8
+    path: Path, config, compute_unit: str = "gpu", query_len: int = 8, poison_cache: bool = False
 ) -> list[np.ndarray]:
     import coreai.runtime as rt
     from coreai.authoring import AIModelAsset
@@ -375,14 +379,13 @@ async def _decode_twice(
             name: rt.NDArray.from_descriptor(extend.desc.state_descriptor(name))
             for name in extend.desc.state_names
         }
-        for array in state.values():
-            _zero(array)
-        outputs = []
-        for offset in (0, query_len):
+
+        def hidden(generator: torch.Generator) -> torch.Tensor:
+            return torch.randn(1, query_len, 1, config.hidden_size, generator=generator).half()
+
+        async def step(offset: int, transformer_input: torch.Tensor) -> np.ndarray:
             inputs = {
-                "transformer_input": torch.randn(
-                    1, query_len, 1, config.hidden_size, generator=generator
-                ).half(),
+                "transformer_input": transformer_input,
                 "position_ids": torch.arange(offset, offset + query_len, dtype=torch.int32)
                 .to(torch.uint16)
                 .unsqueeze(0),
@@ -392,5 +395,49 @@ async def _decode_twice(
             arrays = {name: rt.NDArray(data=value.numpy()) for name, value in inputs.items()}
             arrays["embedding_table"] = table
             result = await extend(arrays, state=state)
-            outputs.append(result["out_logits"].numpy().copy())
-        return outputs
+            return result["out_logits"].numpy().copy()
+
+        if poison_cache:
+            # NaN inputs leave every slot of every layer's cache NaN: the worst a fresh buffer
+            # can hold.
+            nan = torch.full((1, query_len, 1, config.hidden_size), float("nan")).half()
+            for offset in range(0, MAX_CTX, query_len):
+                await step(offset, nan)
+        # A fresh state buffer holds whatever its memory held, which can include NaN bit
+        # patterns: a NaN key makes its score NaN even under the causal mask. Python cannot
+        # zero the buffer on every runtime (an interleaved buffer has no DLPack or buffer
+        # protocol view on newer Core AI frameworks), so the model writes every cache slot
+        # first. One pass over the cache leaves only the first layer's entries finite: while
+        # it runs, that layer still attends over slots not yet written, so its output, and the
+        # next layer's keys and values computed from it, can be NaN. Each pass makes one more
+        # layer finite, so there is one pass per layer. The measured steps then mask finite
+        # values, which contribute exactly zero.
+        warmup = torch.Generator().manual_seed(2)
+        for _ in range(config.num_hidden_layers):
+            for offset in range(0, MAX_CTX, query_len):
+                await step(offset, hidden(warmup))
+        return [await step(offset, hidden(generator)) for offset in (0, query_len)]
+
+
+def test_dataflow_reads_value_names_with_dots():
+    """Value names may contain `.`, `$` and `-`: one compiler names each result after its op
+    (`%decomposable.broadcasting_mul`). The whole name must be read, or the operand lookup in
+    `_dataflow` misses its defining op."""
+    line = "%decomposable.broadcasting_mul = coreai.mul %arg0, %0#1, %a$b-c : tensor<1xf16>"
+    assert _VALUE.findall(line) == ["%decomposable.broadcasting_mul", "%arg0", "%0#1", "%a$b-c"]
+    ops = [
+        "%decomposable.broadcasting_mul = coreai.mul %arg0, %arg0 : tensor<1xf16>",
+        "%add.1 = coreai.add %decomposable.broadcasting_mul, %arg1 : tensor<1xf16>",
+        "coreai.return %add.1 : tensor<1xf16>",
+    ]
+    # The same body under plain names: every operand resolves to the same defining op.
+    plain = [
+        "%0 = coreai.mul %arg0, %arg0 : tensor<1xf16>",
+        "%1 = coreai.add %0, %arg1 : tensor<1xf16>",
+        "coreai.return %1 : tensor<1xf16>",
+    ]
+    assert _dataflow(ops) == _dataflow(plain)
+    # A different operand gives a different multiset, so a regex that dropped or merged
+    # operands would not pass the check above.
+    other = [plain[0], plain[1].replace("%arg1", "%arg2"), plain[2]]
+    assert _dataflow(other) != _dataflow(plain)
