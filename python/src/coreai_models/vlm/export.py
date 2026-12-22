@@ -234,16 +234,18 @@ def load_model_from_safetensors(
     max_ctx: int,
     num_layers: int | None,
     dtype: torch.dtype = torch.float16,
+    text_prefix: str = "model.language_model.",
 ) -> torch.nn.Module:
     """Load a VL text decoder directly from safetensors, bypassing from_hf_memory_efficient.
 
+    ``text_prefix`` is the prefix of the text decoder's keys; it is replaced with ``model.``.
     Handles three checkpoint layouts:
       - Qwen3-VL: ``model.language_model.*`` (text), ``model.visual.*`` (vision, skipped)
       - Muse Glimmer: ``model.language_model.*`` (text), ``model.vision_*`` (vision, skipped),
         plus a top-level ``lm_head.weight`` outside the language_model prefix.
       - FastVLM: ``model.layers.*`` / ``model.embed_tokens.*`` / ``lm_head.weight`` directly
-        (no ``model.language_model.`` wrapper); vision keys skipped via ``model.mm_projector.*``
-        and ``model.vision_projection.*``.
+        (no ``model.language_model.`` wrapper, so ``text_prefix="model."``);
+        ``model.vision_tower.*`` is skipped, and ``_mutate_state_dict`` drops the projector.
     """
     # Set config
     text_cfg = model_class._get_reauthored_config(hf_config, max_ctx, num_layers)
@@ -253,14 +255,7 @@ def load_model_from_safetensors(
     model.to(dtype=dtype)
 
     # Build state dict from safetensors
-    # Auto-detect prefix: FastVLM keys are already "model.*" with no
-    # "model.language_model." wrapper.
-    standard_prefix = "model.language_model."
     st_files = _get_safetensors_files(model_dir)
-    with safe_open(st_files[0], framework="pt", device="cpu") as _f:
-        _sample_keys = [next(iter(_f.keys()))]  # just need one key
-    has_llm_prefix = any(k.startswith(standard_prefix) for k in _sample_keys)
-    prefix = standard_prefix if has_llm_prefix else ""
 
     # Prefixes to skip (vision components from various checkpoint formats)
     vision_prefixes = (
@@ -277,9 +272,9 @@ def load_model_from_safetensors(
             for key in f.keys():  # noqa: SIM118 — safe_open has no __iter__/__contains__
                 if any(key.startswith(vp) for vp in vision_prefixes):
                     continue
-                if prefix and key.startswith(prefix):
-                    # Strip "model.language_model." → add "model."
-                    stripped = key[len(prefix) :]
+                if key.startswith(text_prefix):
+                    # Strip text_prefix → add "model."
+                    stripped = key[len(text_prefix) :]
                     model_key = "model." + stripped
                     m = layer_pattern.match(stripped)
                     if m and num_layers is not None and int(m.group(1)) >= num_layers:
@@ -288,19 +283,8 @@ def load_model_from_safetensors(
                     if tensor.dtype not in (torch.float16, torch.int8) and "zero_point" not in key:
                         tensor = tensor.to(dtype)
                     state_dict[model_key] = tensor
-                elif not prefix and (key.startswith("model.") or key == "lm_head.weight"):
-                    # FastVLM: keys already in "model.*" / "lm_head.*" form
-                    model_key = key
-                    if key.startswith("model.layers."):
-                        m = layer_pattern.search(key)
-                        if m and num_layers is not None and int(m.group(1)) >= num_layers:
-                            continue
-                    tensor = f.get_tensor(key)
-                    if tensor.dtype not in (torch.float16, torch.int8) and "zero_point" not in key:
-                        tensor = tensor.to(dtype)
-                    state_dict[model_key] = tensor
                 elif key == "lm_head.weight":
-                    # Muse Glimmer stores lm_head outside the language_model prefix
+                    # Muse Glimmer and FastVLM store lm_head outside the text prefix
                     tensor = f.get_tensor(key)
                     if tensor.dtype not in (torch.float16, torch.int8):
                         tensor = tensor.to(dtype)
@@ -515,10 +499,12 @@ async def export_text_bundle(
 
     # ---- 2. Load model directly from safetensors ----
     logging.info("Loading model from safetensors (direct, skips vision encoder)...")
+    text_prefix = "model.language_model."
     if spec.short_name == "muse-glimmer-vl":
         model_class = MuseGlimmerForCausalLMEmbeddings
     elif spec.short_name.startswith("fastvlm-"):
         model_class = FastVLMForCausalLMEmbeddings
+        text_prefix = "model."
     else:
         model_class = Qwen3VLForCausalLMEmbeddings
     model = load_model_from_safetensors(
@@ -528,6 +514,7 @@ async def export_text_bundle(
         max_ctx=max_ctx,
         num_layers=num_layers,
         dtype=torch.float16,
+        text_prefix=text_prefix,
     )
     model = model.eval()
     logging.info("Model loaded.")
