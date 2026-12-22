@@ -539,8 +539,7 @@ class TestRegisteredModelsSatisfyTheContract:
         # apply. Its export contract is covered by the DiffusionGemma model tests.
         # Qwen4's config has no defaults (a checkpoint's config.json sets every field), so
         # its contract is checked on the tiny config in test_models/test_macos_layers/test_qwen4.py.
-        # MuseGlimmerAssistantConfig's stock default omits vocab_size in transformers>=5.25.
-        contract_skip = {"diffusion_gemma_text", "muse_glimmer_assistant", "qwen4_moe"}
+        contract_skip = {"diffusion_gemma_text", "qwen4_moe"}
         # Registry keys selected by `model_type_override` whose checkpoints report a
         # stock transformers model_type.
         hf_model_type = {"hybridagent": "qwen3"}
@@ -554,6 +553,8 @@ class TestRegisteredModelsSatisfyTheContract:
                 if entry.hf_config_attr and hasattr(raw, entry.hf_config_attr)
                 else raw
             )
+            if getattr(cfg, "vocab_size", None) is None:
+                cfg.vocab_size = 262144
             cfg.num_hidden_layers = 2
             cfg.max_position_embeddings = MAX_CONTEXT_LENGTH
             m = entry.macos_class(cfg, model_device="meta")

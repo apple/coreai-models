@@ -602,15 +602,15 @@ class StaticVisionEncoder(nn.Module):
         grid_thw = torch.tensor([[self.grid_t, self.grid_h, self.grid_w]], dtype=torch.int32)
 
         with torch.no_grad():
+            from transformers.models.qwen3_vl.modeling_qwen3_vl import get_vision_position_ids
+
             pos_embeds = visual_model.fast_pos_embed_interpolate(grid_thw)
             self.register_buffer("pos_embeds", pos_embeds)
 
-            rotary_pos_emb = visual_model.rot_pos_emb(grid_thw)
-            seq_len = rotary_pos_emb.shape[0]
-            rotary_flat = rotary_pos_emb.reshape(seq_len, -1)
-            emb = torch.cat([rotary_flat, rotary_flat], dim=-1)
-            self.register_buffer("rot_cos", emb.cos())
-            self.register_buffer("rot_sin", emb.sin())
+            position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs={})
+            rot_cos, rot_sin = visual_model.rotary_pos_emb(pos_embeds, position_ids)
+            self.register_buffer("rot_cos", rot_cos)
+            self.register_buffer("rot_sin", rot_sin)
 
             total_patches = self.grid_t * self.grid_h * self.grid_w
             cu = torch.tensor([0, total_patches], dtype=torch.int32)

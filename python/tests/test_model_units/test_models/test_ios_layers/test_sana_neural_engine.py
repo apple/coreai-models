@@ -229,7 +229,8 @@ def _tiny_gemma2_inputs(vocab_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     return ids, mask
 
 
-def test_gemma2_encoder_matches_transformers_sdpa() -> None:
+def test_gemma2_encoder_matches_transformers_eager() -> None:
+    # Gemma2Model rejects attn_implementation="sdpa" in transformers>=5.25.
     src = _tiny_gemma2()
     cfg = src.config
     length = TEXT_SEQUENCE_LENGTH + 10

@@ -1085,3 +1085,23 @@ def test_activation_scales_quantize_only_projection_inputs():
 
     with pytest.raises(ValueError, match="No activation scales"):
         Gemma4ForCausalLMForiOS._apply_activation_scales(root, {})
+
+
+def test_global_head_dim_fallbacks():
+    from types import SimpleNamespace
+
+    per_layer = [
+        SimpleNamespace(head_dim=16),
+        SimpleNamespace(head_dim=32),
+        SimpleNamespace(head_dim=16),
+    ]
+    cfg_per_layer = SimpleNamespace(
+        global_head_dim=None,
+        layer_types=["sliding_attention", "full_attention"],
+        per_layer_config=per_layer,
+        head_dim=16,
+    )
+    assert _global_head_dim(cfg_per_layer) == 32
+
+    cfg_fallback = SimpleNamespace(head_dim=24)
+    assert _global_head_dim(cfg_fallback) == 24

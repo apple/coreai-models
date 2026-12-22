@@ -148,8 +148,6 @@ def _ios_metadata_extras(text_config: Any, emit_hidden_states: bool = False) -> 
     """
     from coreai_models.models.ios.gemma4_text import _global_head_dim
 
-    if hasattr(text_config, "allow_global_per_layer_attribute_access"):
-        text_config.allow_global_per_layer_attribute_access = True
     try:
         rope = text_config.rope_parameters
         overrides: dict[str, Any] = {
@@ -214,7 +212,10 @@ def _patch_language_metadata(
 def _text_config(hf_model_id: str) -> Any:
     """Load the Gemma 4 text-decoder sub-config."""
     raw_config = AutoConfig.from_pretrained(hf_model_id)
-    return getattr(raw_config, HF_CONFIG_ATTR, raw_config)
+    text_config = getattr(raw_config, HF_CONFIG_ATTR, raw_config)
+    if hasattr(text_config, "allow_global_per_layer_attribute_access"):
+        text_config.allow_global_per_layer_attribute_access = True
+    return text_config
 
 
 def _native_quantized_checkpoint(hf_model_id: str) -> bool:

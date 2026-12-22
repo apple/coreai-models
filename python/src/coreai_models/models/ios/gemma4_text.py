@@ -416,7 +416,7 @@ def _global_head_dim(config: Any) -> int:
         return global_head_dim
     per_layer = getattr(config, "per_layer_config", None)
     if per_layer is not None:
-        for layer_type, layer_cfg in zip(config.layer_types, per_layer, strict=True):
+        for layer_type, layer_cfg in zip(config.layer_types, per_layer, strict=False):
             if layer_type == "full_attention":
                 return layer_cfg.head_dim
     return config.head_dim
@@ -1462,6 +1462,8 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
         if num_layers is not None:
             if hasattr(text_config, "layer_types") and text_config.layer_types:
                 text_config.layer_types = text_config.layer_types[:num_layers]
+            if hasattr(text_config, "per_layer_config") and text_config.per_layer_config:
+                text_config.per_layer_config = text_config.per_layer_config[:num_layers]
             orig_num_layers = text_config.num_hidden_layers
             orig_first_shared = orig_num_layers - text_config.num_kv_shared_layers
             new_shared = max(0, num_layers - orig_first_shared)

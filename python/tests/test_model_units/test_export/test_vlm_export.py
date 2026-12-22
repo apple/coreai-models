@@ -25,9 +25,11 @@ class _FakeVisualModel(nn.Module):
         t, h, w = grid_thw[0].tolist()
         return torch.zeros(t * h * w, 32)
 
-    def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        t, h, w = grid_thw[0].tolist()
-        return torch.zeros(t * h * w, 8)
+    def rotary_pos_emb(
+        self, x: torch.Tensor, position_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n = position_ids.shape[0]
+        return torch.ones(n, 16, dtype=x.dtype), torch.zeros(n, 16, dtype=x.dtype)
 
 
 _COMMON = dict(image_size=32, patch_size=16, spatial_merge_size=1, temporal_patch_size=2)

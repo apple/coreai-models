@@ -1100,15 +1100,23 @@ class TestHostRoPERows:
         )
         assert mrope_config(cfg)["mrope_interleaved"] is True
         pos = grid_positions(3, 4, 5, 2)
-        assert torch.equal(host_rope_cos_sin(cfg, pos, torch.float32)[0], hf_rotary(cfg, pos)[0])
+        torch.testing.assert_close(
+            host_rope_cos_sin(cfg, pos, torch.float32)[0],
+            hf_rotary(cfg, pos)[0],
+            atol=1e-6,
+            rtol=0,
+        )
 
     def test_text_rows_match_hf_exactly(self):
+        # transformers>=5.25 applies cos/sin before recomposition_frequencies,
+        # which can differ by 1 ULP on M4 Max SIMD vs concatenating angles first.
         cfg = checkpoint_rope_config()
         pos = text_mrope_positions(0, 32768)
         cos, sin = host_rope_cos_sin(cfg, pos, torch.float32)
         hf_cos, hf_sin = hf_rotary(cfg, pos)
         assert cos.shape == (1, 32768, 64)
-        assert torch.equal(cos, hf_cos) and torch.equal(sin, hf_sin)
+        torch.testing.assert_close(cos, hf_cos, atol=1e-6, rtol=0)
+        torch.testing.assert_close(sin, hf_sin, atol=1e-6, rtol=0)
 
     @pytest.mark.parametrize(("prefix", "grid_h", "grid_w"), [(5, 4, 6), (0, 7, 3), (100, 16, 16)])
     def test_grid_rows_match_hf_exactly(self, prefix, grid_h, grid_w):
@@ -1117,7 +1125,8 @@ class TestHostRoPERows:
         assert not torch.equal(pos[..., 1], pos[..., 2]), "the grid must separate the axes"
         cos, sin = host_rope_cos_sin(cfg, pos, torch.float32)
         hf_cos, hf_sin = hf_rotary(cfg, pos)
-        assert torch.equal(cos, hf_cos) and torch.equal(sin, hf_sin)
+        torch.testing.assert_close(cos, hf_cos, atol=1e-6, rtol=0)
+        torch.testing.assert_close(sin, hf_sin, atol=1e-6, rtol=0)
 
     @pytest.mark.parametrize("mutation", ["chunked", "swap_hw", "time_only"])
     def test_a_wrong_layout_breaks_grid_parity(self, mutation):
