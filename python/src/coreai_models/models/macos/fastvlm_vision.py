@@ -248,7 +248,9 @@ class FastVLMVisionModel(nn.Module):
 
         # ---- Projector (mlp2x_gelu) ----
         match = re.match(r"^mlp(\d+)x_gelu$", proj_type)
-        depth = int(match.group(1)) if match else 2
+        if match is None:
+            raise ValueError(f"FastVLM projector: unsupported mm_projector_type {proj_type!r}")
+        depth = int(match.group(1))
         layers: list[nn.Module] = [nn.Linear(mm_hidden, hidden_size)]
         for _ in range(1, depth):
             layers += [nn.GELU(), nn.Linear(hidden_size, hidden_size)]
