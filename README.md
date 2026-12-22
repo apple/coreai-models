@@ -38,6 +38,8 @@ Once installed successfully, refer to the README.md for each model or family of 
 
 - **Xcode 27.0+**
 
+Core AI isn't available in the iOS Simulator; select a physical device or the generic iOS device destination.
+
 Core AI models are exported as standalone `.aimodel` files for integration into apps via the Core AI framework.
 
 Some models require additional resources. Language models require a tokenizer, for instance, and diffusion models run multiple models in sequence as part of a single pipeline. For these cases, export recipes in this repo produce a resource folder containing one or more `.aimodel` files alongside any required resources. The Swift package in this repo provides runtime utilities for integrating these into an app.

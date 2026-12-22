@@ -105,7 +105,7 @@ def _standalone_recipes() -> list[Path]:
     recipes = sorted(
         p
         for p in _repo_root().glob("models/*/export.py")
-        if p.parent.name not in _DELEGATING_RECIPES
+        if p.parent.name not in _DELEGATING_RECIPES | {"pp_doclayout_v3", "pp_doclayout_v4"}
     )
     assert recipes, "no standalone recipes found — glob or layout changed"
     return recipes
@@ -129,6 +129,35 @@ def test_delegating_recipe_actually_routes_through_the_shared_cli(recipe_name: s
         f"{recipe_name}: exempted as delegating, but does not call the segmentation CLI"
     )
     assert "--include-debug-info" in build_segmentation_parser().format_help()
+
+
+@pytest.mark.parametrize("recipe", ["pp_doclayout_v3", "pp_doclayout_v4"])
+@pytest.mark.parametrize("debug", [False, True])
+def test_layout_scripts_pass_converter_mode(recipe, debug, monkeypatch, tmp_path):
+    import runpy
+    import sys
+
+    from coreai_torch import TorchConverter
+
+    from coreai_models.export.pp_doclayout import export, v4
+
+    seen = []
+
+    def capture(output, *, mode):
+        seen.append(mode)
+
+    for module, names in [
+        (export, ["export_frontend", "export_query", "export_decoder"]),
+        (v4, ["export_v4"]),
+    ]:
+        for name in names:
+            monkeypatch.setattr(module, name, capture)
+    script = _repo_root() / "models" / recipe / "export.py"
+    flags = ["--include-debug-info"] if debug else []
+    monkeypatch.setattr(sys, "argv", [str(script), "--output-dir", str(tmp_path), *flags])
+    runpy.run_path(str(script), run_name="__main__")
+    expected = TorchConverter.Mode.DEBUG if debug else TorchConverter.Mode.RELEASE
+    assert seen == [expected] * (3 if recipe == "pp_doclayout_v3" else 1)
 
 
 @pytest.mark.parametrize("recipe", _standalone_recipes(), ids=lambda p: p.parent.name)

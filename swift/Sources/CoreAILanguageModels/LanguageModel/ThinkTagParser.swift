@@ -478,6 +478,12 @@ public struct ThinkTagParser {
             if !isFinal && isPartialRoutingHeader() {
                 return events
             }
+            // A reply cut off inside an assistant routing header (for example by max_tokens) ends
+            // with markup, not text.
+            if isFinal && buffer.hasPrefix("<|start|>assistant") && buffer.range(of: messageToken) == nil {
+                buffer = ""
+                return events
+            }
 
             _ = consumeEntryMarker(selfMarker: selfMarker, userMarker: userMarker, messageToken: messageToken)
 

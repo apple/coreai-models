@@ -9,6 +9,7 @@
 #     "coreai-core==1.0.0b3",
 #     "coreai-torch==0.4.3",
 #     "torchaudio",
+#     "torch<2.14",
 # ]
 #
 # [tool.uv]
