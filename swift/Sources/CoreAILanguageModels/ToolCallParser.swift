@@ -392,8 +392,8 @@ public func detectToolCallFormat(using tokenizer: any Tokenizer) -> ToolCallDete
 
 // MARK: - Thinking Format Detection
 
-/// Probes a tokenizer's vocabulary for thinking/reasoning markers. Nil when it has none.
-func detectedThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagParser.Format? {
+/// The thinking format for a tokenizer: the one its vocabulary marks, or `<think>` when it marks none.
+public func detectThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagParser.Format {
     if tokenizer.vocabContains("<|eom|>"),
         tokenizer.vocabContains("<|eot|>"),
         tokenizer.vocabContains("<|message|>")
@@ -425,12 +425,7 @@ func detectedThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagParser.Fo
     {
         return .tagPair(open: ThinkTagParser.gemmaChannelOpen, close: "<channel|>")
     }
-    return nil
-}
-
-/// The thinking format for a tokenizer: the one its vocabulary marks, or `<think>` when it marks none.
-public func detectThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagParser.Format {
-    detectedThinkingFormat(using: tokenizer) ?? .tagPair(open: "<think>", close: "</think>")
+    return .tagPair(open: "<think>", close: "</think>")
 }
 
 /// Turn-end token ID for an agentic thinking format, or nil.

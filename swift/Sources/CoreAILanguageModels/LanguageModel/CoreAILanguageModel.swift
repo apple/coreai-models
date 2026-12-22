@@ -195,11 +195,12 @@ public struct CoreAILanguageModel: LanguageModel {
         case .tagPair(let open, _):
             if tokenizer.vocabContains(open) { return true }
         }
-        guard let detected = detectedThinkingFormat(using: tokenizer),
-            case .tagPair(let detectedOpen, let detectedClose) = detected,
+        // The probe returns a `<think>` pair only when `<think>` is a vocabulary token, so a `<think>` pair
+        // here is its fallback, which means the vocabulary marks no thinking.
+        guard case .tagPair(let detectedOpen, let detectedClose) = detectThinkingFormat(using: tokenizer),
             case .tagPair(let open, let close) = thinkingFormat
         else { return false }
-        return detectedOpen == open && detectedClose == close
+        return detectedOpen == open && detectedClose == close && detectedOpen != "<think>"
     }
 
     // MARK: - Resource control
