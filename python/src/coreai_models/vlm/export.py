@@ -909,7 +909,7 @@ async def export_vision_encoder(
         logging.info(f"Loading {spec.hf_model_id} vision encoder (FastVLMVisionModel)...")
         model_dir = snapshot_download(
             spec.hf_model_id,
-            allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json", "*.py"],
+            allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
         with open(os.path.join(model_dir, "config.json")) as f:
             raw_cfg = types.SimpleNamespace(**json.load(f))
