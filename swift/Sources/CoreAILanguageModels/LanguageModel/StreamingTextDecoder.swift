@@ -95,12 +95,21 @@ package struct StreamingTextDecoder {
     /// Bounds the window while decodes keep ending in U+FFFD (generated, or invalid bytes), which
     /// otherwise grows it by one token per step and makes each decode longer. Only the last
     /// `pending` U+FFFD are still unstreamed, and they come from the last few tokens, so past
-    /// `maxHeldTokens` the window keeps its last `keptHeldTokens`. Their decode can start with
+    /// `maxHeldTokens` the window keeps its last `keptHeldTokens` that decode to text. Their decode can start with
     /// U+FFFD for a character cut in two, but that start is the same in every later decode of the
     /// window, so `windowText` becomes that decode without its pending U+FFFD.
     private mutating func trimHeldWindow(pending: Int) {
         guard window.count > Self.maxHeldTokens else { return }
-        let kept = Array(window.suffix(Self.keptHeldTokens))
+        // Count only tokens that decode to text on their own. One that decodes to nothing (an id past the
+        // vocabulary) carries no bytes, so a run of them could otherwise push a pending sequence's first bytes out.
+        var start = window.endIndex
+        var withText = 0
+        while start > window.startIndex, withText < Self.keptHeldTokens {
+            start -= 1
+            if !tokenizer.decode(tokens: [window[start]]).isEmpty { withText += 1 }
+        }
+        guard start > window.startIndex else { return }
+        let kept = Array(window[start...])
         let keptScalars = tokenizer.decode(tokens: kept).unicodeScalars
         guard keptScalars.count >= pending, keptScalars.suffix(pending).allSatisfy({ $0 == "\u{FFFD}" }) else {
             return
