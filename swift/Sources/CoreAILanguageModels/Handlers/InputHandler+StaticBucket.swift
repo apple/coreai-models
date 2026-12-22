@@ -120,7 +120,7 @@ enum StaticInputCoverage {
 /// Produces `position_ids` (UInt16), `causal_mask` (Float16), and a step scalar
 /// (Int32). Each is optional: a model that gathers RoPE in-graph takes
 /// `position_ids`, while one that takes precomputed `rope_cos`/`rope_sin` rows
-/// has no position input at all (see ``DualRoPEInputHandler``).
+/// has no position input at all (see ``DualRoPEInputHandler``, ``MRoPEInputHandler``).
 ///
 /// Inputs NOT managed here, because the engine supplies them directly:
 /// - `embedding_table` (constant pass-through)
