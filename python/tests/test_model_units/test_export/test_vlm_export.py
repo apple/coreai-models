@@ -3,9 +3,10 @@
 # Use of this source code is governed by a BSD-3-clause license that can
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
-"""Tests for the VLM export: the safetensors loaders and StaticVisionEncoder's frame handling.
+"""Tests for the VLM export: StaticVisionEncoder's frame handling, the safetensors loaders,
+FastVLM's tokenizer and the supported-model specs.
 
-The loader tests read tiny synthetic checkpoints written to ``tmp_path``: no downloads.
+The checkpoints and tokenizers are tiny synthetic ones written to ``tmp_path``: no downloads.
 """
 
 import asyncio
@@ -17,14 +18,18 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 from safetensors.torch import save_file
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from coreai_models.models.macos.fastvlm import FastVLMForCausalLMEmbeddings
 from coreai_models.models.macos.qwen3_vl import Qwen3VLForCausalLMEmbeddings
+from coreai_models.models.registry import get_model_entry
 from coreai_models.vlm import export as vlm_export
 from coreai_models.vlm.export import (
     SUPPORTED_MODELS,
     StaticVisionEncoder,
     _load_embed_weight,
+    _write_fastvlm_tokenizer,
     load_model_from_safetensors,
 )
 
@@ -332,3 +337,99 @@ class TestLoadEmbedWeight:
         save_file({"lm_head.weight": torch.zeros(2, 2)}, tmp_path / "model.safetensors")
         with pytest.raises(RuntimeError, match="embed_tokens not found"):
             _load_embed_weight(str(tmp_path))
+
+
+class TestWriteFastVLMTokenizer:
+    @staticmethod
+    def _save_source(path, added_tokens: tuple[str, ...] = ()) -> int:
+        """Save a tiny byte-level BPE tokenizer and return its vocabulary size."""
+        vocab = {token: i for i, token in enumerate(["<|endoftext|>", "x", "y", "\u0120"])}
+        bpe = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+        bpe.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        bpe.decoder = decoders.ByteLevel()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=bpe, eos_token="<|endoftext|>", pad_token="<|endoftext|>"
+        )
+        if added_tokens:
+            tokenizer.add_special_tokens({"additional_special_tokens": list(added_tokens)})
+        # `call` is a name Swift's Jinja parser reserves, so the writer must rename it.
+        tokenizer.chat_template = "{% for call in x %}{{ call }}{% endfor %}"
+        tokenizer.save_pretrained(path)
+        return len(tokenizer)
+
+    def test_registers_image_as_one_special_token(self, tmp_path):
+        new_id = self._save_source(tmp_path / "source")
+        dest = tmp_path / "bundle" / "tokenizer"
+
+        image_token_id = _write_fastvlm_tokenizer(dest, str(tmp_path / "source"), new_id)
+
+        assert image_token_id == new_id
+        saved = json.loads((dest / "tokenizer.json").read_text())
+        (added,) = [token for token in saved["added_tokens"] if token["content"] == "<image>"]
+        assert added["id"] == new_id
+        assert added["special"] is True
+
+        reloaded = AutoTokenizer.from_pretrained(dest)
+        assert "<image>" in reloaded.all_special_tokens
+        ids = reloaded.encode("x <image> y", add_special_tokens=False)
+        assert ids.count(new_id) == 1
+        # Nothing else in the prompt came from splitting "<image>" into characters.
+        assert reloaded.decode([i for i in ids if i != new_id]).split() == ["x", "y"]
+
+    def test_saves_the_renamed_chat_template(self, tmp_path):
+        new_id = self._save_source(tmp_path / "source")
+        dest = tmp_path / "bundle"
+        _write_fastvlm_tokenizer(dest, str(tmp_path / "source"), new_id)
+        template = AutoTokenizer.from_pretrained(dest).chat_template
+        assert template == "{% for call_ in x %}{{ call_ }}{% endfor %}"
+
+    def test_unexpected_id_warns_and_returns_the_assigned_one(self, tmp_path, caplog):
+        new_id = self._save_source(tmp_path / "source")
+        with caplog.at_level("WARNING"):
+            image_token_id = _write_fastvlm_tokenizer(
+                tmp_path / "bundle", str(tmp_path / "source"), 151646
+            )
+        assert image_token_id == new_id
+        assert f"ID {new_id}, but VLMSpec.image_token_id is 151646" in caplog.text
+
+    def test_existing_image_token_keeps_its_id(self, tmp_path, caplog):
+        size = self._save_source(tmp_path / "source", added_tokens=("<image>", "<|later|>"))
+        existing_id = size - 2
+        with caplog.at_level("WARNING"):
+            image_token_id = _write_fastvlm_tokenizer(
+                tmp_path / "bundle", str(tmp_path / "source"), existing_id
+            )
+        assert image_token_id == existing_id
+        assert "VLMSpec.image_token_id" not in caplog.text
+        assert len(AutoTokenizer.from_pretrained(tmp_path / "bundle")) == size
+
+
+class TestFastVLMSpecs:
+    @pytest.mark.parametrize(
+        ("name", "hf_model_id", "image_token_id"),
+        [
+            ("fastvlm-0.5b", "apple/FastVLM-0.5B", 151646),
+            ("fastvlm-1.5b", "apple/FastVLM-1.5B", 151646),
+            ("fastvlm-7b", "apple/FastVLM-7B", 151665),
+        ],
+    )
+    def test_spec(self, name, hf_model_id, image_token_id):
+        spec = SUPPORTED_MODELS[name]
+        assert spec.short_name == name
+        assert spec.hf_model_id == hf_model_id
+        assert spec.image_token_id == image_token_id
+        assert spec.image_size == 1024
+        assert spec.num_visual_tokens == 256
+        # Pixels stay in [0, 1], padded to a square as in training.
+        assert spec.image_strategy == "pad"
+        assert spec.image_mean == (0.0, 0.0, 0.0)
+        assert spec.image_std == (1.0, 1.0, 1.0)
+        assert spec.rescale_factor == 1.0
+
+    def test_no_other_fastvlm_specs(self):
+        fastvlm = {name for name in SUPPORTED_MODELS if name.startswith("fastvlm")}
+        assert fastvlm == {"fastvlm-0.5b", "fastvlm-1.5b", "fastvlm-7b"}
+
+    def test_registry_maps_llava_qwen2_to_the_decoder(self):
+        """``llava_qwen2`` is the ``model_type`` in FastVLM's config.json."""
+        assert get_model_entry("llava_qwen2").macos_class is FastVLMForCausalLMEmbeddings
