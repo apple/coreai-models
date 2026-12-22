@@ -34,7 +34,7 @@ from typing_extensions import Self, override
 from coreai_models._constants import MAIN_GRAPH_NAME
 from coreai_models._hf import resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM, TraceSpec
-from coreai_models.models.macos.qwen2 import TransformerBlock
+from coreai_models.models.macos.qwen2 import TransformerBlock, fuse_qkv_proj
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.rms_norm import RMSNorm
 
@@ -133,45 +133,7 @@ class FastVLMForCausalLMEmbeddings(BaseForCausalLM):
             if "embed_tokens" in k:
                 del state_dict[k]
 
-        # Fuse q_proj, k_proj, v_proj -> qkv_proj (matching Qwen2ForCausalLM._mutate_state_dict).
-        max_layer = -1
-        for k in state_dict:
-            if k.startswith("model.layers."):
-                parts = k.split(".")
-                if len(parts) >= 3:
-                    max_layer = max(max_layer, int(parts[2]))
-
-        if max_layer < 0:
-            raise ValueError("invalid state_dict: no transformer layers found")
-
-        expects_bias = getattr(self.config, "attention_bias", True)
-
-        for i in range(max_layer + 1):
-            combined_weight = []
-            combined_bias = []
-            has_weights = True
-            has_bias = True
-            for proj in ["q_proj", "k_proj", "v_proj"]:
-                wk = f"model.layers.{i}.self_attn.{proj}.weight"
-                bk = f"model.layers.{i}.self_attn.{proj}.bias"
-                if wk not in state_dict:
-                    has_weights = False
-                    continue
-                combined_weight.append(state_dict.pop(wk))
-                if bk in state_dict:
-                    if expects_bias:
-                        combined_bias.append(state_dict[bk])
-                    del state_dict[bk]
-                else:
-                    has_bias = False
-            if has_weights and combined_weight:
-                state_dict[f"model.layers.{i}.self_attn.qkv_proj.weight"] = torch.concat(
-                    combined_weight, axis=0
-                )
-                if expects_bias and has_bias and combined_bias:
-                    state_dict[f"model.layers.{i}.self_attn.qkv_proj.bias"] = torch.concat(
-                        combined_bias, axis=0
-                    )
+        fuse_qkv_proj(state_dict, expects_bias=getattr(self.config, "attention_bias", True))
 
     # Export contract: the standard one, with `inputs_embeds` in place of `input_ids`.
     # `--compression` traces the model through these hooks.

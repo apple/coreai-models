@@ -152,6 +152,54 @@ class Qwen2Model(nn.Module):
         return self.norm(h)
 
 
+def fuse_qkv_proj(state_dict: dict[str, torch.Tensor], expects_bias: bool) -> None:
+    """Fuse each layer's ``q_proj``, ``k_proj`` and ``v_proj`` into ``qkv_proj``, in place.
+
+    Keys must be in ``model.layers.N.self_attn.*`` form. With ``expects_bias`` false, any
+    projection biases are dropped.
+    """
+    max_layer = -1
+    for k in state_dict:
+        name_split = k.split(".")
+        if len(name_split) != 6:
+            continue
+        if not k.startswith("model.layers."):
+            continue
+        max_layer = max(max_layer, int(name_split[2]))
+
+    if max_layer < 0:
+        err = "invalid state_dict"
+        raise ValueError(err)
+
+    for i in range(max_layer + 1):
+        combined_weight = []
+        combined_bias = []
+        has_weights = True
+        has_bias = True
+        for proj in ["q_proj", "k_proj", "v_proj"]:
+            weight_key = f"model.layers.{i}.self_attn.{proj}.weight"
+            bias_key = f"model.layers.{i}.self_attn.{proj}.bias"
+            if weight_key not in state_dict:
+                has_weights = False
+                continue
+            combined_weight.append(state_dict[weight_key])
+            del state_dict[weight_key]
+            if bias_key in state_dict:
+                if expects_bias:
+                    combined_bias.append(state_dict[bias_key])
+                del state_dict[bias_key]
+            else:
+                has_bias = False
+        if has_weights and combined_weight:
+            state_dict[f"model.layers.{i}.self_attn.qkv_proj.weight"] = torch.concat(
+                combined_weight, axis=0
+            )
+            if expects_bias and has_bias and combined_bias:
+                state_dict[f"model.layers.{i}.self_attn.qkv_proj.bias"] = torch.concat(
+                    combined_bias, axis=0
+                )
+
+
 class Qwen2ForCausalLM(BaseForCausalLM):
     _HF_MODEL_CLASS = HFQwen2ForCausalLM
 
@@ -184,48 +232,7 @@ class Qwen2ForCausalLM(BaseForCausalLM):
 
     @override
     def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:
-        max_layer = -1
-        for k in state_dict:
-            name_split = k.split(".")
-            if len(name_split) != 6:
-                continue
-            if not k.startswith("model.layers."):
-                continue
-            max_layer = max(max_layer, int(name_split[2]))
-
-        if max_layer < 0:
-            err = "invalid state_dict"
-            raise ValueError(err)
-
-        expects_bias = getattr(self.config, "attention_bias", True)
-
-        for i in range(max_layer + 1):
-            combined_weight = []
-            combined_bias = []
-            has_weights = True
-            has_bias = True
-            for proj in ["q_proj", "k_proj", "v_proj"]:
-                weight_key = f"model.layers.{i}.self_attn.{proj}.weight"
-                bias_key = f"model.layers.{i}.self_attn.{proj}.bias"
-                if weight_key not in state_dict:
-                    has_weights = False
-                    continue
-                combined_weight.append(state_dict[weight_key])
-                del state_dict[weight_key]
-                if bias_key in state_dict:
-                    if expects_bias:
-                        combined_bias.append(state_dict[bias_key])
-                    del state_dict[bias_key]
-                else:
-                    has_bias = False
-            if has_weights and combined_weight:
-                state_dict[f"model.layers.{i}.self_attn.qkv_proj.weight"] = torch.concat(
-                    combined_weight, axis=0
-                )
-                if expects_bias and has_bias and combined_bias:
-                    state_dict[f"model.layers.{i}.self_attn.qkv_proj.bias"] = torch.concat(
-                        combined_bias, axis=0
-                    )
+        fuse_qkv_proj(state_dict, expects_bias=getattr(self.config, "attention_bias", True))
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         super().load_state_dict(state_dict, strict=strict, assign=assign)
