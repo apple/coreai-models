@@ -30,7 +30,7 @@ Image constants (all variants, from MobileCLIPVisionTower):
   NUM_TOKENS   = 256   = (1024 // 64)^2  -- final_conv 16x16 output, reshaped
   image_mean   = [0.0, 0.0, 0.0]        (CLIP normalization, no-op center)
   image_std    = [1.0, 1.0, 1.0]        (identity)
-  image_strategy = "center_crop"        (CLIP-based preprocessor)
+  image_strategy = "pad"                (trained on black-padded squares; cropping drops content)
 
 VISION TOWER
 ------------
