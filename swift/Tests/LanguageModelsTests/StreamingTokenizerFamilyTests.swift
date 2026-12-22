@@ -121,6 +121,7 @@ enum ByteCase: String, CaseIterable, Sendable, CustomTestStringConvertible {
     case truncatedAtEnd
     case emojiAroundSpecialToken
     case specialTokensInText
+    case unknownIdsInsideCharacter
 
     var testDescription: String { rawValue }
 
@@ -147,6 +148,12 @@ enum ByteCase: String, CaseIterable, Sendable, CustomTestStringConvertible {
             // Encode the added tokens' text so the tokenizer splits them out, as it does in a prompt.
             let added = vocabulary.addedTokens.prefix(8).map { "\($0)mid \u{1F44D}\n" }.joined()
             return text("start \(added) end")
+        case .unknownIdsInsideCharacter:
+            // Ids past the vocabulary (a model's padded embedding rows) decode to nothing. A run of them inside a
+            // character holds the window past `maxHeldTokens` while its first bytes are still pending.
+            let unknown = vocabulary.ids.max()! + 1_000
+            return text("a") + vocabulary.bytes(Array(emoji.prefix(2))) + Array(repeating: unknown, count: 20)
+                + vocabulary.bytes(Array(emoji.dropFirst(2))) + text(" b")
         }
     }
 }
