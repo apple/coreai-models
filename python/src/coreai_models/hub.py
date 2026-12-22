@@ -167,6 +167,23 @@ def resolve_local(
     return get_backend("modelscope").snapshot(ms_id, allow_patterns=allow_patterns)
 
 
+def resolve_checkpoint_dir(
+    hf_model_id_or_path: str,
+    backend: BackendName = "huggingface",
+    *,
+    allow_patterns: list[str],
+) -> str:
+    """Return the local directory that holds a checkpoint's files.
+
+    A local directory is returned unchanged, so it is read in place. Anything else is a
+    model id, which the backend downloads (see :func:`resolve_download_id`).
+    """
+    if Path(hf_model_id_or_path).is_dir():
+        return hf_model_id_or_path
+    download_id = resolve_download_id(hf_model_id_or_path, backend)
+    return get_backend(backend).snapshot(download_id, allow_patterns=allow_patterns)
+
+
 def resolve_snapshot(
     hf_model_id: str,
     model_dir: str | None = None,

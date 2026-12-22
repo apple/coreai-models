@@ -52,7 +52,7 @@ from coreai_models._constants import (
     VALUE_CACHE_NAME,
     VALUE_CACHE_OUTPUT_NAME,
 )
-from coreai_models.hub import BackendName, get_backend, resolve_download_id, resolve_local
+from coreai_models.hub import BackendName, resolve_checkpoint_dir, resolve_local
 from coreai_models.primitives.ios.cache import KVCacheHandler, causal_mask
 from coreai_models.primitives.ios.embedding import GatherEmbeddings, LoadEmbeddings
 from coreai_models.primitives.macos.cache import KVCache
@@ -1143,14 +1143,11 @@ class BaseForCausalLM(torch.nn.Module):
             raise ValueError(
                 "stream_weights needs mmap_path: the streamed tensors are files there."
             )
-        if Path(huggingface_model_id_or_path).is_dir():
-            model_dir = huggingface_model_id_or_path
-        else:
-            download_id = resolve_download_id(huggingface_model_id_or_path, backend)
-            model_dir = get_backend(backend).snapshot(
-                download_id,
-                allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
-            )
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
+            allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
+        )
 
         raw_config = AutoConfig.from_pretrained(model_dir)
         hf_config = getattr(raw_config, hf_config_attr) if hf_config_attr else raw_config

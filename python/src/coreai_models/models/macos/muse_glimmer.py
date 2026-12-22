@@ -42,7 +42,7 @@ from coreai_models._constants import (
     SLIDING_VALUE_CACHE_NAME,
     VALUE_CACHE_NAME,
 )
-from coreai_models.hub import BackendName, get_backend, resolve_download_id
+from coreai_models.hub import BackendName, resolve_checkpoint_dir
 from coreai_models.models.base import (
     BaseForCausalLM,
     TraceSpec,
@@ -370,8 +370,9 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         """Load text decoder weights shard-by-shard, skipping the vision encoder."""
         import re
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 
@@ -852,8 +853,9 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
         """Load text decoder weights shard-by-shard, skipping vision encoder and embed_tokens."""
         import re
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 

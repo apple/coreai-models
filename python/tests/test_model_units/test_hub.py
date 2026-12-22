@@ -165,6 +165,40 @@ def test_resolve_local(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# resolve_checkpoint_dir (id or path → directory that holds the files)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["huggingface", "modelscope"])
+def test_resolve_checkpoint_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, backend: BackendName
+) -> None:
+    """A local dir is returned without a download; an id is translated and downloaded."""
+    from coreai_models import hub
+
+    calls: list[tuple[str, list[str] | None]] = []
+
+    class _FakeBackend:
+        name: BackendName = backend
+
+        def snapshot(self, model_id: str, *, allow_patterns=None):
+            calls.append((model_id, allow_patterns))
+            return "/tmp/fake"
+
+    monkeypatch.setitem(hub._BACKENDS, backend, _FakeBackend())
+
+    local = hub.resolve_checkpoint_dir(str(tmp_path), backend, allow_patterns=["*.json"])
+    assert local == str(tmp_path)
+    assert calls == []
+
+    downloaded = hub.resolve_checkpoint_dir(
+        "openai/gpt-oss-20b", backend, allow_patterns=["*.json"]
+    )
+    assert downloaded == "/tmp/fake"
+    assert calls == [(resolve_download_id("openai/gpt-oss-20b", backend), ["*.json"])]
+
+
+# ---------------------------------------------------------------------------
 # Model-class override forwarding (drafter regression)
 # ---------------------------------------------------------------------------
 
