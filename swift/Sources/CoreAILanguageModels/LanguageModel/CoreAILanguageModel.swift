@@ -274,12 +274,15 @@ public struct CoreAILanguageModel: LanguageModel {
                 reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
             }
 
+            let toolPlan = try Self.toolCallingPlan(
+                mode: request.generationOptions.toolCallingMode, enabledTools: request.enabledToolDefinitions)
+
             let promptTokens: [Int]
             do {
                 promptTokens = try Self.makeTokens(
                     from: Array(request.transcript),
                     using: model.tokenizer,
-                    tools: request.enabledToolDefinitions,
+                    tools: toolPlan.renderedTools,
                     toolCallDetection: model.toolCallDetection,
                     reasoningEffort: reasoningEffort,
                     component: "CoreAIExecutor"
@@ -340,10 +343,54 @@ public struct CoreAILanguageModel: LanguageModel {
                         promptTokens: promptTokens,
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
-                        offersTools: !request.enabledToolDefinitions.isEmpty,
+                        offersTools: !toolPlan.renderedTools.isEmpty,
+                        parsesToolCalls: toolPlan.parsesToolCalls,
                         channel: channel
                     )
                 }
+            }
+        }
+
+        // MARK: - Tool calling mode
+
+        /// What a request's tool calling mode lets the model do.
+        struct ToolCallingPlan {
+            /// The tools rendered into the prompt.
+            var renderedTools: [Transcript.ToolDefinition]
+            /// Whether tool call markup in the reply becomes tool calls.
+            var parsesToolCalls: Bool
+        }
+
+        /// The plan for `GenerationOptions.toolCallingMode`.
+        ///
+        /// - `nil` and `.allowed`: the enabled tools are offered and tool calls are parsed, as before
+        ///   the option existed.
+        /// - `.disallowed`: no tool is rendered into the prompt, and tool call markup in the reply stays
+        ///   text, so the model cannot call a tool.
+        ///
+        /// - Throws: `LanguageModelError.unsupportedCapability` for `.required`, which decoding cannot
+        ///   enforce (the model may answer without calling a tool), and for a mode this adapter does
+        ///   not know.
+        static func toolCallingPlan(
+            mode: GenerationOptions.ToolCallingMode?, enabledTools: [Transcript.ToolDefinition]
+        ) throws(LanguageModelError) -> ToolCallingPlan {
+            guard let mode else { return ToolCallingPlan(renderedTools: enabledTools, parsesToolCalls: true) }
+            switch mode.kind {
+            case .allowed:
+                return ToolCallingPlan(renderedTools: enabledTools, parsesToolCalls: true)
+            case .disallowed:
+                return ToolCallingPlan(renderedTools: [], parsesToolCalls: false)
+            case .required:
+                throw LanguageModelError.unsupportedCapability(
+                    .init(
+                        capability: .toolCalling,
+                        debugDescription:
+                            "toolCallingMode .required is not supported: this model cannot be made to call a tool. "
+                            + "Use .allowed and check the response for a tool call."
+                    ))
+            @unknown default:
+                throw LanguageModelError.unsupportedCapability(
+                    .init(capability: .toolCalling, debugDescription: "Unknown toolCallingMode \(mode)."))
             }
         }
 
@@ -370,6 +417,7 @@ public struct CoreAILanguageModel: LanguageModel {
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
             offersTools: Bool,
+            parsesToolCalls: Bool,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
@@ -397,8 +445,8 @@ public struct CoreAILanguageModel: LanguageModel {
                     promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
                 toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
-            // nil when the model's tokenizer has no tool call tokens.
-            var toolCallParser: ToolCallParser? = model.toolCallDetection.map {
+            // nil when the model's tokenizer has no tool call tokens, or when tool calls are disallowed.
+            var toolCallParser: ToolCallParser? = (parsesToolCalls ? model.toolCallDetection : nil).map {
                 ToolCallParser(openMarker: $0.openMarker, closeMarker: $0.closeMarker, format: $0.format)
             }
             var generatedTokenCount: Int = 0
