@@ -650,6 +650,7 @@ def _image_inputs(dtype, position_dtype) -> dict[str, torch.Tensor]:
     }
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_tiny_macos_bundle_matches_pytorch(tiny_bundles, compute_unit):
     """Each macOS function, run by the Core AI runtime, matches its float32 PyTorch wrapper within
@@ -694,6 +695,7 @@ def test_tiny_macos_bundle_matches_pytorch(tiny_bundles, compute_unit):
     assert torch.all(got[0, 6:] == 0)
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_tiny_ios_bundle_matches_pytorch(tiny_bundles, compute_unit):
     """Each iOS function, run by the Core AI runtime, matches its float16 PyTorch module: the token

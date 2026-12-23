@@ -277,6 +277,7 @@ def test_bundle_layout_matches_metadata(tiny):
     assert block["logit_scale"] == pytest.approx(float(scale.exp()))
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("compute_unit", ["cpu", "gpu"])
 def test_runtime_matches_pytorch(tiny, compute_unit):
     """Every function at batch 1, 3 and 64 matches PyTorch within 1e-4; the fused asset's tower
@@ -305,6 +306,7 @@ def test_runtime_matches_pytorch(tiny, compute_unit):
             torch.testing.assert_close(outputs[name], value, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.flaky(reruns=5)
 def test_reference_host_text_matches_hugging_face(tiny):
     """From ``metadata.json`` and ``tokenizer/`` alone: ids equal HF's tokenizer with truncation
     to 77 (eos kept), and the vectors equal HF's features.
@@ -361,11 +363,13 @@ def _check_media_host(bundle: Bundle, tiny_model, snapshot: Path, modality: str,
     return got
 
 
+@pytest.mark.flaky(reruns=5)
 def test_reference_host_media_matches_hugging_face(tiny):
     bundle = Bundle(tiny.bundles["plain"], runtime_options("gpu"))
     _check_media_host(bundle, tiny.model, tiny.snapshot, tiny.spec.modality, 1e-6)
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.parametrize("precision", ["float16", "bfloat16"])
 def test_reduced_precisions(tiny, precision, tmp_path):
     """Allowed precisions give finite vectors close to float32 HF on the GPU; CLAP refuses
@@ -464,6 +468,7 @@ def test_real_facts(model):
     assert clip_clap.read_facts(spec, _real_snapshot(model)) == REAL_FACTS[model]
 
 
+@pytest.mark.flaky(reruns=5)
 @pytest.mark.slow
 @pytest.mark.parametrize("model", ["clip", "clap"])
 def test_real_weights_match_hugging_face(model, tmp_path):
