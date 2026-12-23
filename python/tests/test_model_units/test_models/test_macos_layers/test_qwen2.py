@@ -66,6 +66,7 @@ from tests._runner_infra.models.model import Model
 from tests._runner_infra.testing_utils import (
     MACOS_27_KNOWN_ISSUE,
     ForCausalLMTestBase,
+    randn_linear_weight,
     skip_os_coreai_below_macos,
 )
 
@@ -505,9 +506,9 @@ class Qwen2Attention(Model):
 
         # Pre-generate shared weights
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
         self._qkv_proj_bias = torch.randn(qkv_total_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
 
     def _load_torch_weights_ours(self: Self, attn: torch.nn.Module) -> None:
         """Load pre-generated weights into our fused-qkv Attention."""
@@ -685,14 +686,14 @@ class Qwen2TransformerBlock(Model):
 
         # Pre-generate shared attention weights
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
         self._qkv_proj_bias = torch.randn(qkv_total_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
 
         # Pre-generate shared MLP weights
-        self._gate_weight = torch.randn(intermediate_size, self._hidden_size)
-        self._up_weight = torch.randn(intermediate_size, self._hidden_size)
-        self._down_weight = torch.randn(self._hidden_size, intermediate_size)
+        self._gate_weight = randn_linear_weight(intermediate_size, self._hidden_size)
+        self._up_weight = randn_linear_weight(intermediate_size, self._hidden_size)
+        self._down_weight = randn_linear_weight(self._hidden_size, intermediate_size)
 
         # Pre-generate shared layernorm weights
         self._input_ln_weight = torch.randn(self._hidden_size)

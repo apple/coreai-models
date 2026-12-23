@@ -63,7 +63,7 @@ from tests._runner_infra.common.types.source_types import (
     SourceConfig,
 )
 from tests._runner_infra.models.model import Model
-from tests._runner_infra.testing_utils import ForCausalLMTestBase
+from tests._runner_infra.testing_utils import ForCausalLMTestBase, randn_linear_weight
 
 
 def _make_gemma3_config(
@@ -402,8 +402,8 @@ class Gemma3Attention(Model):
 
         # Pre-generate shared weights (no bias for Gemma3)
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
         self._q_norm_weight = torch.randn(head_dim)
         self._k_norm_weight = torch.randn(head_dim)
 

@@ -1,0 +1,118 @@
+# Copyright 2026 Apple Inc.
+#
+# Use of this source code is governed by a BSD-3-clause license that can
+# be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
+
+"""Regression tests for the top-k boundary in MoE layer comparisons."""
+
+import pytest
+import torch
+
+from tests._runner_infra.common.types.export_types import Backend
+from tests._runner_infra.common.types.run_types import RunConfig
+from tests._runner_infra.common.types.source_types import Precision, SourceConfig
+from tests._runner_infra.models.moe import _plausible_routes
+from tests._runner_infra.testing_utils import randn_linear_weight
+from tests.test_model_units.test_models.test_macos_layers.test_mixtral import MixtralSparseMoeBlock
+
+
+def test_multiway_boundary():
+    logits = torch.tensor([3.0, 1.01, 1.0, 0.99, -1.0])
+    # The closest swap is within 0.015. Dropping 1.01 for 0.99 needs 0.02.
+    assert _plausible_routes(logits, 3, 0.015) == [(0, 1, 2), (0, 1, 3)]
+    assert _plausible_routes(logits, 3, 0.025) == [(0, 1, 2), (0, 1, 3), (0, 2, 3)]
+    assert _plausible_routes(logits, 1, 0.025) == []
+    assert _plausible_routes(logits, 5, 0.025) == []
+
+
+def test_route_parity(tmp_path, monkeypatch):
+    # Token 0 has an exact tie, token 1 has a clear winner. Each expert
+    # writes a different pair of values, so a mixture cannot match either.
+    layer = MixtralSparseMoeBlock(
+        tmp_path,
+        hidden_size=2,
+        intermediate_size=1,
+        num_local_experts=3,
+        top_k=1,
+        batch_size=1,
+        seq_len=2,
+    )
+    layer.reference_inputs(SourceConfig())["x"].copy_(torch.eye(2))
+    layer._moe_gate_weight.copy_(torch.tensor([[1.0, 1.0], [1.0, 0.0], [-1.0, -1.0]]))
+    layer._switch_gate_proj_weight.fill_(1)
+    layer._switch_up_proj_weight.fill_(1)
+    weights = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    layer._switch_down_proj_weight.copy_(weights.unsqueeze(-1))
+    first, second, third = weights * torch.nn.functional.silu(torch.tensor(1.0))
+    actual = torch.stack([second, first]).unsqueeze(0)
+    desired = torch.stack([first, first]).unsqueeze(0)
+    original = desired.clone()
+
+    def outputs(run_config):
+        return {}, {"sum": actual} if run_config.backend == Backend.coreai else {"out": desired}
+
+    monkeypatch.setattr(layer, "generate_reference_io", outputs)
+    runtime = RunConfig(backend=Backend.coreai)
+    exported = RunConfig(backend=Backend.torch_export)
+    layer.validate(runtime, exported)
+    torch.testing.assert_close(desired, original)
+
+    # Alternate rows must still pass the signal checks.
+    actual[0, 0, 0] += 0.1
+    with pytest.raises(AssertionError, match="PSNR"):
+        layer.validate(runtime, exported, atol=0.2, psnr_threshold=60)
+    actual[0, 0] = second
+
+    for bad in (third, torch.stack([first[0], second[1]]), second + 0.01):
+        actual[0, 0] = bad
+        with pytest.raises(AssertionError, match="all elements close"):
+            layer.validate(runtime, exported)
+    actual[0, 0] = second
+    desired[0, 0] = third
+    with pytest.raises(AssertionError, match="all elements close"):
+        layer.validate(runtime, exported)
+    desired.copy_(original)
+    actual[0, 1] = second
+    with pytest.raises(AssertionError, match="all elements close"):
+        layer.validate(runtime, exported)
+
+
+def test_top_two_replay_uses_float32_gap_and_selected_weights(tmp_path):
+    layer = MixtralSparseMoeBlock(
+        tmp_path,
+        hidden_size=2,
+        intermediate_size=1,
+        num_local_experts=3,
+        top_k=2,
+        batch_size=1,
+        seq_len=1,
+    )
+    layer.reference_inputs(SourceConfig())["x"].fill_(1)
+    layer._moe_gate_weight.copy_(torch.tensor([[1.0, 0.0], [0.0, 0.0], [-0.02, 0.0]]))
+    layer._switch_gate_proj_weight.fill_(0.5)
+    layer._switch_up_proj_weight.fill_(0.5)
+    weights = torch.tensor([[1.0, 1.0], [5.0, 0.0], [0.0, 5.0]])
+    layer._switch_down_proj_weight.copy_(weights.unsqueeze(-1))
+
+    def mix(expert, logit):
+        scores = torch.tensor([1.0, logit]).softmax(-1)
+        return (scores @ weights[[0, expert]] * torch.nn.functional.silu(torch.tensor(1.0))).view(
+            1, 1, 2
+        )
+
+    actual = {"sum": mix(2, -0.02)}
+    desired = {"out": mix(1, 0.0)}
+    # This gap is plausible in bf16 only. The leader must retain its weight.
+    bf16 = layer._comparison_reference(actual, desired, Precision.bf16, 0, 0.02)
+    torch.testing.assert_close(bf16["out"], actual["sum"], rtol=0, atol=0.02)
+    for precision in (Precision.f16, Precision.f32):
+        unchanged = layer._comparison_reference(actual, desired, precision, 0, 0.02)
+        torch.testing.assert_close(unchanged["out"], desired["out"])
+
+
+def test_variance_preserving_expert_weights():
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        expected = torch.randn(1, 3, 2, 16) / 4
+        torch.manual_seed(42)
+        torch.testing.assert_close(randn_linear_weight(1, 3, 2, 16), expected)

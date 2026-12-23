@@ -72,7 +72,8 @@ from coreai_models.models.macos.qwen3_moe import (
     TransformerBlock as CoreaiTorchTransformerBlock,
 )
 from tests._runner_infra.models.model import Model
-from tests._runner_infra.testing_utils import ForCausalLMTestBase
+from tests._runner_infra.models.moe import MoELayerModel
+from tests._runner_infra.testing_utils import ForCausalLMTestBase, randn_linear_weight
 
 
 def _make_qwen3_moe_config(
@@ -707,8 +708,8 @@ class Qwen3MoeAttention(Model):
 
         # Pre-generate shared weights (no bias for Qwen3Moe)
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
 
         # Pre-generate Q/K norm weights (head_dim sized)
         self._q_norm_weight = torch.randn(head_dim)
@@ -873,17 +874,17 @@ class Qwen3MoeTransformerBlock(Model):
 
         # Pre-generate shared attention weights (no bias for Qwen3Moe)
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
 
         # Pre-generate Q/K norm weights (head_dim sized)
         self._q_norm_weight = torch.randn(head_dim)
         self._k_norm_weight = torch.randn(head_dim)
 
         # Pre-generate shared MLP weights
-        self._gate_weight = torch.randn(intermediate_size, self._hidden_size)
-        self._up_weight = torch.randn(intermediate_size, self._hidden_size)
-        self._down_weight = torch.randn(self._hidden_size, intermediate_size)
+        self._gate_weight = randn_linear_weight(intermediate_size, self._hidden_size)
+        self._up_weight = randn_linear_weight(intermediate_size, self._hidden_size)
+        self._down_weight = randn_linear_weight(self._hidden_size, intermediate_size)
 
         # Pre-generate shared layernorm weights
         self._input_ln_weight = torch.randn(self._hidden_size)
@@ -1055,10 +1056,11 @@ class Qwen3MoeTransformerBlock(Model):
         return named_inputs
 
 
-class Qwen3MoeTransformerBlockMoE(Model):
+class Qwen3MoeTransformerBlockMoE(MoELayerModel):
     """MoE decoder layer, layer_idx=1 so (1+1) % decoder_sparse_step == 0."""
 
     _model_name = "Qwen3MoeTransformerBlockMoE"
+    _hf_router_path = "inner.mlp.gate"
 
     def __init__(
         self: Self,
@@ -1107,7 +1109,8 @@ class Qwen3MoeTransformerBlockMoE(Model):
         self._switch_up_proj_weight = torch.randn(
             1, num_experts, moe_intermediate_size, self._hidden_size
         )
-        self._switch_down_proj_weight = torch.randn(
+        # Normalize the sum over expert channels, preserving the router logits.
+        self._switch_down_proj_weight = randn_linear_weight(
             1, num_experts, self._hidden_size, moe_intermediate_size
         )
 
@@ -1304,10 +1307,11 @@ class Qwen3MoeTransformerBlockMoE(Model):
         return named_inputs
 
 
-class Qwen3MoeSparseMoeBlock(Model):
+class Qwen3MoeSparseMoeBlock(MoELayerModel):
     """Standalone SparseMoeBlock (no attention, no layernorm)."""
 
     _model_name = "Qwen3MoeSparseMoeBlock"
+    _hf_router_path = "inner.gate"
 
     def __init__(
         self: Self,

@@ -73,9 +73,11 @@ from coreai_models.models.macos.mixtral import (
     TransformerBlock as CoreaiTorchTransformerBlock,
 )
 from tests._runner_infra.models.model import Model
+from tests._runner_infra.models.moe import MoELayerModel
 from tests._runner_infra.testing_utils import (
     MACOS_27_KNOWN_ISSUE,
     ForCausalLMTestBase,
+    randn_linear_weight,
     skip_os_coreai_below_macos,
 )
 
@@ -615,10 +617,11 @@ class MixtralAttention(Model):
         return named_inputs
 
 
-class MixtralTransformerBlock(Model):
+class MixtralTransformerBlock(MoELayerModel):
     """MoE decoder layer -- every Mixtral layer uses MoE (no dense layers)."""
 
     _model_name = "MixtralTransformerBlock"
+    _hf_router_path = "inner.mlp.gate"
 
     def __init__(
         self: Self,
@@ -661,7 +664,9 @@ class MixtralTransformerBlock(Model):
         self._switch_gate_proj_weight = torch.randn(
             1, num_local_experts, intermediate_size, self._hidden_size
         )
-        self._switch_up_proj_weight = torch.randn(
+        # Scale the linear branch of the expert product. This bounds the
+        # residual update without changing the attention or router draws.
+        self._switch_up_proj_weight = randn_linear_weight(
             1, num_local_experts, intermediate_size, self._hidden_size
         )
         self._switch_down_proj_weight = torch.randn(
@@ -864,10 +869,11 @@ class MixtralTransformerBlock(Model):
         return named_inputs
 
 
-class MixtralSparseMoeBlock(Model):
+class MixtralSparseMoeBlock(MoELayerModel):
     """Standalone SparseMoeBlock (no attention, no layernorm)."""
 
     _model_name = "MixtralSparseMoeBlock"
+    _hf_router_path = "inner.gate"
 
     def __init__(
         self: Self,
