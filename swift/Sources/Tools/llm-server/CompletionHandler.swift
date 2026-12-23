@@ -20,6 +20,20 @@ func handleCompletionsRoute(request: Request, state: ServerState) async throws -
 }
 
 func handleCompletionsFromBody(body: ByteBuffer, state: ServerState) async throws -> Response {
+    let req: CompletionRequest
+    do {
+        req = try JSONDecoder().decode(CompletionRequest.self, from: body)
+    } catch {
+        print("[SERVER] Completions decode error: \(error)")
+        return try badRequestResponse("\(error)")
+    }
+    // A request for new tokens without echo would get empty text back: refuse it. Checked before
+    // the engine and the scoring lock, since neither would help a request that wants to generate.
+    if req.echo != true, (req.maxTokens ?? 0) > 0 {
+        return try badRequestResponse(
+            "/v1/completions only scores prompts (echo + logprobs); use /v1/chat/completions to generate",
+            code: "unsupported")
+    }
     guard state.config.supportsLogprobs else {
         let err = ErrorResponse(
             error: .init(
@@ -44,17 +58,6 @@ func handleCompletionsFromBody(body: ByteBuffer, state: ServerState) async throw
             body: .init(byteBuffer: ByteBuffer(data: data)))
     }
     defer { access.release() }
-    let req: CompletionRequest
-    do {
-        req = try JSONDecoder().decode(CompletionRequest.self, from: body)
-    } catch {
-        print("[SERVER] Completions decode error: \(error)")
-        let err = ErrorResponse(error: .init(message: "\(error)", type: "invalid_request_error", code: nil))
-        let data = try JSONEncoder().encode(err)
-        return Response(
-            status: .badRequest, headers: [.contentType: "application/json"],
-            body: .init(byteBuffer: ByteBuffer(data: data)))
-    }
     do {
         return try await handleLoglikelihood(req: req, state: state)
     } catch {
