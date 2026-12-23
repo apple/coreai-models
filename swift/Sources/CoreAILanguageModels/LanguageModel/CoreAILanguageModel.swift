@@ -324,6 +324,8 @@ public struct CoreAILanguageModel: LanguageModel {
                             )
                         )
                     }
+                    try Self.checkContextFits(
+                        promptTokenCount: promptTokens.count, maxContextLength: engine.config.maxContextLength)
                     try await respondConstrained(
                         engine: engine,
                         model: model,
@@ -334,6 +336,8 @@ public struct CoreAILanguageModel: LanguageModel {
                         channel: channel
                     )
                 } else {
+                    try Self.checkContextFits(
+                        promptTokenCount: promptTokens.count, maxContextLength: engine.config.maxContextLength)
                     try await respondVanilla(
                         engine: engine,
                         model: model,
@@ -344,6 +348,24 @@ public struct CoreAILanguageModel: LanguageModel {
                         channel: channel
                     )
                 }
+            }
+        }
+
+        /// Throws `contextSizeExceeded` when a prompt of `promptTokenCount` tokens leaves no room for
+        /// a generated token within `maxContextLength`. The engines end such a prompt in different
+        /// ways (the pipelined engine throws its own error; the sequential and static-shape engines
+        /// end the reply before its first token), so the executor checks before generating.
+        static func checkContextFits(promptTokenCount: Int, maxContextLength: Int) throws(LanguageModelError) {
+            guard promptTokenCount < maxContextLength else {
+                throw LanguageModelError.contextSizeExceeded(
+                    .init(
+                        contextSize: maxContextLength,
+                        tokenCount: promptTokenCount,
+                        debugDescription:
+                            "The prompt is \(promptTokenCount) tokens, which leaves no room for a reply "
+                            + "in the model's \(maxContextLength)-token context."
+                    )
+                )
             }
         }
 
