@@ -162,6 +162,53 @@ struct StreamingTextDecoderTests {
         #expect(reply == "The answer is 4.")
     }
 
+    @Test("Each step decodes a bounded window, however long the reply")
+    func boundedDecodeWork() {
+        let log = DecodeLog()
+        let tokenizer = MockTokenizer(decodeLog: log)
+        var tokens = Array(String(repeating: "word \u{1F600} caf\u{00E9} \u{FFFD} ", count: 100).utf8)
+        tokens += [UInt8](repeating: 0xFF, count: 200) + Array(" tail".utf8)
+
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let streamed = tokens.compactMap { decoder.append(Int32($0)) }.joined() + decoder.flush()
+        #expect(streamed == tokenizer.decode(tokens: tokens.map(Int.init)))
+
+        let lengths = log.lengths.dropLast()  // the reference decode above
+        #expect(lengths.max()! <= StreamingTextDecoder.maxHeldTokens + 1)
+        #expect(lengths.reduce(0, +) <= 10 * tokens.count)
+    }
+
+    /// Byte streams that mix ASCII, invalid bytes, stray continuation bytes, cut-off sequences and
+    /// whole characters, so the held window is trimmed in every state.
+    @Test("Random byte streams concatenate to the decoded text", arguments: 1...20)
+    func randomByteStreams(seed: UInt64) {
+        var state = seed
+        func next(_ bound: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int(state >> 33) % bound
+        }
+        let pieces: [[UInt8]] = [
+            Array("a".utf8), Array(" ".utf8), Array("\u{00E9}".utf8), Array("\u{20AC}".utf8),
+            Array("\u{1F600}".utf8), Array("\u{FFFD}".utf8), [0xFF], [0x80], [0xF0, 0x9F], [0xE2],
+        ]
+        var tokens: [UInt8] = []
+        while tokens.count < 600 {
+            let piece = pieces[next(pieces.count)]
+            tokens += Array(repeating: piece, count: 1 + next(next(4) == 0 ? 30 : 3)).joined()
+        }
+
+        let log = DecodeLog()
+        let tokenizer = MockTokenizer(decodeLog: log)
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let deltas = tokens.compactMap { decoder.append(Int32($0)) }
+        let flushed = decoder.flush()
+        #expect(log.lengths.max()! <= StreamingTextDecoder.maxHeldTokens + 1)
+        #expect(
+            Array((deltas.joined() + flushed).unicodeScalars)
+                == Array(tokenizer.decode(tokens: tokens.map(Int.init)).unicodeScalars))
+        #expect(flushed.unicodeScalars.count <= 3)
+    }
+
     /// `QwenSplitTokenizer` has Qwen3's 256 byte-level tokens, so each emoji spans several tokens.
     @Test("A byte-level BPE tokenizer streams the text after an emoji")
     func qwenByteLevel() async throws {

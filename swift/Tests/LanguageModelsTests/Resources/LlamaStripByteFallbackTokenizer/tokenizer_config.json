@@ -1,0 +1,12 @@
+{
+ "tokenizer_class": "LlamaTokenizer",
+ "clean_up_tokenization_spaces": false,
+ "legacy": false,
+ "add_bos_token": false,
+ "add_eos_token": false,
+ "bos_token": "<s>",
+ "eos_token": "<|endoftext|>",
+ "unk_token": "<unk>",
+ "pad_token": "<|endoftext|>",
+ "model_max_length": 131072
+}
