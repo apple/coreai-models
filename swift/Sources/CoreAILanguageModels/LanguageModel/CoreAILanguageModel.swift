@@ -343,8 +343,7 @@ public struct CoreAILanguageModel: LanguageModel {
                         promptTokens: promptTokens,
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
-                        offersTools: !toolPlan.renderedTools.isEmpty,
-                        parsesToolCalls: toolPlan.parsesToolCalls,
+                        toolPlan: toolPlan,
                         channel: channel
                     )
                 }
@@ -394,6 +393,14 @@ public struct CoreAILanguageModel: LanguageModel {
             }
         }
 
+        /// The parser that turns tool call markup in a reply into tool calls: nil when the model has no
+        /// tool call format, or when `plan` does not parse tool calls, so the markup stays text.
+        static func toolCallParser(for detection: ToolCallDetection?, plan: ToolCallingPlan) -> ToolCallParser? {
+            guard plan.parsesToolCalls, let detection else { return nil }
+            return ToolCallParser(
+                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format)
+        }
+
         // MARK: - Vanilla Generation (no schema)
 
         /// The reasoning parser for a vanilla reply. When tools are offered, a tool call the model
@@ -416,11 +423,11 @@ public struct CoreAILanguageModel: LanguageModel {
             promptTokens: [Int],
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
-            offersTools: Bool,
-            parsesToolCalls: Bool,
+            toolPlan: ToolCallingPlan,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
+            let offersTools = !toolPlan.renderedTools.isEmpty
             let tokenStream = try await engine.generate(
                 with: promptTokens.map(Int32.init),
                 samplingConfiguration: samplingConfig,
@@ -445,10 +452,7 @@ public struct CoreAILanguageModel: LanguageModel {
                     promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
                 toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
-            // nil when the model's tokenizer has no tool call tokens, or when tool calls are disallowed.
-            var toolCallParser: ToolCallParser? = (parsesToolCalls ? model.toolCallDetection : nil).map {
-                ToolCallParser(openMarker: $0.openMarker, closeMarker: $0.closeMarker, format: $0.format)
-            }
+            var toolCallParser = Self.toolCallParser(for: model.toolCallDetection, plan: toolPlan)
             var generatedTokenCount: Int = 0
             var reasoningTokenCount: Int = 0
 

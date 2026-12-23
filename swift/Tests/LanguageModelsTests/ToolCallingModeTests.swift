@@ -69,4 +69,29 @@ struct ToolCallingModeTests {
             return true
         }
     }
+
+    /// The decode loop's parser for each mode, run over the same reply: tool call markup becomes a
+    /// tool call when tools are allowed, and stays text when they are disallowed.
+    @Test("The decode loop parses tool call markup under .allowed and leaves it as text under .disallowed")
+    func decodeLoopParserFollowsTheMode() throws {
+        let detection = ToolCallDetection(
+            openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json, toolsInSystemMessage: false)
+        let reply = #"<tool_call>{"name": "lookup", "arguments": {"q": "swift"}}</tool_call>"#
+        func toolCalls(_ mode: GenerationOptions.ToolCallingMode?) throws -> [String]? {
+            let plan = try CoreAILanguageModel.CoreAIExecutor.toolCallingPlan(mode: mode, enabledTools: Self.tools)
+            guard var parser = CoreAILanguageModel.CoreAIExecutor.toolCallParser(for: detection, plan: plan) else {
+                return nil  // no parser: the decode loop sends the markup on as text
+            }
+            return (parser.consume(reply) + parser.flush()).compactMap { event in
+                if case .toolCall(_, let name, _) = event { return name }
+                return nil
+            }
+        }
+        #expect(try toolCalls(nil) == ["lookup"])
+        #expect(try toolCalls(.allowed) == ["lookup"])
+        #expect(try toolCalls(.disallowed) == nil)
+        // A model without a tool call format never parses, whatever the mode.
+        let plan = try CoreAILanguageModel.CoreAIExecutor.toolCallingPlan(mode: .allowed, enabledTools: Self.tools)
+        #expect(CoreAILanguageModel.CoreAIExecutor.toolCallParser(for: nil, plan: plan) == nil)
+    }
 }
