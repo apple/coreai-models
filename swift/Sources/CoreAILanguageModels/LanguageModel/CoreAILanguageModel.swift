@@ -171,12 +171,7 @@ public struct CoreAILanguageModel: LanguageModel {
         self.thinkingFormat = thinkingFormat
         self.toolCallDetection = toolCallDetection
         self.supportsToolCalling = toolCallDetection != nil
-        self.supportsReasoning = {
-            switch thinkingFormat {
-            case .agentic: return true
-            case .tagPair(let open, _): return tokenizer.vocabContains(open)
-            }
-        }()
+        self.supportsReasoning = Self.reasoningSupported(thinkingFormat, tokenizer: tokenizer)
         self.resources = resources
         // Config-derived turn-end IDs: the tokenizer files' turn-ending IDs and the
         // bundle's eos_token_ids. The base-vocab <|im_end|> baseline is
@@ -190,6 +185,22 @@ public struct CoreAILanguageModel: LanguageModel {
         }
         self.additionalEosTokenIds = additional
         self.maxWhitespaceCount = maxWhitespaceCount
+    }
+
+    /// Whether the model has the `.reasoning` capability: the format is agentic, its open marker is one
+    /// vocabulary token, or it is the pair the vocabulary probe found (Gemma's open marker is two tokens).
+    static func reasoningSupported(_ thinkingFormat: ThinkTagParser.Format, tokenizer: any Tokenizer) -> Bool {
+        switch thinkingFormat {
+        case .agentic: return true
+        case .tagPair(let open, _):
+            if tokenizer.vocabContains(open) { return true }
+        }
+        // The probe returns a `<think>` pair only when `<think>` is a vocabulary token, so a `<think>` pair
+        // here is its fallback, which means the vocabulary marks no thinking.
+        guard case .tagPair(let detectedOpen, let detectedClose) = detectThinkingFormat(using: tokenizer),
+            case .tagPair(let open, let close) = thinkingFormat
+        else { return false }
+        return detectedOpen == open && detectedClose == close && detectedOpen != "<think>"
     }
 
     // MARK: - Resource control

@@ -100,6 +100,11 @@ public struct ThinkTagParser {
     /// Tool calls the reasoning may be writing, held from the first one's open marker, which starts
     /// the buffer, until the parser can tell. Nothing is emitted meanwhile.
     private var held: HeldCalls?
+    /// Set when the output opens a `<|channel>thought` block, until the character after the marker arrives.
+    private var awaitingChannelNewline = false
+
+    /// Gemma 4's reasoning open marker: `<|channel>` then the one-token label `thought`.
+    static let gemmaChannelOpen = "<|channel>thought"
 
     /// - Parameter exitMarker: A tool call format whose call also ends a reasoning block, written
     ///   before the close. Tag-pair format only.
@@ -191,6 +196,7 @@ public struct ThinkTagParser {
     private mutating func drainTagPair(isFinal: Bool) -> [Event] {
         var events: [Event] = []
         while true {
+            dropChannelNewline()
             if let exit = exitMarker, held != nil {
                 guard resolveHeld(exit, isFinal: isFinal, into: &events) else { return events }
                 continue
@@ -213,6 +219,9 @@ public struct ThinkTagParser {
                 if !before.isEmpty { events.append(makeEvent(before)) }
                 buffer = String(buffer[range.upperBound...])
                 insideThink.toggle()
+                if insideThink, openMarkerForTagPair == Self.gemmaChannelOpen {
+                    awaitingChannelNewline = true
+                }
             } else {
                 // Inside reasoning, the start of an exit marker is held back too, so `<tool_` at the
                 // end of one delta is not emitted as reasoning before the rest arrives.
@@ -221,6 +230,14 @@ public struct ThinkTagParser {
                 return events
             }
         }
+    }
+
+    /// Drops one newline right after `<|channel>thought`, so the reasoning starts as it does when the
+    /// prompt opened the block. Waits while the buffer is empty.
+    private mutating func dropChannelNewline() {
+        guard awaitingChannelNewline, let first = buffer.first else { return }
+        awaitingChannelNewline = false
+        if first == "\n" { buffer.removeFirst() }
     }
 
     /// Reads the held tool calls on from where the last delta left off, and decides what they were once

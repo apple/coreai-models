@@ -393,7 +393,7 @@ public func detectToolCallFormat(using tokenizer: any Tokenizer) -> ToolCallDete
 
 // MARK: - Thinking Format Detection
 
-/// Probes a tokenizer's vocabulary for thinking/reasoning markers.
+/// The thinking format for a tokenizer: the one its vocabulary marks, or `<think>` when it marks none.
 public func detectThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagParser.Format {
     if tokenizer.vocabContains("<|eom|>"),
         tokenizer.vocabContains("<|eot|>"),
@@ -417,6 +417,14 @@ public func detectThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagPars
         {
             return .tagPair(open: pair.open, close: pair.close)
         }
+    }
+
+    // Gemma 4 opens its block with `<|channel>` and then the label `thought`, which is one ordinary
+    // token. Harmony's `<|channel|>` is a different token and does not match this exact probe.
+    if tokenizer.vocabContains("<|channel>"),
+        tokenizer.vocabContains("<channel|>")
+    {
+        return .tagPair(open: ThinkTagParser.gemmaChannelOpen, close: "<channel|>")
     }
     return .tagPair(open: "<think>", close: "</think>")
 }
