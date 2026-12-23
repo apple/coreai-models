@@ -21,6 +21,7 @@
 # #   - huggingface-hub: workspace is <1.0, transformers 5.x requires >=1.5.0,<2.0
 # override-dependencies = [
 #     "transformers>=5.5.4,<5.10.1",
+#     "tokenizers<0.23.0rc",
 #     "huggingface-hub>=1.5.0,<2.0",
 # ]
 #
