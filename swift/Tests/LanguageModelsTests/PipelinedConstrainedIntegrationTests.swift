@@ -438,6 +438,26 @@ extension PipelinedConstrainedDecodingStrategy {
     }
 }
 
+// MARK: - Jump-forward tokens
+
+@Suite("Jump-forward tokenization")
+struct JumpForwardTokenizationTests {
+    /// Jump-forward text continues the reply, so a tokenizer that prepends a BOS for whole prompts
+    /// (Gemma, Llama) must not add one to it.
+    @Test func jumpForwardTextGetsNoSpecialTokens() throws {
+        let tokenizer = MockTokenizer(prependsBos: true)
+        let session = try ConstrainedGenerationSession(
+            jsonSchema: #"{"type": "integer"}"#, tokenizer: tokenizer, vocabSize: 256, vocabType: .raw,
+            stopTokenIds: [2], maxWhitespaceCount: 32)
+        let handle = ConstrainedSessionHandle(session: session, tokenizer: tokenizer)
+        let text = #"{"a": "#
+        #expect(
+            handle.tokenizeForJumpForward(text) == tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
+        )
+        #expect(handle.tokenizeForJumpForward(text).first != Int32(tokenizer.bosTokenId!))
+    }
+}
+
 // MARK: - Session handle identity
 
 @Suite("Constrained session handle identity")
