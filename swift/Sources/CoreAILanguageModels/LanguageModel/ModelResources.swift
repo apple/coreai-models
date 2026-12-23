@@ -145,6 +145,15 @@ final class ModelResources: ResourceManaging {
         }
     }
 
+    /// Makes `resources` the shared resources for `configuration`, so an executor built from it uses
+    /// them; for tests that run on an injected engine. The registry holds it weakly, as it does the
+    /// rest.
+    static func register(
+        _ resources: ModelResources, for configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
+    ) {
+        registry.withLock { $0[configuration] = WeakBox(resources) }
+    }
+
     private static func loadEngine(
         _ configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
     ) async throws -> any InferenceEngine {

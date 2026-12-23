@@ -151,7 +151,9 @@ public struct CoreAILanguageModel: LanguageModel {
             resources: resources, maxWhitespaceCount: maxWhitespaceCount)
     }
 
-    private init(
+    /// A model on `resources`. The executor a session builds from ``executorConfiguration`` finds
+    /// the resources registered for that configuration, which is how tests run on a mock engine.
+    init(
         configuration: CoreAIExecutor.Configuration,
         bundle: LanguageModelBundle,
         tokenizer: any Tokenizer,
