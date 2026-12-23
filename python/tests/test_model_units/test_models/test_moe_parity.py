@@ -19,10 +19,12 @@ from tests.test_model_units.test_models.test_macos_layers.test_mixtral import Mi
 def test_multiway_boundary():
     logits = torch.tensor([3.0, 1.01, 1.0, 0.99, -1.0])
     # The closest swap is within 0.015. Dropping 1.01 for 0.99 needs 0.02.
-    assert _plausible_routes(logits, 3, 0.015) == [(0, 1, 2), (0, 1, 3)]
-    assert _plausible_routes(logits, 3, 0.025) == [(0, 1, 2), (0, 1, 3), (0, 2, 3)]
-    assert _plausible_routes(logits, 1, 0.025) == []
-    assert _plausible_routes(logits, 5, 0.025) == []
+    assert _plausible_routes(logits, 3, 0.015) == {(0, 1, 2), (0, 1, 3)}
+    assert _plausible_routes(logits, 3, 0.025) == {(0, 1, 2), (0, 1, 3), (0, 2, 3)}
+    assert _plausible_routes(logits, 1, 0.025) == {(0,)}
+    assert _plausible_routes(logits, 5, 0.025) == {(0, 1, 2, 3, 4)}
+    # A rank change inside the top k leaves the same expert set.
+    assert _plausible_routes(torch.tensor([1.0, 2.0, 0.0]), 2, 0.025) == {(0, 1)}
 
 
 def test_route_parity(tmp_path, monkeypatch):
@@ -77,7 +79,22 @@ def test_route_parity(tmp_path, monkeypatch):
         layer.validate(runtime, exported)
 
 
-def test_top_two_replay_uses_float32_gap_and_selected_weights(tmp_path):
+@pytest.mark.parametrize(
+    "second,third,accept_bf16",
+    [
+        ((0.0, 0.0), (-0.02, 0.0), True),
+        # Mixtral seed 216 was close to the five-epsilon cutoff.
+        ((0.0, 0.0), (-4.94 * torch.finfo(torch.bfloat16).eps, 0.0), True),
+        # Same float32 gap. Only the first pair ties after rounding the weights.
+        ((0.0, 0.0), (31.95, -32.0), True),
+        ((0.0, 0.0), (-0.05, 0.0), False),
+        # Both gaps exceed five epsilons, but rounding 32.125 to 32 flips the winner.
+        ((32.125, -32.0), (0.0625, 0.0), True),
+    ],
+)
+def test_top_two_replay_uses_reference_gaps_and_selected_weights(
+    tmp_path, second, third, accept_bf16
+):
     layer = MixtralSparseMoeBlock(
         tmp_path,
         hidden_size=2,
@@ -88,7 +105,7 @@ def test_top_two_replay_uses_float32_gap_and_selected_weights(tmp_path):
         seq_len=1,
     )
     layer.reference_inputs(SourceConfig())["x"].fill_(1)
-    layer._moe_gate_weight.copy_(torch.tensor([[1.0, 0.0], [0.0, 0.0], [-0.02, 0.0]]))
+    layer._moe_gate_weight.copy_(torch.tensor([[1.0, 0.0], second, third]))
     layer._switch_gate_proj_weight.fill_(0.5)
     layer._switch_up_proj_weight.fill_(0.5)
     weights = torch.tensor([[1.0, 1.0], [5.0, 0.0], [0.0, 5.0]])
@@ -100,11 +117,12 @@ def test_top_two_replay_uses_float32_gap_and_selected_weights(tmp_path):
             1, 1, 2
         )
 
-    actual = {"sum": mix(2, -0.02)}
-    desired = {"out": mix(1, 0.0)}
-    # This gap is plausible in bf16 only. The leader must retain its weight.
+    rounded = layer._moe_gate_weight.bfloat16().float().sum(dim=1)
+    actual = {"sum": mix(2, rounded[2].item())}
+    desired = {"out": mix(1, rounded[1].item())}
     bf16 = layer._comparison_reference(actual, desired, Precision.bf16, 0, 0.02)
-    torch.testing.assert_close(bf16["out"], actual["sum"], rtol=0, atol=0.02)
+    expected = actual["sum"] if accept_bf16 else desired["out"]
+    torch.testing.assert_close(bf16["out"], expected, rtol=0, atol=0.02)
     for precision in (Precision.f16, Precision.f32):
         unchanged = layer._comparison_reference(actual, desired, precision, 0, 0.02)
         torch.testing.assert_close(unchanged["out"], desired["out"])

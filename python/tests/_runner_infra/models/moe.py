@@ -16,22 +16,33 @@ from ..common.utils.test import _to_numpy
 from .model import Model
 
 
-def _plausible_routes(logits: torch.Tensor, k: int, margin: float) -> list[tuple[int, ...]]:
-    """Only exchange experts whose float32 logits could cross the cutoff."""
+def _plausible_routes(logits: torch.Tensor, k: int, margin: float) -> set[tuple[int, ...]]:
+    """Return top-k expert sets, including the winner when the cutoff is clear."""
     values, order = logits.sort(descending=True)
     if k == len(values) or values[k - 1] - values[k] > margin:
-        return []
+        return {tuple(sorted(order[:k].tolist()))}
     fixed = order[values > values[k] + margin].tolist()
     candidates = order[(values <= values[k] + margin) & (values >= values[k - 1] - margin)]
-    routes = []
+    routes = set()
     for choice in combinations(candidates.tolist(), k - len(fixed)):
         route = (*fixed, *choice)
         # In a multi-way tie, two experts on opposite edges of the band
         # can still be too far apart to swap.
         excluded = next(i for i in order.tolist() if i not in route)
         if logits[excluded] - logits[list(route)].min() <= margin:
-            routes.append(route)
+            routes.add(tuple(sorted(route)))
     return routes
+
+
+def _router_logits(
+    model: torch.nn.Module, inputs: dict[str, Tensor], router: torch.nn.Module
+) -> torch.Tensor:
+    """Run the entire HF layer so the logits include rounding upstream of the router."""
+    captured: list[torch.Tensor] = []
+    with router.register_forward_hook(lambda _, args, out: captured.append(out[0])):
+        model(**inputs)
+    (logits,) = captured
+    return logits.float()
 
 
 class MoELayerModel(Model):
@@ -65,26 +76,28 @@ class MoELayerModel(Model):
         ):
             return desired
 
-        # Recompute the whole reference in float32, including attention upstream
-        # of the router. Casting already rounded logits would miss near ties.
         with torch.random.fork_rng(devices=[]):
             fp32, inputs32, router32 = self._hf_layer(Precision.f32)
             model, inputs, router = self._hf_layer(precision)
-        captured: list[torch.Tensor] = []
-        with router32.register_forward_hook(lambda _, args, out: captured.append(out[0])):
-            fp32(**inputs32)
-        (logits,) = captured
-        # Across seeds 0-99, observed route changes spanned gaps of up to
-        # 4.01 bf16 and 4.21 f16 epsilons in these toy layers (#662).
+        logits32 = _router_logits(fp32, inputs32, router32)
+        logits = logits32 if precision == Precision.f32 else _router_logits(model, inputs, router)
+        # Apply the five-epsilon near-tie allowance separately to each reference.
+        # Upstream rounding can move the cutoff further. Mixtral seed 216 swaps
+        # at 4.94 bf16 epsilons, and seed 808 ties in bf16 despite a float32
+        # gap of 10.00 bf16 epsilons (#662).
         margin = 5 * torch.finfo(PRECISION_IN_SOURCE[Source.torch][precision]).eps
         actual_rows = actual_tensor.flatten(0, 1)
         result = reference_tensor.flatten(0, 1).clone()
-        for token, row in enumerate(logits):
+        for token, row in enumerate(logits32):
+            # Keep whole routes from each reference. A change in rank within
+            # the same expert set is not a change of route.
             routes = _plausible_routes(row, router.top_k, margin)
-            if not routes:
+            if precision != Precision.f32:
+                routes.update(_plausible_routes(logits[token], router.top_k, margin))
+            if len(routes) == 1:
                 continue
             candidates = torch.stack(
-                [_replay_row(model, inputs, router, token, route) for route in routes]
+                [_replay_row(model, inputs, router, token, route) for route in sorted(routes)]
             )
             # Require both backends to match distinct, complete HF rows.
             # Never splice individual elements or mutate cached runner outputs.
