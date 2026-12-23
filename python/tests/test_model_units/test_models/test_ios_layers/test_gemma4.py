@@ -860,7 +860,7 @@ E4B_QAT_MODEL_ID = "google/gemma-4-E4B-it-qat-mobile-transformers"
 @pytest.mark.slow
 @pytest.mark.flaky(reruns=0)
 @pytest.mark.parametrize(
-    # E2B ships genuine 2-bit MLP layers; whether E4B does is what this test finds out.
+    # E2B's double-wide shared-KV MLP layers ship at genuine 2 bits; E4B's MLP layers are all 4-bit.
     ("model_id", "expect_sub_4bit_mlp"),
     [(E2B_QAT_MODEL_ID, True), (E4B_QAT_MODEL_ID, False)],
     ids=["e2b", "e4b"],
@@ -914,10 +914,12 @@ def test_qat_native_quantization_dispatch_and_bit_exactness(model_id, expect_sub
             torch.testing.assert_close(weight.squeeze(-1).squeeze(-1), expected, atol=0, rtol=0)
         compared.add(is_lut)
 
-    if expect_sub_4bit_mlp:
-        assert True in compared, (
-            "expected at least one genuinely sub-4-bit MLP layer in this checkpoint"
-        )
+    # Fails if a checkpoint gains or loses LUT (sub-4-bit) MLP layers, so the expectation
+    # changes on purpose.
+    want = "some" if expect_sub_4bit_mlp else "no"
+    assert (True in compared) == expect_sub_4bit_mlp, (
+        f"expected {want} genuinely sub-4-bit MLP layers in this checkpoint"
+    )
 
     # Every quantized text-decoder projection has a native module at least as wide as the
     # checkpoint's, so `_check_native_widths` saw it; only the shared-KV layers' k/v
