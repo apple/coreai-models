@@ -122,7 +122,7 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         try Self.refuseUnsupported(request)
 
         let entries = Array(request.transcript)
-        guard let image = Self.firstImage(in: entries) else {
+        guard let image = try Self.promptImage(in: entries) else {
             throw LanguageModelError.unsupportedTranscriptContent(
                 .init(
                     unsupportedContent: entries,
@@ -215,17 +215,26 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         let cgImage: CGImage
     }
 
-    /// The first image attachment of a prompt in `entries`; later images are not used.
-    private static func firstImage(in entries: [Transcript.Entry]) -> PromptImage? {
+    /// The one image attachment of the prompts in `entries`, or nil when there is none. The model
+    /// encodes a single image, so a second one, in the same prompt or a later turn, is refused with
+    /// `unsupportedTranscriptContent` naming the prompts that carry the extra images, rather than ignored.
+    private static func promptImage(in entries: [Transcript.Entry]) throws(LanguageModelError) -> PromptImage? {
+        var images: [PromptImage] = []
         for (index, entry) in entries.enumerated() {
             guard case .prompt(let prompt) = entry else { continue }
             for segment in prompt.segments {
                 if case .attachment(let attachment) = segment, case .image(let image) = attachment.content {
-                    return PromptImage(entryIndex: index, cgImage: image.cgImage)
+                    images.append(PromptImage(entryIndex: index, cgImage: image.cgImage))
                 }
             }
         }
-        return nil
+        guard images.count > 1 else { return images.first }
+        let extraEntries = Set(images.dropFirst().map(\.entryIndex)).sorted().map { entries[$0] }
+        throw .unsupportedTranscriptContent(
+            .init(
+                unsupportedContent: extraEntries,
+                debugDescription:
+                    "CoreAIVisionLanguageModel reads one image per conversation; this one has \(images.count)."))
     }
 
     /// `entry` without the attachments of a prompt, which this model reads itself.

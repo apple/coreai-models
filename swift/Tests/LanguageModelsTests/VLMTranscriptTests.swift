@@ -422,6 +422,59 @@ struct VLMTranscriptTests {
         #expect(refusal.unsupportedContent.map(\.id) == [toolCalls.id, toolOutput.id])
         #expect(fixture.engine.prompts.isEmpty)
     }
+
+    /// Whether `entry` is a prompt with an image attachment.
+    private func hasImage(_ entry: Transcript.Entry) -> Bool {
+        guard case .prompt(let prompt) = entry else { return false }
+        return prompt.segments.contains { segment in
+            if case .attachment(let attachment) = segment, case .image = attachment.content { true } else { false }
+        }
+    }
+
+    @Test("A second image in a later turn is refused, not answered with the first image")
+    func secondImageInALaterTurnIsRefused() async throws {
+        let fixture = try await makeFixture()
+        let session = LanguageModelSession(model: fixture.model)
+        _ = try await session.respond {
+            Attachment(try image())
+            "What color is this image?"
+        }
+        let error = await languageModelError {
+            _ = try await session.respond {
+                Attachment(try image())
+                "What about this one?"
+            }
+        }
+        guard case .unsupportedTranscriptContent(let refusal)? = error else {
+            Issue.record("expected unsupportedTranscriptContent, got \(String(describing: error))")
+            return
+        }
+        // Names the later prompt only: the first image's prompt is the one the model reads.
+        #expect(refusal.unsupportedContent.count == 1)
+        #expect(refusal.unsupportedContent.allSatisfy(hasImage))
+        #expect(refusal.unsupportedContent.first?.id != session.transcript.first(where: hasImage)?.id)
+        #expect(fixture.engine.prompts.count == 1)
+    }
+
+    @Test("Two images in one prompt are refused")
+    func twoImagesInOnePromptAreRefused() async throws {
+        let fixture = try await makeFixture()
+        let session = LanguageModelSession(model: fixture.model)
+        let error = await languageModelError {
+            _ = try await session.respond {
+                Attachment(try image())
+                Attachment(try image())
+                "Which is darker?"
+            }
+        }
+        guard case .unsupportedTranscriptContent(let refusal)? = error else {
+            Issue.record("expected unsupportedTranscriptContent, got \(String(describing: error))")
+            return
+        }
+        #expect(refusal.unsupportedContent.count == 1)
+        #expect(refusal.unsupportedContent.allSatisfy(hasImage))
+        #expect(fixture.engine.prompts.isEmpty)
+    }
 }
 
 // MARK: - On a VLM bundle
