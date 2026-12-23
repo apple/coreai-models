@@ -43,6 +43,8 @@ public struct CoreAILanguageModel: LanguageModel {
     private let prefillChunkSizeConfig: Int?
     private let prefillChunkThresholdConfig: Int?
     fileprivate let samplingConfig: SamplingConfiguration
+    /// A set of optional overrides for sampling options.
+    public let samplingOverrides = SamplingOverrides()
     fileprivate let bundle: LanguageModelBundle
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
@@ -302,8 +304,8 @@ public struct CoreAILanguageModel: LanguageModel {
 
             CLILogger.log("Tokenized \(promptTokens.count) tokens", component: "CoreAIExecutor")
 
-            let effectiveSamplingConfig = makeSamplingConfig(
-                from: request.generationOptions, base: model.samplingConfig)
+            let effectiveSamplingConfig = try SamplingConfiguration.resolving(
+                request.generationOptions, base: model.samplingConfig, overrides: model.samplingOverrides)
             let defaultMaxTokens = model.supportsReasoning ? 2048 : 512
             let maxTokens = request.generationOptions.maximumResponseTokens ?? defaultMaxTokens
 
@@ -822,18 +824,6 @@ public struct CoreAILanguageModel: LanguageModel {
                 case .object(let v): return v.mapValues(\.sendable)
                 }
             }
-        }
-
-        // MARK: - Helper Methods
-
-        private func makeSamplingConfig(
-            from options: GenerationOptions,
-            base: SamplingConfiguration
-        ) -> SamplingConfiguration {
-            if let temperature = options.temperature {
-                return SamplingConfiguration(temperature: temperature, backend: base.backend)
-            }
-            return base
         }
     }
 }
