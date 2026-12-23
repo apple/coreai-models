@@ -33,6 +33,9 @@ struct LLMServer: AsyncParsableCommand {
             /v1/chat/completions; log-likelihood scoring uses /v1/completions with echo and logprobs. \
             --replay runs a JSONL file of chat ("request") and scoring ("completion") lines without HTTP.
 
+            Chat request fields the server accepts but does not use are listed in the response's "warnings" \
+            (and the first streamed chunk's); n above 1, logprobs: true and top_logprobs above 0 are refused with 400.
+
             Image input: on a vision-language bundle, chat messages take image_url content parts holding \
             base64 data URLs (data:image/png;base64,...). /v1/models lists the "vision" capability and \
             /health and /ready report modalities.vision when the model accepts images.

@@ -41,8 +41,14 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
     /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
     public let includeUsage: Bool?
+    /// Fields of the request the server accepts and does nothing with, one short line each, sorted:
+    /// the fields `support(_:)` marks ignored and the fields this type does not know at all.
+    public let warnings: [String]
+    /// Why the request asks for something the server cannot give and a client would rely on (more
+    /// than one choice, log-probabilities), or nil. The server answers such a request with 400.
+    public let unsupported: String?
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case model, messages, temperature, stream, stop, tools, raw, seed
         case streamOptions = "stream_options"
         case maxTokens = "max_tokens"
@@ -61,6 +67,28 @@ public struct ChatCompletionRequest: Decodable, Sendable {
 
     enum StreamOptionsKeys: String, CodingKey {
         case includeUsage = "include_usage"
+    }
+
+    /// What the server does with a request field.
+    enum FieldSupport: Equatable {
+        case honoured
+        /// Accepted and not used; the reason is reported in the response's `warnings`.
+        case ignored(String)
+    }
+
+    /// What the server does with each field this type decodes. No `default`, so a new field does
+    /// not compile until it has a decision.
+    static func support(_ key: CodingKeys) -> FieldSupport {
+        switch key {
+        case .messages, .temperature, .stream, .streamOptions, .stop, .tools, .toolChoice, .parallelToolCalls, .raw,
+            .seed, .maxTokens, .maxCompletionTokens, .topP, .topK, .frequencyPenalty, .presencePenalty, .logitBias,
+            .responseFormat, .reasoningEffort, .returnTokenIds:
+            return .honoured
+        // Not checked: the server serves one model and the response names it; a warning on every
+        // request would be noise.
+        case .model:
+            return .honoured
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -98,6 +126,36 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         } else {
             stop = nil
         }
+
+        let others = try decoder.container(keyedBy: AnyKey.self)
+        if let n = try? others.decode(Int.self, forKey: AnyKey(stringValue: "n")), n > 1 {
+            unsupported = "n: only one choice is generated"
+        } else if (try? others.decode(Bool.self, forKey: AnyKey(stringValue: "logprobs"))) == true {
+            unsupported = "logprobs: chat completions return no log-probabilities"
+        } else if let k = try? others.decode(Int.self, forKey: AnyKey(stringValue: "top_logprobs")), k > 0 {
+            unsupported = "top_logprobs: chat completions return no log-probabilities"
+        } else {
+            unsupported = nil
+        }
+        // An explicit null is a field the client did not set.
+        let ignored = container.allKeys.compactMap { key -> String? in
+            guard (try? container.decodeNil(forKey: key)) != true, case .ignored(let reason) = Self.support(key)
+            else { return nil }
+            return "\(key.stringValue): \(reason)"
+        }
+        let unknown = others.allKeys.filter {
+            CodingKeys(stringValue: $0.stringValue) == nil && (try? others.decodeNil(forKey: $0)) != true
+        }
+        .map { "\($0.stringValue): not used, ignored" }
+        warnings = (ignored + unknown).sorted()
+    }
+
+    /// Any key of a JSON object, to find the fields `CodingKeys` does not list.
+    private struct AnyKey: CodingKey {
+        let stringValue: String
+        init(stringValue: String) { self.stringValue = stringValue }
+        var intValue: Int? { nil }
+        init?(intValue: Int) { nil }
     }
 
     /// Whether any message has an `image_url` content part.
@@ -352,12 +410,14 @@ public struct ChatCompletionResponse: Encodable, Sendable {
     public let systemFingerprint: String?
     /// The prompt's token IDs, for a request with `return_token_ids`; left out otherwise.
     public let promptTokenIds: [Int32]?
+    /// The request's ``ChatCompletionRequest/warnings``; left out when there are none.
+    public let warnings: [String]?
 
     public init(
         id: String, object: String = "chat.completion",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [Choice], usage: Usage? = nil,
-        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil, warnings: [String]? = nil
     ) {
         self.id = id
         self.object = object
@@ -367,10 +427,11 @@ public struct ChatCompletionResponse: Encodable, Sendable {
         self.usage = usage
         self.systemFingerprint = systemFingerprint
         self.promptTokenIds = promptTokenIds
+        self.warnings = warnings
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, object, created, model, choices, usage
+        case id, object, created, model, choices, usage, warnings
         case systemFingerprint = "system_fingerprint"
         case promptTokenIds = "prompt_token_ids"
     }
@@ -451,13 +512,16 @@ public struct ChatCompletionChunk: Encodable, Sendable {
     /// The request's usage, on the last chunk of a stream with `stream_options.include_usage`; left out
     /// otherwise.
     public let usage: ChatCompletionResponse.Usage?
+    /// The request's ``ChatCompletionRequest/warnings``, on the first chunk only; left out when there
+    /// are none.
+    public let warnings: [String]?
 
     public init(
         id: String, object: String = "chat.completion.chunk",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [ChunkChoice],
         systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil,
-        usage: ChatCompletionResponse.Usage? = nil
+        usage: ChatCompletionResponse.Usage? = nil, warnings: [String]? = nil
     ) {
         self.id = id
         self.object = object
@@ -467,10 +531,11 @@ public struct ChatCompletionChunk: Encodable, Sendable {
         self.systemFingerprint = systemFingerprint
         self.promptTokenIds = promptTokenIds
         self.usage = usage
+        self.warnings = warnings
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, object, created, model, choices
+        case id, object, created, model, choices, warnings
         case systemFingerprint = "system_fingerprint"
         case promptTokenIds = "prompt_token_ids"
         case usage

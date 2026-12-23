@@ -335,7 +335,8 @@ func runChatCompletion(
             totalTokens: promptTokens.count + genTokenCount
         ),
         systemFingerprint: state.systemFingerprint,
-        promptTokenIds: prepared.decoderOptions.recordTokenIds ? promptTokens : nil
+        promptTokenIds: prepared.decoderOptions.recordTokenIds ? promptTokens : nil,
+        warnings: chatRequest.warnings.isEmpty ? nil : chatRequest.warnings
     )
 
     return ChatCompletionOutcome(
@@ -553,12 +554,15 @@ struct StreamingOutcome {
 }
 
 /// Preflight for a chat generation, streaming or not: tokenize, encode images, validate, and prime the
-/// prefix cache. Throws `ServerError.badRequest` for oversized prompts, non-positive max_tokens,
-/// out-of-range sampling values and unacceptable images so callers can map to HTTP 400 before
-/// opening the stream.
+/// prefix cache. Throws `ServerError.badRequest` for an unsupported request field value, oversized
+/// prompts, non-positive max_tokens, out-of-range sampling values and unacceptable images so callers
+/// can map to HTTP 400 before opening the stream.
 func prepareStreaming(
     chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil, streaming: Bool = true
 ) async throws -> PreparedStream {
+    if let unsupported = chatRequest.unsupported {
+        throw ServerError.badRequest(unsupported)
+    }
     let requestMaxTokens = chatRequest.maxCompletionTokens ?? chatRequest.maxTokens ?? state.config.defaultMaxTokens
     guard requestMaxTokens > 0 else {
         throw ServerError.badRequest("max_tokens must be positive")
@@ -571,6 +575,9 @@ func prepareStreaming(
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
+    if !chatRequest.warnings.isEmpty {
+        logSummary("\(ts()) [\(requestID)] \(chatRequest.warnings.joined(separator: "; "))")
+    }
 
     let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
@@ -886,7 +893,9 @@ private func handleStreamingRequest(
             let returnTokenIds = prepared.decoderOptions.recordTokenIds
             var sentTokenIds = 0
 
-            func writeDelta(_ delta: ChatCompletionChunk.Delta, finishReason: String? = nil) async throws {
+            func writeDelta(
+                _ delta: ChatCompletionChunk.Delta, finishReason: String? = nil, warnings: [String]? = nil
+            ) async throws {
                 // The tokens since the previous chunk; the stream has every one up to the result just read.
                 let tokenIds = try generatedTokenIds(
                     of: started.tokens, from: sentTokenIds, requested: returnTokenIds)
@@ -896,13 +905,16 @@ private func handleStreamingRequest(
                     model: state.config.modelName,
                     choices: [.init(index: 0, delta: delta, finishReason: finishReason, tokenIds: tokenIds)],
                     systemFingerprint: state.systemFingerprint,
-                    promptTokenIds: returnTokenIds && delta.role != nil ? prepared.promptTokensInt32 : nil)
+                    promptTokenIds: returnTokenIds && delta.role != nil ? prepared.promptTokensInt32 : nil,
+                    warnings: warnings)
                 if let data = try? encoder.encode(chunk), let json = String(data: data, encoding: .utf8) {
                     try await writer.write(ByteBuffer(string: "data: \(json)\n\n"))
                 }
             }
 
-            try await writeDelta(.init(role: "assistant", content: nil))
+            try await writeDelta(
+                .init(role: "assistant", content: nil),
+                warnings: chatRequest.warnings.isEmpty ? nil : chatRequest.warnings)
 
             let outcome = try await runStreamingLoop(
                 started: started, prepared: prepared, chatRequest: chatRequest, state: state, deadline: deadline,
