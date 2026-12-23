@@ -236,7 +236,7 @@ swift run -c release llm-runner --model path/to/bundle \
 
 `--trace-json-output` writes the trajectory (`output`, with each latent span rendered as `<latent>[N latent steps]</latent>`), its `end_reason` (`eos`, `budget`, `tool_cap`, `max_turns`, or `invalid:<reason>`), its counters and timing, and per span the latent vectors fed back (`latent_span_steps`) and how the span ended (`latent_span_exits`: `anchor`, `max_steps`, or, for a span still open at the end, the trajectory's `end_reason`). `--dump-latents <path>` writes every latent vector fed back as raw little-endian float16 values (hidden size per vector, concatenated, no header), and the JSON's `latent_dump` names the file (`null` without a dump). `--min-latent-steps`, `--max-latent-steps`, and `--max-response-tokens` (text tokens plus latent steps) override the metadata. `--replay-trajectory` needs temperature 0: pass `--temperature 0`.
 
-Tools are FoundationModels `Tool`s: `<python>code</python>` calls the tool named `python` with `{"code": …}` and `<search>query</search>` the tool named `search` with `{"query": …}`, and the tool's output is fed back as `<result>…</result>`. Python is opt-in with `--tools python` (`PythonInterpreterTool`): the interpreter at `LLM_RUNNER_PYTHON` (default `/usr/bin/python3`), a 120 s timeout, and a 2000-character output cap, without the reference's address-space limit. Each call is sandboxed: it runs in a fresh temporary directory (its working directory, `HOME`, and `TMPDIR`), deleted afterwards, with only an allow-listed environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LANG`, `LC_ALL`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1`), under a Seatbelt profile (`sandbox-exec`) that lets it read and write only that directory, read only system files and the interpreter's own directories (its prefixes and `sys.path`, asked of the interpreter once), run only system binaries and the interpreter's, and gives it no network. File metadata stays visible, so code can tell whether a path exists but not read it or list its directory. The interpreter is started as its own `sys.executable`, so a venv keeps its packages and the `/usr/bin/python3` shim is bypassed. If the sandbox cannot be set up, the call returns an error instead of running unconfined. `search` (`SearchTool`) is a placeholder with no backend, always registered: every query returns `Search failed after 3 attempts for query: <query>`, the reference engine's text when search is unreachable; replace it with a real search tool to give the model results. A call to a tool that is not enabled gets `Tool execution failed: Tool '<tag>' is not registered`.
+Tools are FoundationModels `Tool`s: `<python>code</python>` calls the tool named `python` with `{"code": …}` and `<search>query</search>` the tool named `search` with `{"query": …}`, and the tool's output is fed back as `<result>…</result>`. Python is opt-in with `--tools python` (`PythonInterpreterTool`; `models/hybridagent/eval` passes it): the interpreter at `LLM_RUNNER_PYTHON` (default `/usr/bin/python3`), a 120 s timeout, and a 2000-character output cap, without the reference's address-space limit. Each call is sandboxed: it runs in a fresh temporary directory (its working directory, `HOME`, and `TMPDIR`), deleted afterwards, with only an allow-listed environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LANG`, `LC_ALL`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1`), under a Seatbelt profile (`sandbox-exec`) that lets it read and write only that directory, read only system files and the interpreter's own directories (its prefixes and `sys.path`, asked of the interpreter once), run only system binaries and the interpreter's, and gives it no network. File metadata stays visible, so code can tell whether a path exists but not read it or list its directory. The interpreter is started as its own `sys.executable`, so a venv keeps its packages and the `/usr/bin/python3` shim is bypassed. If the sandbox cannot be set up, the call returns an error instead of running unconfined. `search` (`SearchTool`) is a placeholder with no backend, always registered: every query returns `Search failed after 3 attempts for query: <query>`, the reference engine's text when search is unreachable; replace it with a real search tool to give the model results. A call to a tool that is not enabled gets `Tool execution failed: Tool '<tag>' is not registered`.
 
 ### Diffusion Models
 
@@ -305,8 +305,9 @@ uv run coreai.decision.export gliner2.5-decide --platform iOS               # fl
 The export writes a bundle directory `exports/<name>/`, or `exports/<name>-ios/` for iOS, with
 `model.aimodel` (one function per token length), `tokenizer/` and `metadata.json`, which says how
 a host writes the tasks and the text as tokens and turns the logits into per-label probabilities
-([contract](../python/src/coreai_models/decision/contract.py)). Details are in the
-[GLiNER2.5-Decide](gliner2_5_decide) model card.
+([contract](../python/src/coreai_models/decision/contract.py)). In Swift,
+`CoreAIDecisionModels` runs the bundle and `decision-runner` runs it from the command line.
+Details are in the [GLiNER2.5-Decide](gliner2_5_decide) model card.
 
 ### Standalone Export Scripts
 
@@ -344,6 +345,7 @@ uv run models/<name>/export.py --include-debug-info   # embed debug information 
 
 ### Vision-Language Models (VLMs)
 
+- [PaddleOCR-VL-1.6 and 1.8](paddleocr_vl)
 - [Qwen3-VL](vlm)
 
 ### Vision Models
@@ -351,6 +353,8 @@ uv run models/<name>/export.py --include-debug-info   # embed debug information 
 - [Depth Anything v3](depth-anything)
 - [EDSR](edsr)
 - [EfficientSAM](efficient-sam)
+- [PP-DocLayoutV3](pp_doclayout_v3)
+- [PP-DocLayoutV4](pp_doclayout_v4)
 - [PVT v2](pvt)
 - [SAM 3](sam3)
 - [SAM 3 Video](sam3_video)
