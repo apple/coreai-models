@@ -165,6 +165,42 @@ def _make_hf_qwen3_moe_config(
     )
 
 
+def _parity_logits(
+    overrides: dict[str, object],
+    seq_len: int,
+    decoder_sparse_step: int = 2,
+    randomize_attention_bias: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Load one HF checkpoint into both models with ``overrides`` set; return both logits."""
+    torch.manual_seed(0)
+    hf_config = _make_hf_qwen3_moe_config(decoder_sparse_step=decoder_sparse_step)
+    our_config = _make_qwen3_moe_config(decoder_sparse_step=decoder_sparse_step)
+    for key, value in overrides.items():
+        setattr(hf_config, key, value)
+        setattr(our_config, key, value)
+
+    hf_model = HFQwen3MoeForCausalLM(hf_config).to(torch.float32).eval()
+    if randomize_attention_bias:
+        # HF zero-inits biases, and a loader that drops a zero bias still matches.
+        with torch.no_grad():
+            for name, param in hf_model.named_parameters():
+                if name.endswith(".bias") and "self_attn" in name:
+                    param.normal_(0, 0.5)
+
+    our_model = Qwen3MoeForCausalLM(our_config, model_device="cpu").to(torch.float32).eval()
+    sd = dict(hf_model.state_dict())
+    our_model._mutate_state_dict(sd)
+    our_model.load_state_dict(sd, assign=True, strict=True)
+
+    input_ids = torch.randint(0, 100, (1, seq_len))
+    position_ids = torch.arange(seq_len, dtype=torch.int32).unsqueeze(0)
+    k_cache, v_cache = KVCache.create_cache_tensors(our_config, dtype=torch.float32)
+    with torch.no_grad():
+        ours = our_model(input_ids, position_ids, k_cache, v_cache)
+        hf = hf_model(input_ids=input_ids, position_ids=position_ids.long()).logits
+    return ours, hf
+
+
 class TestmacOSQwen3MoeForCausalLM:
     """Test macOS Qwen3MoeForCausalLM against HuggingFace reference."""
 
@@ -256,6 +292,23 @@ class TestmacOSQwen3MoeForCausalLM:
             out = our_model(input_ids, position_ids, k_cache, v_cache)
 
         assert out.shape == (batch, seq_len, vocab)
+
+    def test_attention_bias_matches_hf(self):
+        """attention_bias=True fuses the q/k/v biases, keeps the o bias, matches HF."""
+        ours, hf = _parity_logits(
+            {"attention_bias": True}, seq_len=8, randomize_attention_bias=True
+        )
+        torch.testing.assert_close(ours, hf, atol=1e-5, rtol=1e-5)
+
+    def test_sliding_window_matches_hf(self):
+        """A window narrower than the sequence masks the same keys as HF."""
+        ours, hf = _parity_logits({"use_sliding_window": True, "sliding_window": 4}, seq_len=16)
+        torch.testing.assert_close(ours, hf, atol=1e-5, rtol=1e-5)
+
+    def test_mlp_only_layers_matches_hf(self):
+        """A layer in mlp_only_layers loads a dense MLP where the sparse step says MoE."""
+        ours, hf = _parity_logits({"mlp_only_layers": [0]}, seq_len=8, decoder_sparse_step=1)
+        torch.testing.assert_close(ours, hf, atol=1e-5, rtol=1e-5)
 
     def test_mutate_state_dict_fuses_qkv_and_norms(self):
         """_mutate_state_dict fuses q/k/v and q_norm/k_norm."""
