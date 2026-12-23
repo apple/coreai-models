@@ -88,6 +88,14 @@ def test_buffers_refuse_a_malformed_module():
         fractional_q4_buffers(packed[:, :100], scale[:, :1], offset[:, :1], torch.float16)
 
 
+def test_buffers_accept_an_all_zero_scale_and_refuse_a_negative_one():
+    packed, scale, offset = quantize_fractional_q4(_weight())
+    _, zero_scale, zero_minval = fractional_q4_buffers(packed, scale * 0, offset, torch.float16)
+    assert not zero_scale.any() and not zero_minval.any()  # (q + offset) * 0 dequantizes to 0
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        fractional_q4_buffers(packed, -scale, offset, torch.float16)
+
+
 def test_loader_imports_the_codes_and_matches_the_dense_model(tmp_path, monkeypatch):
     """The float32 import against plain Linear weights holding the exact products, over a prompt
     of 2 * window + 1 tokens (the 32-key ring wraps twice) and three decode steps after it."""

@@ -981,6 +981,15 @@ class MuseGlimmerForCausalLMWithDrafter(MuseGlimmerForCausalLM):
         return logits, drafter_features
 
     @override
+    def eager_step(self, input_ids: torch.Tensor, state: EagerState) -> torch.Tensor:
+        # ``self.model`` returns ``(hidden, extracted)`` here, which the inherited step cannot
+        # head; score the target with ``MuseGlimmerForCausalLM`` instead.
+        raise NotImplementedError(
+            f"{type(self).__name__} returns (logits, drafter_features) and has no eager_step; "
+            "score the target with MuseGlimmerForCausalLM."
+        )
+
+    @override
     @classmethod
     def export_output_names(cls) -> dict[str, tuple[str, ...]]:
         return {MAIN_GRAPH_NAME: ("logits", "drafter_features")}

@@ -32,9 +32,9 @@ from coreai_models.vlm.export import EmbedTokensNormed
 
 from .._tiny_muse_glimmer import (
     LONG_TURNS,
-    MUSE_GLIMMER_1_5_DIR,
     muse_caches,
     normed_embeddings,
+    published_config,
     random_tiny_muse_glimmer,
     run_embeds_schedule_eager,
     run_schedule_eager,
@@ -389,17 +389,9 @@ def test_vision_refuses_a_grid_larger_than_one_window():
         _tiny_vision_model()(torch.randn(1, 3, 8 * 14, 4 * 14))
 
 
-def _published_1_5_config() -> dict:
-    return json.loads((MUSE_GLIMMER_1_5_DIR / "config.json").read_text())
-
-
 @pytest.mark.parametrize("release", ["1.5", "1.0"])
 def test_vision_config_check_accepts_the_published_configs(release):
-    raw = _published_1_5_config()
-    if release == "1.0":  # 1.0's config.json has neither 1.5 vision key
-        vision = raw["vision_config"]
-        del vision["use_ij_pos_encoding"], vision["video_compression_ratio"]
-    _check_supported_vision_config(raw)
+    _check_supported_vision_config(published_config(release))
 
 
 @pytest.mark.parametrize(
@@ -418,7 +410,7 @@ def test_vision_config_check_accepts_the_published_configs(release):
 )
 def test_vision_from_pretrained_refuses_a_mutated_published_config(tmp_path, path, value, match):
     """``from_pretrained`` checks the config before it reads any weights."""
-    raw = _published_1_5_config()
+    raw = published_config("1.5")
     target = raw
     for key in path[:-1]:
         target = target[key]

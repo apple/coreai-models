@@ -54,6 +54,10 @@ uv run coreai.llm.export muse-glimmer-1.5-30b   # 1.5, int4 per block of 32
 uv run coreai.llm.export muse-glimmer-1.5-30b-int4  # 1.5, Meta's QAT int4 codes
 ```
 
+The export memory-maps the weights from a temporary directory under `TMPDIR` (not `--output-dir`).
+It needs about 60 GB free there for `muse-glimmer-30b` and `muse-glimmer-1.5-30b` (BF16 checkpoint),
+and about 30 GB for `muse-glimmer-1.5-30b-int4`.
+
 **Options:**
 
 ```bash

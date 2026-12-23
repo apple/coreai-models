@@ -38,6 +38,9 @@ from coreai_models.primitives.macos.fractional_q4 import unpack_fractional_q4
 #: ``config.json`` of https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B (Apache 2.0).
 MUSE_GLIMMER_1_5_DIR = Path(__file__).parent / "data" / "muse_glimmer_1_5"
 
+#: ``config.json`` of https://huggingface.co/meta-models/Muse-Glimmer-30B (1.0, Apache 2.0).
+MUSE_GLIMMER_1_0_DIR = Path(__file__).parent / "data" / "muse_glimmer_1_0"
+
 #: The ring decoder's states, in ``muse_caches`` order.
 STATE_NAMES = (KEY_CACHE_NAME, VALUE_CACHE_NAME, SLIDING_KEY_CACHE_NAME, SLIDING_VALUE_CACHE_NAME)
 
@@ -50,9 +53,15 @@ GROUP = 256
 PREFIX = "model.language_model."
 
 
+def published_config(release: str) -> dict:
+    """The published ``config.json`` of Muse Glimmer ``release``: ``"1.0"`` or ``"1.5"``."""
+    directory = {"1.0": MUSE_GLIMMER_1_0_DIR, "1.5": MUSE_GLIMMER_1_5_DIR}[release]
+    return json.loads((directory / "config.json").read_text())
+
+
 def muse_glimmer_1_5_text_config() -> dict:
     """The ``text_config`` block of the published 1.5 config.json."""
-    return json.loads((MUSE_GLIMMER_1_5_DIR / "config.json").read_text())["text_config"]
+    return published_config("1.5")["text_config"]
 
 
 def tiny_muse_glimmer_1_5_config(**overrides) -> SimpleNamespace:

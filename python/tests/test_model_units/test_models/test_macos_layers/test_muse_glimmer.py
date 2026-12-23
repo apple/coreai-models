@@ -20,7 +20,7 @@ from coreai_models.models.macos.muse_glimmer import (
     MuseGlimmerForCausalLMEmbeddings,
 )
 
-from .._tiny_muse_glimmer import muse_glimmer_1_5_text_config, tiny_muse_glimmer_1_5_config
+from .._tiny_muse_glimmer import published_config, tiny_muse_glimmer_1_5_config
 
 _DECODERS = (MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings)
 
@@ -249,9 +249,7 @@ class TestMuseGlimmer15Config:
     )
     def test_published_configs_pass_the_checks(self, model_class, release, num_layers):
         """``num_layers`` is the --num-layers override, which trims the per-layer lists too."""
-        text = muse_glimmer_1_5_text_config()
-        if release == "1.0":  # the only text keys where 1.0's config.json differs
-            text.update(max_position_embeddings=131072, pad_token_id=None)
+        text = published_config(release)["text_config"]
         config = model_class._get_reauthored_config(
             SimpleNamespace(text_config=SimpleNamespace(**text)), num_layers=num_layers
         )

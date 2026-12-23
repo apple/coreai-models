@@ -16,7 +16,7 @@ from coreai_models.model_registry import lookup_preset
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
 from coreai_models.models.registry import _register_novel_configs
 
-from ..test_models._tiny_muse_glimmer import MUSE_GLIMMER_1_5_DIR
+from ..test_models._tiny_muse_glimmer import MUSE_GLIMMER_1_0_DIR, MUSE_GLIMMER_1_5_DIR
 
 _PRESETS = {
     "1.0": "muse-glimmer-30b",
@@ -26,12 +26,12 @@ _PRESETS = {
 _INT4 = {"quant_method": "fractional_q4", "format": "packed", "bits": 4, "group_size": 256}
 
 
-def _resolve(monkeypatch, release, *, hf_model_id=None, quantization=None, **options):  # type: ignore[no-untyped-def]
+def _resolve(monkeypatch, release, *, hf_model_id=None, quantization=None, vision=True, **options):  # type: ignore[no-untyped-def]
     _register_novel_configs()
-    hf_config = AutoConfig.from_pretrained(MUSE_GLIMMER_1_5_DIR)
-    if release == "1.0":
-        # 1.0 shares model_type and the text architecture; its vision_config lacks the 1.5 flag.
-        del hf_config.vision_config["use_ij_pos_encoding"]
+    directory = MUSE_GLIMMER_1_0_DIR if release == "1.0" else MUSE_GLIMMER_1_5_DIR
+    hf_config = AutoConfig.from_pretrained(directory)
+    if not vision:  # a text-only checkpoint: no vision_config at all
+        del hf_config.vision_config
     if quantization is not None:  # the INT4 checkpoint declares its packed format
         hf_config.quantization_config = quantization
     monkeypatch.setattr(export_pipeline.AutoConfig, "from_pretrained", lambda *_, **__: hf_config)
@@ -68,3 +68,11 @@ def test_drafter_follows_the_checkpoint_config(monkeypatch, release, hf_model_id
         return
     resolved = _resolve(monkeypatch, release, hf_model_id=hf_model_id, with_drafter=True)
     assert resolved.entry.drafter_model_id == "meta-models/Muse-Glimmer-30B-assistant"
+
+
+def test_drafter_refuses_a_text_only_checkpoint(monkeypatch):
+    """Without a vision_config the checkpoint is not positively identified as 1.0, so no drafter."""
+    with pytest.raises(
+        ValueError, match="does not apply to a Muse Glimmer checkpoint not identified as 1.0"
+    ):
+        _resolve(monkeypatch, "1.5", vision=False, with_drafter=True)

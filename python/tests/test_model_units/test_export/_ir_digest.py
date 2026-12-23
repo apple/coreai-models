@@ -13,7 +13,8 @@ from pathlib import Path
 
 # An externalized composite is named after its module path and a random 8-hex suffix,
 # which differs from run to run for the same export, e.g. `@...down_proj.gather_mm_3ef80af9`.
-_COMPOSITE_HASH = re.compile(r"(@[\w.]+?)_([0-9a-f]{8})\b")
+# Some appear only as a quoted name, e.g. the drafter's `"encoder_norm_rmsnorm_impl_b1a559c0"`.
+_COMPOSITE_HASH = re.compile(r"([@\"][\w.]+?)_([0-9a-f]{8})\b")
 
 
 def _load_module(mlirb: Path):  # type: ignore[no-untyped-def]

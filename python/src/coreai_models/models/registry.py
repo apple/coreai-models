@@ -159,7 +159,9 @@ class ModelEntry:
 
 
 def _muse_glimmer_drafter_unsupported(hf_config: Any) -> str | None:
-    """The Muse Glimmer 1.0 drafter is trained for 1.0; 1.5 sets a vision flag that 1.0 omits.
+    """The Muse Glimmer 1.0 drafter is trained for 1.0. Only a config that positively identifies as
+    1.0 gets it: a vision_config without the 1.5 flag. 1.5 sets that flag; a config with no
+    vision_config cannot be identified, so it is refused too.
 
     Keyed on the checkpoint's config rather than its hub id, so a local directory is judged the
     same way as a hub download.
@@ -171,6 +173,8 @@ def _muse_glimmer_drafter_unsupported(hf_config: Any) -> str | None:
         is_1_5 = getattr(vision, "use_ij_pos_encoding", False)
     if is_1_5:
         return "a Muse Glimmer 1.5 checkpoint (vision_config.use_ij_pos_encoding is set)"
+    if not vision:
+        return "a Muse Glimmer checkpoint not identified as 1.0 (it has no vision_config)"
     return None
 
 

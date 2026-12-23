@@ -20,11 +20,12 @@ from ``(q + offset) * scale`` by a few float16 ulps of the larger of ``scale * q
 That is a small fraction of one quantization step, but more than one float16 rounding per weight.
 """
 
+# Registers `torch.ops.coreai.constexpr_blockwise_shift_scale`.
+import coreai_torch._compression.custom_layers  # noqa: F401
 import torch
 import torch.nn as nn
 
-# Also registers `torch.ops.coreai.constexpr_blockwise_shift_scale`. The packing is the one
-# Gemma's QAT checkpoints use too: low-order bits first.
+# The packing is the one Gemma's QAT checkpoints use too: low-order bits first.
 from coreai_models.primitives.ios.quantization import unpack_unsigned_subbyte
 
 #: ``quantization_config.quant_method`` of the checkpoints this module reads.
@@ -73,8 +74,8 @@ def _check_group_tensors(packed: torch.Tensor, scale: torch.Tensor, offset: torc
                 f"{name} must be float16 [{rows}, {groups}], got {tensor.dtype} "
                 f"{tuple(tensor.shape)}"
             )
-    if not (torch.isfinite(scale).all() and (scale > 0).all() and torch.isfinite(offset).all()):
-        raise ValueError("weight_scale must be finite and positive, and weight_offset finite")
+    if not (torch.isfinite(scale).all() and (scale >= 0).all() and torch.isfinite(offset).all()):
+        raise ValueError("weight_scale must be finite and non-negative, and weight_offset finite")
     return in_features
 
 

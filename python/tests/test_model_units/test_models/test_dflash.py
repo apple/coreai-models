@@ -5,6 +5,7 @@
 
 """Tests for DFlash speculative decoding: drafter shapes, hidden state extraction, fused target."""
 
+import pytest
 import torch
 
 from coreai_models.models.macos.muse_glimmer import (
@@ -210,3 +211,12 @@ class TestMuseGlimmerWithDrafter:
         assert features.shape == (1, 4, config.hidden_size)
         assert not torch.isnan(logits).any()
         assert not torch.isnan(features).any()
+
+
+def test_drafter_variant_refuses_eager_step():
+    config = _make_small_config()
+    config.target_layer_ids = [0, 1, 2, 3]
+    model = MuseGlimmerForCausalLMWithDrafter(config)
+    state = model.new_eager_state(dtype=torch.float32, device="cpu", max_seq_len=16)
+    with pytest.raises(NotImplementedError, match="MuseGlimmerForCausalLM"):
+        model.eager_step(torch.zeros(1, 2, dtype=torch.long), state)

@@ -22,8 +22,13 @@ try:
     import coreai.runtime as rt
 
     import coreai_models.export.macos as macos
+    from coreai_models.export.compression import quantize_for_export
     from coreai_models.export.macos import export_macos_model
-    from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
+    from coreai_models.export.presets import get_preset
+    from coreai_models.models.macos.muse_glimmer import (
+        MuseGlimmerForCausalLM,
+        MuseGlimmerForCausalLMWithDrafter,
+    )
     from coreai_models.primitives.macos.fractional_q4 import FRACTIONAL_Q4_GROUP_SIZE
     from tests._runner_infra.testing_utils import MACOS_27_KNOWN_ISSUE, skip_os_coreai_below_macos
 
@@ -33,6 +38,7 @@ try:
         dense_reference_model,
         load_int4_model,
         muse_caches,
+        random_tiny_muse_glimmer,
         run_schedule_converted,
         run_schedule_eager,
         save_tiny_int4_checkpoint,
@@ -142,3 +148,43 @@ def test_int4_export_packs_each_4_bit_constant_once_with_the_same_ir(
     asset = tmp_path / "unpacked.aimodel"
     program.save_asset(asset, rt.AIModelAssetMetadata())
     assert ir_digest(asset / "main.mlirb") == int4_export.digest
+
+
+def _float_4bit_digest(kind: str, monkeypatch, root, pack_once: bool) -> str:  # type: ignore[no-untyped-def]
+    """The IR digest of a seeded tiny float model, torch-quantized with the ``4bit`` preset and
+    exported with the packing memo on (``pack_once``) or off. ``drafter`` is the target-plus-drafter
+    variant, which inherits the decoder's ``pack_prefill_constants_once``."""
+    monkeypatch.setattr(MuseGlimmerForCausalLM, "pack_prefill_constants_once", pack_once)
+    torch.manual_seed(0)
+    config = tiny_int4_config()
+    if kind == "drafter":
+        config.target_layer_ids = [0, 1]
+        model = MuseGlimmerForCausalLMWithDrafter(config)
+    else:
+        model = random_tiny_muse_glimmer(config)
+    model = model.float().eval().half()
+    (root / "quantized").mkdir(parents=True)
+    model = quantize_for_export(
+        model,
+        config,
+        torch.float16,
+        dict(get_preset("4bit")["torch_quantization_config"]),
+        mmap_dir=str(root / "quantized"),
+    )
+    export_config = SimpleNamespace(
+        max_context_length=config.max_position_embeddings, compute_precision="float16"
+    )
+    program = export_macos_model(model, config, export_config)
+    asset = root / "model.aimodel"
+    program.save_asset(asset, rt.AIModelAssetMetadata())
+    return ir_digest(asset / "main.mlirb")
+
+
+@pytest.mark.parametrize("kind", ["decoder", "drafter"])
+def test_float_4bit_packs_prefill_constants_once_with_the_same_ir(kind, monkeypatch, tmp_path):
+    """The shared prefill packing of a ``4bit`` torch-quantized export emits the same IR as one
+    with the packing memo off, for the decoder and for the drafter variant."""
+    skip_os_coreai_below_macos((27, 2), MACOS_27_KNOWN_ISSUE)
+    packed = _float_4bit_digest(kind, monkeypatch, tmp_path / "packed", pack_once=True)
+    unpacked = _float_4bit_digest(kind, monkeypatch, tmp_path / "unpacked", pack_once=False)
+    assert packed == unpacked
