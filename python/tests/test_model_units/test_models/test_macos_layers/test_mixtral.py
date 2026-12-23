@@ -661,11 +661,12 @@ class MixtralTransformerBlock(MoELayerModel):
 
         # Pre-generate SwitchGLU weights (optimized layout)
         # HF per-expert: experts[i].w1 -> gate, w3 -> up, w2 -> down
-        self._switch_gate_proj_weight = torch.randn(
+        # Scale both factors of SiLU(gate) * up. With an unscaled gate,
+        # small routing-weight differences can dominate the residual when
+        # two large expert outputs have opposite signs (#662, seed 301).
+        self._switch_gate_proj_weight = randn_linear_weight(
             1, num_local_experts, intermediate_size, self._hidden_size
         )
-        # Scale the linear branch of the expert product. This bounds the
-        # residual update without changing the attention or router draws.
         self._switch_up_proj_weight = randn_linear_weight(
             1, num_local_experts, intermediate_size, self._hidden_size
         )
@@ -1055,6 +1056,29 @@ class TestMixtralLayers:
         num_key_value_heads: int,
     ) -> None:
         """Verify Core AI Torch Mixtral layers match HuggingFace and MLX."""
+        TestMixtralLayers._check_layer(
+            model_class, precision, num_attention_heads, num_key_value_heads
+        )
+
+    @staticmethod
+    def test_bf16_expert_cancellation() -> None:
+        """Reproduce the stable-route mismatch at token 0, channel 9 (#662)."""
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(301)
+            TestMixtralLayers._check_layer(
+                MixtralTransformerBlock,
+                Precision.bf16,
+                num_attention_heads=8,
+                num_key_value_heads=8,
+            )
+
+    @staticmethod
+    def _check_layer(
+        model_class: type[Model],
+        precision: Precision,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+    ) -> None:
         if num_key_value_heads > num_attention_heads:
             pytest.skip("num_key_value_heads > num_attention_heads is invalid")
         if precision in (Precision.f16, Precision.bf16) and num_attention_heads > 1:
