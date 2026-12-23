@@ -34,8 +34,9 @@ package final class NDArraySessionStore: SessionStateStore {
         self.ringCapacity = ringCapacity
     }
 
+    /// Agrees with `CoreAISequentialEngine.reset(to:)`: recurrent state rewinds only to 0.
     package func canRewind(from processed: Int, to target: Int, alignment _: Int) -> Bool {
-        if hasNonTruncatableStates && target != 0 && target != processed { return false }
+        if hasNonTruncatableStates && target != 0 { return false }
         return StateHandlerFactory.ringRewindIsSafe(from: processed, to: target, ringCapacity: ringCapacity)
     }
 
@@ -97,12 +98,11 @@ package final class GenerationSessionState: IdempotentSession {
     /// This session's own input handler, so sessions never share input buffers.
     var inputHandler: (any SyncInputHandler)?
 
-    /// Unchanged signature (test mocks and BatchScheduler tests call it); `ringCapacity` defaults to nil.
     init(
         kvCache: any SyncStateHandler,
         additionalStates: FixedNDArrayState?,
         hasNonTruncatableStates: Bool,
-        ringCapacity: Int? = nil
+        ringCapacity: Int?
     ) {
         self.store = NDArraySessionStore(
             kvCache: kvCache, additionalStates: additionalStates,

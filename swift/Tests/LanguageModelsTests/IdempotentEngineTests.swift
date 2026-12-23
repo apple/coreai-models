@@ -53,7 +53,7 @@ struct GenerationSessionStateTests {
             (false, nil, 10, 3, true),
             (true, nil, 10, 3, false),
             (true, nil, 10, 0, true),
-            (true, nil, 10, 10, true),
+            (true, nil, 10, 10, false),
             (false, 2048, 2600, 2100, false),
             (false, 2048, 2000, 1500, true),
             (false, 2048, 3000, 2999, true),
@@ -65,6 +65,26 @@ struct GenerationSessionStateTests {
                 "hybrid=\(hybrid) ring=\(String(describing: ring)) processed=\(processed) target=\(target)")
         }
     }
+
+    @Test("canRewind agrees with reset(to:)")
+    func canRewindMatchesReset() {
+        for hybrid in [false, true] {
+            for ring in [nil, 4] as [Int?] {
+                let store = makeSessionState(hasNonTruncatableStates: hybrid, ringCapacity: ring).store
+                for processed in 0...8 {
+                    for target in 0...processed {
+                        let resets =
+                            CoreAISequentialEngine.resetRefusal(
+                                to: target, processed: processed, hasNonTruncatableStates: hybrid,
+                                ringCapacity: ring) == nil
+                        #expect(
+                            store.canRewind(from: processed, to: target, alignment: 1) == resets,
+                            "hybrid=\(hybrid) ring=\(String(describing: ring)) \(processed)->\(target)")
+                    }
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Single-Active-Generation Contract (model-free)
@@ -72,11 +92,12 @@ struct GenerationSessionStateTests {
 /// A `GenerationSessionState` is single-owner: only one active generation may drive
 /// it at a time. The shim enforces this with a `GenerationTokenBox`, cancelling any
 /// prior token before installing a new one (see generate(with:sessionState:)).
+/// This checks the box only; the engine path needs a compiled model.
 @Suite("Single-active-generation contract")
 struct SingleActiveGenerationTests {
-    @Test("shim supersede sequence cancels the previous generation")
-    func supersedeCancelsPrevious() {
-        // Mirrors generate(with:sessionState:): cancelActive() then install(newToken).
+    @Test("the token box cancels the token it replaces")
+    func tokenBoxCancelsReplaced() {
+        // The steps generate(with:sessionState:) takes: cancelActive() then install(newToken).
         let box = GenerationTokenBox()
         let first = GenerationToken()
         box.install(first)
@@ -343,7 +364,8 @@ private final class IdempotentMockEngine: MockEngine, IdempotentEngine, @uncheck
         GenerationSessionState(
             kvCache: MockStateHandler(names: ["key_cache", "value_cache"], shape: [1, 4]),
             additionalStates: nil,
-            hasNonTruncatableStates: false
+            hasNonTruncatableStates: false,
+            ringCapacity: nil
         )
     }
 

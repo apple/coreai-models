@@ -20,7 +20,8 @@ private func dummySession() -> GenerationSessionState {
     GenerationSessionState(
         kvCache: MockStateHandler(names: ["k"], shape: [1, 1, 1, 1, 1]),
         additionalStates: nil,
-        hasNonTruncatableStates: false)
+        hasNonTruncatableStates: false,
+        ringCapacity: nil)
 }
 
 /// Makes flattened count-up logits, `row.count * 64` values per row, where position `p` peaks at
