@@ -69,12 +69,18 @@ public struct ThinkTagParser {
             }
         }
 
-        /// Whether `body`, the text between the markers, is a call the tool call parser would emit.
+        /// Whether `body`, the text between the markers, is only calls the tool call parser would emit. A
+        /// body the parser reads in part, such as a draft block that runs into a call, is not.
         func isCall(_ body: Substring) -> Bool {
             var parser = ToolCallParser(openMarker: open, closeMarker: close, format: format)
-            return (parser.consume(open + body + close) + parser.flush()).contains {
-                if case .toolCall = $0 { return true } else { return false }
+            var hasCall = false
+            for event in parser.consume(open + body + close) + parser.flush() {
+                switch event {
+                case .toolCall: hasCall = true
+                case .text(let text): if !text.allSatisfy(\.isWhitespace) { return false }
+                }
             }
+            return hasCall
         }
     }
 
