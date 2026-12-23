@@ -451,10 +451,8 @@ struct JumpForwardTokenizationTests {
             stopTokenIds: [2], maxWhitespaceCount: 32)
         let handle = ConstrainedSessionHandle(session: session, tokenizer: tokenizer)
         let text = #"{"a": "#
-        #expect(
-            handle.tokenizeForJumpForward(text) == tokenizer.encode(text: text, addSpecialTokens: false).map(Int32.init)
-        )
-        #expect(handle.tokenizeForJumpForward(text).first != Int32(tokenizer.bosTokenId!))
+        // `MockTokenizer` maps text to its UTF-8 bytes, and prepends BOS id 1 only with special tokens.
+        #expect(handle.tokenizeForJumpForward(text) == Array(text.utf8).map(Int32.init))
     }
 }
 
