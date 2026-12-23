@@ -75,6 +75,11 @@ public struct CoreAIVisionLanguageModel: LanguageModel {
             additionalStopTokenIds: additionalStopTokenIds
         )
     }
+
+    /// A model that runs on an executor configuration built elsewhere.
+    init(executorConfiguration: CoreAIVLMExecutor.Configuration) {
+        self.executorConfiguration = executorConfiguration
+    }
 }
 
 // MARK: - CoreAIVLMExecutor
@@ -114,38 +119,24 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         model: CoreAIVisionLanguageModel,
         streamingInto channel: LanguageModelExecutorGenerationChannel
     ) async throws {
-        var cgImage: CGImage?
-        var userText = ""
-        for entry in request.transcript {
-            guard case .prompt(let prompt) = entry else { continue }
-            for segment in prompt.segments {
-                switch segment {
-                case .text(let text):
-                    userText += text.content
-                case .attachment(let attachment):
-                    if cgImage == nil, case .image(let image) = attachment.content {
-                        cgImage = image.cgImage
-                    }
-                default:
-                    break
-                }
-            }
-        }
+        try Self.refuseUnsupported(request)
 
-        guard let cgImage else {
+        let entries = Array(request.transcript)
+        guard let image = Self.firstImage(in: entries) else {
             throw LanguageModelError.unsupportedTranscriptContent(
                 .init(
-                    unsupportedContent: Array(request.transcript),
+                    unsupportedContent: entries,
                     debugDescription:
                         "CoreAIVisionLanguageModel requires an image attachment in the prompt."
                 ))
         }
 
         try await engine.reset()
-        let embeddedInput = try await engine.encodeImage(cgImage: cgImage)
+        let embeddedInput = try await engine.encodeImage(cgImage: image.cgImage)
 
-        let promptTokens = Self.buildPromptTokens(
-            userText: userText,
+        let promptTokens = try Self.buildPromptTokens(
+            entries: entries,
+            image: image,
             imageTokenCount: embeddedInput.tokenCount,
             imageTokenId: visionConfig.imageTokenId,
             tokenizer: tokenizer
@@ -184,18 +175,97 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
                 )))
     }
 
+    // MARK: - Request Checks
+
+    /// Throws for what this model cannot serve: a schema, tools, a required tool call, and tool
+    /// calls or tool output in the transcript.
+    private static func refuseUnsupported(
+        _ request: LanguageModelExecutorGenerationRequest
+    ) throws(LanguageModelError) {
+        if request.schema != nil {
+            throw .unsupportedCapability(
+                .init(
+                    capability: .guidedGeneration,
+                    debugDescription: "CoreAIVisionLanguageModel does not support guided generation."))
+        }
+        if !request.enabledToolDefinitions.isEmpty || request.generationOptions.toolCallingMode == .required {
+            throw .unsupportedCapability(
+                .init(capability: .toolCalling, debugDescription: "CoreAIVisionLanguageModel does not support tools."))
+        }
+        let toolEntries = Array(request.transcript).filter { entry in
+            switch entry {
+            case .toolCalls, .toolOutput: true
+            default: false
+            }
+        }
+        if !toolEntries.isEmpty {
+            throw .unsupportedTranscriptContent(
+                .init(
+                    unsupportedContent: toolEntries,
+                    debugDescription:
+                        "CoreAIVisionLanguageModel does not support tool calls or tool output in the transcript."))
+        }
+    }
+
     // MARK: - Prompt Construction
 
-    /// Builds the token sequence for a single-image prompt.
+    /// The image a request is about, and where it is in the transcript.
+    private struct PromptImage {
+        let entryIndex: Int
+        let cgImage: CGImage
+    }
+
+    /// The first image attachment of a prompt in `entries`; later images are not used.
+    private static func firstImage(in entries: [Transcript.Entry]) -> PromptImage? {
+        for (index, entry) in entries.enumerated() {
+            guard case .prompt(let prompt) = entry else { continue }
+            for segment in prompt.segments {
+                if case .attachment(let attachment) = segment, case .image(let image) = attachment.content {
+                    return PromptImage(entryIndex: index, cgImage: image.cgImage)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// `entry` without the attachments of a prompt, which this model reads itself.
+    private static func withoutPromptAttachments(_ entry: Transcript.Entry) -> Transcript.Entry {
+        guard case .prompt(var prompt) = entry else { return entry }
+        prompt.segments.removeAll { segment in
+            if case .attachment = segment { true } else { false }
+        }
+        return .prompt(prompt)
+    }
+
+    /// The chat-template messages for `entries`, built as the text model builds them, with
+    /// `imagePrefix` in front of the text of the prompt that carries the image. That prompt has a
+    /// turn even when it has no text.
+    private static func messages(
+        _ entries: [Transcript.Entry], image: PromptImage, imagePrefix: String
+    ) throws(LanguageModelError) -> [Message] {
+        typealias TextExecutor = CoreAILanguageModel.CoreAIExecutor
+        let textEntries = entries.map(withoutPromptAttachments)
+        var imageText = ""
+        if case .prompt(let prompt) = textEntries[image.entryIndex] {
+            imageText = try TextExecutor.textContent(of: prompt.segments, in: entries[image.entryIndex])
+        }
+        return try TextExecutor.makeMessages(from: Array(textEntries[..<image.entryIndex]))
+            + [["role": "user", "content": imagePrefix + imageText]]
+            + TextExecutor.makeMessages(from: Array(textEntries[(image.entryIndex + 1)...]))
+    }
+
+    /// Builds the token sequence for the transcript, with the image in the turn of the prompt that
+    /// carries it.
     private static func buildPromptTokens(
-        userText: String,
+        entries: [Transcript.Entry],
+        image: PromptImage,
         imageTokenCount: Int,
         imageTokenId: Int32,
         tokenizer: any Tokenizer
-    ) -> [Int32] {
+    ) throws(LanguageModelError) -> [Int32] {
         let imageToken = ImagePlaceholders.text(imageTokenId: imageTokenId, tokenizer: tokenizer)
-        if let templated = try? PromptUtils.maybeApplyTokenizerChatTemplate(
-            .prompt("\(imageToken)\n\(userText)"), tokenizer: tokenizer),
+        let templateMessages = try messages(entries, image: image, imagePrefix: "\(imageToken)\n")
+        if let templated = try? tokenizer.applyChatTemplate(messages: templateMessages),
             let expanded = ImagePlaceholders.expand(
                 templated.map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: [imageTokenCount])
         {
@@ -205,10 +275,15 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         // Fallback for tokenizers without a multimodal chat template. Uses the
         // Qwen3-VL ChatML format.
         let placeholder = String(repeating: "<|image_pad|>", count: imageTokenCount)
+        var turns = try messages(
+            entries, image: image, imagePrefix: "<|vision_start|>\(placeholder)<|vision_end|>\n")
+        if turns.first?["role"] as? String != "system" {
+            turns.insert(["role": "system", "content": "You are a helpful assistant."], at: 0)
+        }
         let chatText =
-            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
-            + "<|im_start|>user\n<|vision_start|>\(placeholder)<|vision_end|>\n"
-            + "\(userText)<|im_end|>\n<|im_start|>assistant\n"
+            turns.map { turn in
+                "<|im_start|>\(turn["role"] as? String ?? "")\n\(turn["content"] as? String ?? "")<|im_end|>\n"
+            }.joined() + "<|im_start|>assistant\n"
         return tokenizer.encode(text: chatText).map { Int32($0) }
     }
 }

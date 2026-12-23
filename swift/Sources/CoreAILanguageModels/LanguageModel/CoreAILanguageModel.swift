@@ -595,7 +595,7 @@ public struct CoreAILanguageModel: LanguageModel {
         // MARK: - Transcript → Tokens
 
         /// Extracts plain text from a segment collection, joining with `separator`.
-        private static func textContent(
+        static func textContent(
             of segments: some Collection<Transcript.Segment>,
             in entry: Transcript.Entry,
             separator: String = ""
@@ -648,19 +648,11 @@ public struct CoreAILanguageModel: LanguageModel {
             }
         }
 
-        /// Converts transcript entries to tokens using the provided tokenizer.
-        ///
-        /// Handles all entry types including prior tool calls and tool outputs.
-        /// Tool definitions are forwarded to `applyChatTemplate` so the model
-        /// sees the available functions in the system prompt.
-        static func makeTokens(
-            from entries: [Transcript.Entry],
-            using tokenizer: any Tokenizer,
-            tools: [Transcript.ToolDefinition] = [],
-            toolCallDetection: ToolCallDetection? = nil,
-            reasoningEffort: String? = nil,
-            component: String = "CoreAIExecutor"
-        ) throws(LanguageModelError) -> [Int] {
+        /// The chat-template messages for transcript entries: instructions as a system message,
+        /// prompts as user turns, responses as assistant turns, tool calls as an assistant turn's
+        /// `tool_calls`, and tool output as tool turns. Instructions, prompts and responses with no
+        /// text have no message, and prior reasoning is left out.
+        static func makeMessages(from entries: [Transcript.Entry]) throws(LanguageModelError) -> [Message] {
             var messages: [Message] = []
 
             for entry in entries {
@@ -705,7 +697,23 @@ public struct CoreAILanguageModel: LanguageModel {
                     continue
                 }
             }
+            return messages
+        }
 
+        /// Converts transcript entries to tokens using the provided tokenizer.
+        ///
+        /// Handles all entry types including prior tool calls and tool outputs.
+        /// Tool definitions are forwarded to `applyChatTemplate` so the model
+        /// sees the available functions in the system prompt.
+        static func makeTokens(
+            from entries: [Transcript.Entry],
+            using tokenizer: any Tokenizer,
+            tools: [Transcript.ToolDefinition] = [],
+            toolCallDetection: ToolCallDetection? = nil,
+            reasoningEffort: String? = nil,
+            component: String = "CoreAIExecutor"
+        ) throws(LanguageModelError) -> [Int] {
+            var messages = try makeMessages(from: entries)
             if messages.isEmpty { return [] }
 
             let toolSpecs: [ToolSpec]? = tools.isEmpty ? nil : tools.compactMap { makeToolSpec(from: $0) }
