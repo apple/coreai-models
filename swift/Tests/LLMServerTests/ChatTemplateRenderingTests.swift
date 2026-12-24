@@ -48,7 +48,7 @@ struct ChatTemplateRenderingTests {
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let tokens = tokenizeMessages(
+        let tokens = try tokenizeMessages(
             request.messages, tools: request.tools, reasoningEffort: reasoningEffort, tokenizer: tokenizer,
             toolCallDetection: nil, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
         return tokenizer.decode(tokens: tokens)
@@ -100,7 +100,7 @@ struct ChatTemplateRenderingTests {
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let tokens = tokenizeMessages(
+        let tokens = try tokenizeMessages(
             request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
         // swift-jinja 3 prints a boolean as Python Jinja does.
         #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=False")
@@ -226,5 +226,74 @@ struct ChatTemplateRenderingTests {
         let valid = try JSONDecoder().decode(
             ChatCompletionRequest.self, from: Data(#"{"messages":[{"role":"user","content":"hi"}]}"#.utf8))
         #expect(try await handleChatCompletion(valid, state: state).status == .tooManyRequests)
+    }
+
+    @Test("A request the chat template refuses with raise_exception is a 400 with its message, not a plain-text prompt")
+    func templateFailureIsBadRequest() async throws {
+        // As Qwen4's template does for a reasoning_effort it does not know.
+        let template = """
+            {%- if reasoning_effort == 'off' %}{{ raise_exception('Unknown reasoning_effort: off') }}{% endif -%}
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"model": "m", "messages": [{"role": "user", "content": "Hi"}]}"#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+
+        let rendered = try tokenizeMessages(
+            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil)
+        #expect(tokenizer.decode(tokens: rendered) == "[user]Hi")
+
+        let error = #expect(throws: ServerError.self) {
+            try tokenizeMessages(request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil)
+        }
+        #expect(error?.isBadRequest == true)
+        #expect(error?.localizedDescription == "the chat template refused the request: Unknown reasoning_effort: off")
+    }
+
+    @Test("Tool call IDs reach a Mistral [TOOL_CALLS] template as the 9 alphanumeric characters it requires")
+    func mistralToolCallIds() async throws {
+        // Mistral-7B-Instruct-v0.3's check, on both a past call and its result.
+        let template = """
+            {%- for m in messages -%}
+            {%- if m.tool_calls -%}
+            {%- for tc in m.tool_calls -%}
+            {%- if tc.id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{% endif -%}
+            [CALL {{ tc.id }}]
+            {%- endfor -%}
+            {%- elif m.role == 'tool' -%}
+            {%- if m.tool_call_id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{% endif -%}
+            [RESULT {{ m.tool_call_id }}]{{ m.content }}
+            {%- else %}[{{ m.role }}]{{ m.content }}{% endif -%}
+            {%- endfor -%}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(
+                #"""
+                {"model": "m", "messages": [
+                  {"role": "user", "content": "Weather?"},
+                  {"role": "assistant", "content": "", "tool_calls": [{"id": "call_ab12cd34", "type": "function",
+                    "function": {"name": "weather", "arguments": "{}"}}]},
+                  {"role": "tool", "tool_call_id": "call_ab12cd34", "content": "sunny"}]}
+                """#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        let tokens = try tokenizeMessages(request.messages, tokenizer: tokenizer, toolCallDetection: mistral)
+        #expect(tokenizer.decode(tokens: tokens) == "[user]Weather?[CALL lab12cd34][RESULT lab12cd34]sunny")
+    }
+
+    @Test("templateCallId maps IDs to 9 alphanumeric characters for [TOOL_CALLS] only")
+    func templateCallIdMapping() {
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        #expect(mistral.templateCallId("call_ab12cd34") == "lab12cd34")
+        #expect(mistral.templateCallId("Ab3dE6gH9") == "Ab3dE6gH9")
+        #expect(mistral.templateCallId("x-1") == "0000000x1")
+        let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        #expect(qwen.templateCallId("call_ab12cd34") == "call_ab12cd34")
     }
 }

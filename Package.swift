@@ -247,6 +247,7 @@ let package = Package(
                 "CoreAIShared",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "swift/Sources/Tools/llm-server",
             swiftSettings: [
