@@ -660,7 +660,7 @@ extension OnDeviceEngineTests {
                     inferenceOptions: InferenceOptions(maxTokens: n)))
 
             // Prefix reuse must have kicked in on the continue (at least the prompt).
-            // A recurrent (hybrid) session replays on a pure extension and reports 0 hits.
+            // A recurrent (hybrid) session keeps its state on a pure extension and reports 0 hits.
             if session.store.hasNonTruncatableStates {
                 #expect(session.cursor.lastPrefixHitCount == 0)
                 #expect(engine.lastPrefixHitCount == 0)
@@ -735,7 +735,8 @@ extension OnDeviceEngineTests {
                 engine.generate(
                     with: ParityFixture.prompt + aTurnOne, sessionState: a,
                     samplingConfiguration: .greedy, inferenceOptions: options))
-            // A recurrent session reports 0 hits on a pure extension, so its count cannot show shared history; the output checks below cover that.
+            // A recurrent session reports 0 hits on a pure extension, so its count cannot show
+            // shared history; the output checks below cover that.
             if a.store.hasNonTruncatableStates {
                 #expect(a.cursor.lastPrefixHitCount == 0)
             } else {
