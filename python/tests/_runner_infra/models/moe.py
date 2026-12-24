@@ -5,6 +5,7 @@
 
 """Compare single-layer MoE outputs across a rounded top-k boundary."""
 
+import warnings
 from itertools import combinations
 
 import torch
@@ -77,10 +78,11 @@ class MoELayerModel(Model):
             return desired
 
         with torch.random.fork_rng(devices=[]):
-            fp32, inputs32, router32 = self._hf_layer(Precision.f32)
-            model, inputs, router = self._hf_layer(precision)
-        logits32 = _router_logits(fp32, inputs32, router32)
-        logits = logits32 if precision == Precision.f32 else _router_logits(model, inputs, router)
+            fp32 = self._hf_layer(Precision.f32)
+            tested = fp32 if precision == Precision.f32 else self._hf_layer(precision)
+        logits32 = _router_logits(*fp32)
+        logits = logits32 if precision == Precision.f32 else _router_logits(*tested)
+        model, inputs, router = tested
         # Apply the five-epsilon near-tie allowance separately to each reference.
         # Upstream rounding can move the cutoff further. Mixtral seed 216 swaps
         # at 4.94 bf16 epsilons, and seed 808 ties in bf16 despite a float32
@@ -88,6 +90,7 @@ class MoELayerModel(Model):
         margin = 5 * torch.finfo(PRECISION_IN_SOURCE[Source.torch][precision]).eps
         actual_rows = actual_tensor.flatten(0, 1)
         result = reference_tensor.flatten(0, 1).clone()
+        swapped = []
         for token, row in enumerate(logits32):
             # Keep whole routes from each reference. A change in rank within
             # the same expert set is not a change of route.
@@ -106,6 +109,13 @@ class MoELayerModel(Model):
             if actual_route is None or reference_route is None or actual_route == reference_route:
                 continue
             result[token] = candidates[actual_route]
+            swapped.append(divmod(token, reference_tensor.shape[1]))
+        if swapped:
+            warnings.warn(
+                f"{self.model_name} ({precision}) used alternate MoE routes for "
+                f"{len(swapped)}/{len(result)} tokens at (batch, token) indices {swapped}",
+                stacklevel=4,
+            )
         return {name: result.view_as(reference_tensor)}
 
 

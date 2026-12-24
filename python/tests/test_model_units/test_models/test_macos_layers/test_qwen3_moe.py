@@ -784,6 +784,7 @@ class Qwen3MoeAttention(Model):
                 num_key_value_heads=self._num_key_value_heads,
             )
             model = _MlxQwen3MoeAttention(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -997,6 +998,7 @@ class Qwen3MoeTransformerBlock(Model):
                 intermediate_size=self._intermediate_size,
             )
             model = _MlxQwen3MoeTransformerBlock(mlx_args, layer_idx=self._layer_idx)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -1248,6 +1250,7 @@ class Qwen3MoeTransformerBlockMoE(MoELayerModel):
                 num_experts_per_tok=self._num_experts_per_tok,
             )
             model = _MlxQwen3MoeTransformerBlock(mlx_args, layer_idx=self._layer_idx)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"

@@ -583,6 +583,7 @@ class Qwen3Attention(Model):
                 tie_word_embeddings=False,
             )
             model = _MlxQwen3Attention(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -811,6 +812,7 @@ class Qwen3TransformerBlock(Model):
                 tie_word_embeddings=False,
             )
             model = _MlxQwen3TransformerBlock(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"

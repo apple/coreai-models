@@ -28,24 +28,12 @@ def mlx_array_to_numpy_array(mlx_array: mlx.core.array) -> np.ndarray:
 
 
 def mlx_array_to_torch_tensor(mlx_array: mlx.core.array) -> torch.Tensor:
-    """
-    Convert mlx.core.array to torch.Tensor.
-
-    TODO: Deprecate when all mlx.core.array can be seamlessly convert to torch.Tensor
-    """
+    """Return a CPU tensor for comparison with the other runners' outputs."""
+    # Direct torch.tensor(mlx_array) can put the result on MPS.
+    array = mlx_array_to_numpy_array(mlx_array)
     if mlx_array.dtype == mlx.core.bfloat16:
-        # torch_tensor = torch.tensor(mlx_array) under the hood calls
-        #     numpy_array = np.array(mlx_array)
-        #     torch_tensor = torch.tensor(numpy_array)
-        # this fails for bfloat16 because numpy does not support bfloat16 yet
-        # so we workaround by mlx.core.bfloat16 -> uint16 bytes -> torch.bfloat16
-        mlx_array_bytes = mlx_array.view(mlx.core.uint16)
-        np_array_bytes = np.array(mlx_array_bytes)
-        torch_tensor_bytes = torch.from_numpy(np_array_bytes)
-        torch_tensor = torch_tensor_bytes.view(torch.bfloat16)
-    else:
-        torch_tensor = torch.tensor(mlx_array)
-    return torch_tensor
+        return torch.from_numpy(array.view(np.uint16)).view(torch.bfloat16)
+    return torch.from_numpy(array)
 
 
 def torch_tensor_to_mlx_array(torch_tensor: torch.Tensor) -> mlx.core.array:

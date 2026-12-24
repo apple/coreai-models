@@ -557,6 +557,7 @@ class MixtralAttention(Model):
                 rope_theta=1e5,
             )
             model = _MlxMixtralAttention(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -811,6 +812,7 @@ class MixtralTransformerBlock(MoELayerModel):
                 rope_theta=1e5,
             )
             model = _MlxMixtralTransformerBlock(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -979,6 +981,7 @@ class MixtralSparseMoeBlock(MoELayerModel):
                 vocab_size=1,
             )
             model = _MlxMixtralSparseMoeBlock(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -1059,6 +1062,16 @@ class TestMixtralLayers:
         TestMixtralLayers._check_layer(
             model_class, precision, num_attention_heads, num_key_value_heads
         )
+
+    @staticmethod
+    @pytest.mark.skipif(not _HAS_MLX, reason=_MSG_MLX_NOT_FOUND)
+    def test_mlx_attention_precision(tmp_path: Path) -> None:
+        """Float32 MLX projections caused a bf16 parity failure at seed 92."""
+        layer = MixtralAttention(tmp_path, num_attention_heads=8, num_key_value_heads=4)
+        config = SourceConfig(author=Author.oss, source=Source.mlx, precision=Precision.bf16)
+        attn = layer.source_model(config).inner
+        for proj in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
+            assert proj.weight.dtype == mx.bfloat16
 
     @staticmethod
     def test_bf16_expert_cancellation() -> None:

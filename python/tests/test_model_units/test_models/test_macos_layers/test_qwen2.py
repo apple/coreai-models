@@ -596,6 +596,7 @@ class Qwen2Attention(Model):
                 rope_theta=1e5,
             )
             model = _MlxQwen2Attention(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -821,6 +822,7 @@ class Qwen2TransformerBlock(Model):
                 rope_theta=1e5,
             )
             model = _MlxQwen2TransformerBlock(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -938,8 +940,7 @@ class TestQwen2Layers:
             backend=cast("Backend", Backend.coreai),
         )
 
-        rtol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-1}[precision]
-        atol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-1}[precision]
+        rtol = atol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-2}[precision]
         with tempfile.TemporaryDirectory() as temp_directory:
             model = model_class(
                 Path(temp_directory),
