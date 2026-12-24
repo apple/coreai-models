@@ -1068,10 +1068,12 @@ class TestGptOssLayers:
             backend=cast("Backend", Backend.coreai),
         )
 
+        # HF eager block comparisons at seeds 100–399 peaked at 1.7e-6, 0.00943
+        # and 0.0771 for |error| / (1 + |reference|) in f32, f16 and bf16.
         rtol = atol = {Precision.f32: 1e-5, Precision.f16: 0.02, Precision.bf16: 0.1}[precision]
         if model_class is GptOssTransformerModel and precision == Precision.bf16:
-            # Seeds 1290 and 4216 need just over 0.1 absolute tolerance even
-            # on rows without a route change. Seed 1290 has a zero reference.
+            # At rtol=0.1, seeds 1290 and 4216 needed atol=0.1016 and 0.1012
+            # on unchanged routes. Allow headroom only for this block.
             atol = 0.15
 
         with tempfile.TemporaryDirectory() as temp_directory:

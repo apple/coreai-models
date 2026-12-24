@@ -940,6 +940,8 @@ class TestQwen2Layers:
             backend=cast("Backend", Backend.coreai),
         )
 
+        # bf16 max |error| / (1 + |reference|) was 0.0171 across 800 Core AI
+        # cases (seeds 100–199), so the f16 tolerance also covers bf16.
         rtol = atol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-2}[precision]
         with tempfile.TemporaryDirectory() as temp_directory:
             model = model_class(

@@ -5,6 +5,7 @@
 
 """Compare single-layer MoE outputs across a rounded top-k boundary."""
 
+import logging
 import warnings
 from itertools import combinations
 
@@ -15,6 +16,10 @@ from ..common.types.dependency_types import PRECISION_IN_SOURCE, Tensor
 from ..common.types.source_types import Author, Precision, Source, SourceConfig
 from ..common.utils.test import _to_numpy
 from .model import Model
+
+# The 8–20 token fixtures needed at most three alternate rows per comparison
+# across the seed sweeps, including GPT-OSS bf16 seeds 379 and 5284.
+_MAX_ROUTE_SWAPS = 3
 
 
 def _plausible_routes(logits: torch.Tensor, k: int, margin: float) -> set[tuple[int, ...]]:
@@ -111,11 +116,16 @@ class MoELayerModel(Model):
             result[token] = candidates[actual_route]
             swapped.append(divmod(token, reference_tensor.shape[1]))
         if swapped:
-            warnings.warn(
+            message = (
                 f"{self.model_name} ({precision}) used alternate MoE routes for "
-                f"{len(swapped)}/{len(result)} tokens at (batch, token) indices {swapped}",
-                stacklevel=4,
+                f"{len(swapped)}/{len(result)} tokens at (batch, token) indices {swapped}"
             )
+            if len(swapped) > _MAX_ROUTE_SWAPS:
+                raise AssertionError(f"{message}, exceeding the limit of {_MAX_ROUTE_SWAPS}")
+            if len(swapped) == _MAX_ROUTE_SWAPS:
+                warnings.warn(message, stacklevel=4)
+            else:
+                logging.getLogger(__name__).info(message)
         return {name: result.view_as(reference_tensor)}
 
 
