@@ -33,7 +33,10 @@ struct ImageSegmenterCLI: AsyncParsableCommand {
 
     @Option(
         name: .long,
-        help: "Point prompt as 'x,y' in input-image pixel coordinates (repeatable). EfficientSAM only."
+        help: """
+            Point prompt as 'x,y' in upright image pixels as shown in a viewer, from the top left. \
+            Repeatable. EfficientSAM only.
+            """
     )
     var point: [String] = []
 
@@ -56,6 +59,7 @@ struct ImageSegmenterCLI: AsyncParsableCommand {
             [[{"x":N,"y":N,"label":"foreground"}, ...], ...] — outer array is queries, \
             inner array is points per query. Label is optional (defaults to foreground); \
             accepted values: foreground, background, box-top-left, box-bottom-right. \
+            Coordinates are in upright image pixels as shown in a viewer, from the top left. \
             EfficientSAM only.
             """
     )

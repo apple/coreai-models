@@ -6,7 +6,9 @@
 import ArgumentParser
 import CoreAILanguageModels
 import CoreAIShared
+import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
 
 @testable import llm_runner
@@ -79,6 +81,27 @@ struct LLMRunnerArgumentTests {
     func acceptsJSONSchemaWhereApplied(options: [String]) throws {
         let runner = try LLMRunner.parse(["--model", "bundle", "--json-schema", "{}"] + options)
         #expect(runner.jsonSchema == "{}")
+    }
+
+    @Test("--image-info uses the upright size of a portrait photo")
+    func imageInfoUsesUprightSize() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let context = try #require(
+            CGContext(
+                data: nil, width: 4032, height: 3024, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        let image = try #require(context.makeImage())
+        let destination = try #require(
+            CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        try #require(CGImageDestinationFinalize(destination))
+
+        let runner = try LLMRunner.parse(["--model", "bundle", "--image", url.path, "--image-info", "on"])
+        let visionConfig = VisionConfig(imageSize: 224, patchSize: 16, imageTokenCount: 196, imageTokenId: 1)
+        #expect(
+            runner.imagePromptText("Describe the photo.", imagePath: url.path, visionConfig: visionConfig)
+                == "Image: 3024x4032\nDescribe the photo.")
     }
 
     private static let base = LatentReasoningConfig(

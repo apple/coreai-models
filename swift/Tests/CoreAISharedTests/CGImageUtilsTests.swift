@@ -42,6 +42,84 @@ struct CGImageUtilsTests {
         }
     }
 
+    @Test("load: every loader turns a photo upright by its EXIF orientation", arguments: 1...8)
+    func loadAppliesOrientation(orientation: Int) throws {
+        // Upright, the picture is 4x2: a white top-left pixel, red on the left, blue on the right.
+        let (width, height) = (4, 2)
+        func upright(_ x: Int, _ y: Int) -> [UInt8] {
+            x == 0 && y == 0 ? [255, 255, 255, 255] : x < width / 2 ? [255, 0, 0, 255] : [0, 0, 255, 255]
+        }
+        // Where the pixel stored at (x, y) belongs in the upright picture.
+        func stored(_ x: Int, _ y: Int) -> [UInt8] {
+            switch orientation {
+            case 2: upright(width - 1 - x, y)
+            case 3: upright(width - 1 - x, height - 1 - y)
+            case 4: upright(x, height - 1 - y)
+            case 5: upright(y, x)
+            case 6: upright(width - 1 - y, x)
+            case 7: upright(width - 1 - y, height - 1 - x)
+            case 8: upright(y, height - 1 - x)
+            default: upright(x, y)
+            }
+        }
+        let (storedWidth, storedHeight) = orientation >= 5 ? (height, width) : (width, height)
+        let image = try makeImage(width: storedWidth, height: storedHeight, pixel: stored)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cgimageutils-orientation-\(UUID().uuidString).png")
+        let dest = try #require(
+            CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let expected = try CGImageUtils.toNormalizedPlanarRGB(
+            makeImage(width: width, height: height, pixel: upright))
+        let loaded = [
+            try CGImageUtils.load(from: url),
+            try CGImageUtils.load(data: Data(contentsOf: url)),
+            try ImagePreprocessor.loadCGImage(contentsOf: url),
+        ]
+        for image in loaded {
+            #expect(image.width == width)
+            #expect(image.height == height)
+            #expect(try CGImageUtils.toNormalizedPlanarRGB(image) == expected)
+        }
+
+        let preprocessor = ImagePreprocessor(
+            targetSize: CGSize(width: width, height: height),
+            mean: (0, 0, 0), std: (1, 1, 1), rescaleFactor: 1)
+        let fromFile = try preprocessor.preprocess(imageURL: url).0
+        let fromUpright = try preprocessor.preprocess(
+            cgImage: makeImage(width: width, height: height, pixel: upright)
+        ).0
+        #expect(fromFile == fromUpright)
+    }
+
+    @Test("load: turning a very large photo upright keeps its full size")
+    func loadKeepsFullSize() throws {
+        let image = try makeImage(width: 10001, height: 1) { _, _ in [255, 0, 0, 255] }
+        let data = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let loaded = try CGImageUtils.load(data: data as Data)
+        #expect(loaded.width == 1)
+        #expect(loaded.height == 10001)
+    }
+
+    private func makeImage(width: Int, height: Int, pixel: (Int, Int) -> [UInt8]) throws -> CGImage {
+        let bytes = (0..<height).flatMap { y in (0..<width).flatMap { x in pixel(x, y) } }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        return try #require(
+            CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    }
+
     // MARK: - toNormalizedPlanarRGB
 
     @Test("White image normalizes to 1.0")
