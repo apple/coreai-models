@@ -107,6 +107,32 @@ def test_route_parity(tmp_path, monkeypatch, recwarn, caplog):
     assert not recwarn
 
 
+def test_rounding_does_not_count_as_four_swaps(tmp_path):
+    # Mixtral seed 32 had identical expert IDs but different nearest replays.
+    layer = MixtralSparseMoeBlock(
+        tmp_path,
+        hidden_size=2,
+        intermediate_size=1,
+        num_local_experts=2,
+        top_k=1,
+        batch_size=1,
+        seq_len=4,
+    )
+    layer.reference_inputs(SourceConfig())["x"].fill_(1)
+    layer._moe_gate_weight.zero_()
+    layer._switch_gate_proj_weight.fill_(0.5)
+    layer._switch_up_proj_weight.fill_(0.5)
+    weights = torch.tensor([[1.0, 2.0], [1.0 + torch.finfo(torch.bfloat16).eps, 2.0]])
+    layer._switch_down_proj_weight.copy_(weights.unsqueeze(-1))
+    scale = torch.nn.functional.silu(torch.tensor(1.0, dtype=torch.bfloat16))
+    first, second = (weights.bfloat16() * scale).float()
+    desired = {"out": first.repeat(1, 4, 1)}
+    actual = {"sum": second.repeat(1, 4, 1)}
+    assert not torch.equal(first, second)
+    result = layer._comparison_reference(actual, desired, Precision.bf16, 0.2, 0.2)
+    assert torch.equal(result["out"], desired["out"])
+
+
 @pytest.mark.parametrize(
     "second,third,accept_bf16",
     [

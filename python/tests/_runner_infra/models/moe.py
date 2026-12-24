@@ -92,7 +92,8 @@ class MoELayerModel(Model):
         # Upstream rounding can move the cutoff further. Mixtral seed 216 swaps
         # at 4.94 bf16 epsilons, and seed 808 ties in bf16 despite a float32
         # gap of 10.00 bf16 epsilons (#662).
-        margin = 5 * torch.finfo(PRECISION_IN_SOURCE[Source.torch][precision]).eps
+        eps = torch.finfo(PRECISION_IN_SOURCE[Source.torch][precision]).eps
+        margin = 5 * eps
         actual_rows = actual_tensor.flatten(0, 1)
         result = reference_tensor.flatten(0, 1).clone()
         swapped = []
@@ -103,6 +104,11 @@ class MoELayerModel(Model):
             if precision != Precision.f32:
                 routes.update(_plausible_routes(logits[token], router.top_k, margin))
             if len(routes) == 1:
+                continue
+            # At Mixtral seed 32, four rows looked closer to other routes
+            # despite identical expert IDs. Keep the original reference for
+            # differences within one epsilon at the row's peak magnitude.
+            if (actual_rows[token] - result[token]).abs().max() <= eps * result[token].abs().max():
                 continue
             candidates = torch.stack(
                 [_replay_row(model, inputs, router, token, route) for route in sorted(routes)]
