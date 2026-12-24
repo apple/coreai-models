@@ -16,6 +16,8 @@ package, so environments that never opt in need not install it.
 
 from __future__ import annotations
 
+import os
+import re
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -146,6 +148,24 @@ def resolve_download_id(hf_model_id: str, backend: BackendName = "huggingface") 
     return hf_model_id
 
 
+# ``name`` or ``namespace/name``, the only forms a hub id takes.
+_HUB_ID = re.compile(r"\w[\w.-]*(/\w[\w.-]*)?")
+
+
+def _local_dir(hf_model_id_or_path: str) -> str | None:
+    """Return the local directory the argument names (``~`` expanded), or ``None`` for a hub id.
+
+    Raises:
+        FileNotFoundError: if it is not a directory and cannot be a hub id either.
+    """
+    path = os.path.expanduser(hf_model_id_or_path)
+    if os.path.isdir(path):
+        return path
+    if not _HUB_ID.fullmatch(path):
+        raise FileNotFoundError(f"{path!r} is neither a local directory nor a hub model id")
+    return None
+
+
 def resolve_local(
     hf_model_id_or_path: str,
     backend: BackendName = "huggingface",
@@ -153,14 +173,17 @@ def resolve_local(
 ) -> str:
     """Return an id or local path that ``from_pretrained`` can consume.
 
-    A pre-downloaded local directory is returned unchanged. HuggingFace
-    (default) returns the hub id unchanged — ``from_pretrained`` keeps its
-    own download path (the no-op guarantee). ModelScope resolves the
+    A pre-downloaded local directory is returned as is, with ``~`` expanded.
+    HuggingFace (default) returns the hub id unchanged — ``from_pretrained``
+    keeps its own download path (the no-op guarantee). ModelScope resolves the
     download id (translating the HuggingFace id via the registry override
     when needed), pre-downloads the snapshot, and returns the local path.
+
+    Raises:
+        FileNotFoundError: if the argument is a path, but not of a directory.
     """
-    if Path(hf_model_id_or_path).is_dir():
-        return hf_model_id_or_path
+    if (local_dir := _local_dir(hf_model_id_or_path)) is not None:
+        return local_dir
     if backend == "huggingface":
         return hf_model_id_or_path
     ms_id = resolve_download_id(hf_model_id_or_path, backend)
@@ -175,11 +198,14 @@ def resolve_checkpoint_dir(
 ) -> str:
     """Return the local directory that holds a checkpoint's files.
 
-    A local directory is returned unchanged, so it is read in place. Anything else is a
-    model id, which the backend downloads (see :func:`resolve_download_id`).
+    A local directory is returned as is, with ``~`` expanded, so it is read in place. A
+    model id is downloaded by the backend (see :func:`resolve_download_id`).
+
+    Raises:
+        FileNotFoundError: if the argument is a path, but not of a directory.
     """
-    if Path(hf_model_id_or_path).is_dir():
-        return hf_model_id_or_path
+    if (local_dir := _local_dir(hf_model_id_or_path)) is not None:
+        return local_dir
     download_id = resolve_download_id(hf_model_id_or_path, backend)
     return get_backend(backend).snapshot(download_id, allow_patterns=allow_patterns)
 

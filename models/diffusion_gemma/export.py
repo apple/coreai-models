@@ -30,6 +30,7 @@ import torch
 from coreai_models.export.macos import export_macos_model, export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.pipeline import ExportConfig
+from coreai_models.hub import resolve_checkpoint_dir, resolve_local
 from coreai_models.models.macos.diffusion_gemma import (
     load_diffusion_gemma_decoder,
     load_diffusion_gemma_encoder,
@@ -357,17 +358,15 @@ def _save_tokenizer(hf_model_id: str, dest: Path) -> None:
     try:
         from transformers import AutoTokenizer
 
-        tok = AutoTokenizer.from_pretrained(hf_model_id)
+        tok = AutoTokenizer.from_pretrained(resolve_local(hf_model_id))
         tok.save_pretrained(str(dest))
         logger.info("  tokenizer saved to %s", dest)
     except Exception as e:  # noqa: BLE001
         # Some checkpoints (list-valued eos_token_id) break AutoTokenizer.save;
         # fall back to copying the raw tokenizer files from the snapshot.
         logger.warning("  AutoTokenizer.save failed (%s); copying raw files", e)
-        from huggingface_hub import snapshot_download
-
         snap = Path(
-            snapshot_download(
+            resolve_checkpoint_dir(
                 hf_model_id,
                 allow_patterns=[
                     "tokenizer.json",

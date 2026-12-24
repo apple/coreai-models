@@ -199,6 +199,50 @@ def test_resolve_checkpoint_dir(
 
 
 # ---------------------------------------------------------------------------
+# Path or hub id: resolve_local and resolve_checkpoint_dir tell them apart alike
+# ---------------------------------------------------------------------------
+
+RESOLVERS = ["resolve_local", "resolve_checkpoint_dir"]
+
+
+@pytest.mark.parametrize("resolver", RESOLVERS)
+def test_home_relative_dir_is_expanded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, resolver: str
+) -> None:
+    """``~/checkpoint`` is the directory in the user's home, not a hub id."""
+    from coreai_models import hub
+
+    (tmp_path / "checkpoint").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    resolved = getattr(hub, resolver)("~/checkpoint", allow_patterns=["*.json"])
+
+    assert resolved == str(tmp_path / "checkpoint")
+
+
+@pytest.mark.parametrize("resolver", RESOLVERS)
+@pytest.mark.parametrize(
+    "path",
+    ["/data/missing", "./missing", "../missing", "~/missing", "models/org/missing", "missing/"],
+)
+def test_missing_dir_is_reported_as_a_path(resolver: str, path: str) -> None:
+    """A path that cannot be a hub id fails as a missing directory, before any hub call."""
+    from coreai_models import hub
+
+    with pytest.raises(FileNotFoundError, match="missing"):
+        getattr(hub, resolver)(path, allow_patterns=["*.json"])
+
+
+def test_hub_ids_are_not_taken_for_paths() -> None:
+    """Every id in the catalogue, and an id with no namespace, still goes to the hub."""
+    from coreai_models import hub
+    from coreai_models.model_registry import all_presets
+
+    for hub_id in ["gpt2", *(preset.hf_id for preset in all_presets())]:
+        assert hub.resolve_local(hub_id) == hub_id
+
+
+# ---------------------------------------------------------------------------
 # Model-class override forwarding (drafter regression)
 # ---------------------------------------------------------------------------
 
