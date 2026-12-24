@@ -497,4 +497,46 @@ struct SchedulerSessionSequenceTests {
         #expect(tokens == [10, 20])
         #expect(sequence.stopReason == (finished ?? .maxTokens))
     }
+
+    @Test("A sink error records .error as the stop reason")
+    func sinkErrorRecordsStopReason() async {
+        struct Boom: Error {}
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: BatchSinkEvent.self)
+        continuation.yield(.token(10, logits: nil))
+        continuation.finish(throwing: Boom())
+
+        let sequence = SchedulerSession.GenerationSequence(
+            events: stream, cancellation: RequestCancellation())
+        await #expect(throws: Boom.self) {
+            for try await _ in sequence {}
+        }
+        #expect(sequence.stopReason == .error)
+    }
+
+    @Test("Cancelling iteration records .cancelled as the stop reason")
+    func cancellationRecordsStopReason() async {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: BatchSinkEvent.self)
+        let sequence = SchedulerSession.GenerationSequence(
+            events: stream, cancellation: RequestCancellation())
+
+        let consumer = Task {
+            do {
+                for try await _ in sequence {}
+                return "finished"
+            } catch is CancellationError {
+                return "cancelled"
+            } catch {
+                return "error"
+            }
+        }
+        consumer.cancel()
+        let outcome = await consumer.value
+        continuation.finish()
+
+        // AsyncThrowingStream ends iteration with nil on task cancellation
+        // rather than throwing, so the loop looks finished; the stop reason
+        // is what records the cancellation.
+        #expect(outcome == "finished")
+        #expect(sequence.stopReason == .cancelled)
+    }
 }
