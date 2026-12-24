@@ -73,7 +73,7 @@ package final class GenerationSessionState: IdempotentSession {
     package let cursor = SessionCursor()
     package let store: NDArraySessionStore
 
-    // Forwarders, so BatchScheduler, SchedulerKV, BatchScheduler+Scorer and the engine compile unchanged.
+    // Forwarders, so CoreAISequentialEngine compiles unchanged.
     var kvCache: any SyncStateHandler { store.kvCache }
     var additionalStates: FixedNDArrayState? { store.additionalStates }
     var hasNonTruncatableStates: Bool { store.hasNonTruncatableStates }
