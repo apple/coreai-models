@@ -10,7 +10,7 @@ from typing import Any
 import safetensors
 import torch
 
-from coreai_models.hub import BackendName, get_backend, resolve_download_id
+from coreai_models.hub import BackendName, resolve_checkpoint_dir
 
 
 def load_named_tensors_from_weight_files(
@@ -19,6 +19,7 @@ def load_named_tensors_from_weight_files(
 ) -> dict[str, torch.Tensor]:
     """Download the model through the selected hub backend, then load all named tensors.
 
+    ``huggingface_model_id`` may also be a local checkpoint directory, read in place.
     The hub manages local cache, so will not re-download if already cached.
     With the default backend this keeps the original
     ``huggingface_hub.snapshot_download`` call (via ``HuggingFaceBackend``).
@@ -34,11 +35,7 @@ def load_named_tensors_from_weight_files(
         "*.jsonl",
         "*.jinja",
     ]
-    download_id = resolve_download_id(huggingface_model_id, backend)
-    path_str = get_backend(backend).snapshot(
-        download_id,
-        allow_patterns=allow_patterns,
-    )
+    path_str = resolve_checkpoint_dir(huggingface_model_id, backend, allow_patterns=allow_patterns)
     model_path = Path(path_str)
     weight_files = glob.glob(str(model_path / "model*.safetensors"))
     state_dict: dict[str, torch.Tensor] = {}

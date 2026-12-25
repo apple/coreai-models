@@ -34,7 +34,7 @@ from coreai_models._constants import (
     SLIDING_KEY_CACHE_NAME,
     SLIDING_VALUE_CACHE_NAME,
 )
-from coreai_models.hub import BackendName, get_backend, resolve_download_id
+from coreai_models.hub import BackendName, resolve_checkpoint_dir
 from coreai_models.models.base import (
     BaseForCausalLM,
     TraceSpec,
@@ -266,19 +266,18 @@ class MuseGlimmerDrafterForCausalLM(BaseForCausalLM):
         Args:
             huggingface_model_id_or_path: Drafter checkpoint id or local path
                 (e.g. ``meta-models/Muse-Glimmer-30B-assistant``).
-            target_model_id: Full target model id to borrow embeddings from.
+            target_model_id: Full target model id or local path to borrow embeddings from.
             backend: Model download backend (see ``coreai_models.hub``).
             Other args: see :meth:`BaseForCausalLM.from_hf`.
         """
         from safetensors import safe_open
 
-        # ---- 1. Download both checkpoints (safetensors + config only) --------
+        # ---- 1. Resolve both checkpoints (safetensors + config only) ---------
         allow = ["*.safetensors", "*.safetensors.index.json", "config.json"]
-        download = get_backend(backend).snapshot
-        drafter_id = resolve_download_id(huggingface_model_id_or_path, backend)
-        target_id = resolve_download_id(target_model_id, backend)
-        drafter_dir = download(drafter_id, allow_patterns=allow)
-        target_dir = download(target_id, allow_patterns=allow)
+        drafter_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path, backend, allow_patterns=allow
+        )
+        target_dir = resolve_checkpoint_dir(target_model_id, backend, allow_patterns=allow)
 
         # ---- 2. Build drafter config, inject vocab_size from target ----------
         with open(os.path.join(drafter_dir, "config.json")) as f:

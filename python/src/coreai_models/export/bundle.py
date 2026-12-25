@@ -28,8 +28,7 @@ from coreai_models.export.chat_template import make_chat_template_swift_safe
 from coreai_models.hub import (
     SNAPSHOT_PATTERNS,
     BackendName,
-    get_backend,
-    resolve_download_id,
+    resolve_checkpoint_dir,
     resolve_local,
 )
 
@@ -171,14 +170,8 @@ def write_tokenizer(
         # Load the subfolder by path: `from_pretrained(..., subfolder=)` also looks for a
         # config.json inside it, which a tokenizer-only folder does not have.
         logger.info(f"Saving tokenizer from {hf_model_id}/{subfolder}...")
-        root = Path(hf_model_id)
-        if not root.is_dir():
-            root = Path(
-                get_backend(backend).snapshot(
-                    resolve_download_id(hf_model_id, backend), allow_patterns=[f"{subfolder}/*"]
-                )
-            )
-        source = str(root / subfolder)
+        root = resolve_checkpoint_dir(hf_model_id, backend, allow_patterns=[f"{subfolder}/*"])
+        source = str(Path(root) / subfolder)
     tokenizer = AutoTokenizer.from_pretrained(source)
     make_chat_template_swift_safe(tokenizer)
     tokenizer.save_pretrained(str(dest))

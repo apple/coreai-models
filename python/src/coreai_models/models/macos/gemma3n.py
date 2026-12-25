@@ -506,11 +506,12 @@ class Gemma3nForCausalLM(BaseForCausalLM):
 
         from safetensors import safe_open
 
-        from coreai_models.hub import get_backend, resolve_download_id
+        from coreai_models.hub import resolve_checkpoint_dir
         from coreai_models.models.base import load_tensors_for_keys, resolve_safetensors_files
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 

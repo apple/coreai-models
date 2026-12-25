@@ -13,11 +13,13 @@ pytest rerun-failures socket plugin).
 """
 
 import json
+import os
 import tempfile
 from pathlib import Path
 from unittest import mock
 
 import torch
+from safetensors.torch import save_file
 
 import coreai_models.models.macos.diffusion_gemma as dgm
 from coreai_models.models.macos.diffusion_gemma import (
@@ -426,6 +428,14 @@ def test_config_from_pretrained_mocked() -> None:
     assert cfg.text_config.hidden_size == 64
 
 
+def test_config_from_pretrained_expands_home() -> None:
+    config = {"model_type": "diffusion_gemma", "text_config": {"hidden_size": 64}}
+    with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}):
+        Path(home, "config.json").write_text(json.dumps(config))
+        cfg = DiffusionGemmaConfig.from_pretrained("~/")
+    assert cfg.text_config.hidden_size == 64
+
+
 def test_generation_config_from_pretrained_success_and_fallback() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         gcp = Path(tmp, "generation_config.json")
@@ -441,6 +451,25 @@ def test_generation_config_from_pretrained_success_and_fallback() -> None:
     with mock.patch("huggingface_hub.hf_hub_download", side_effect=OSError("nope")):
         gc2 = DiffusionGemmaGenerationConfig.from_pretrained("some/model")
     assert gc2.max_denoising_steps == 48
+
+
+def test_generation_config_from_local_directory() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        # A folder without the file -> defaults, as for a hub repo without it.
+        assert DiffusionGemmaGenerationConfig.from_pretrained(tmp).max_denoising_steps == 48
+        Path(tmp, "generation_config.json").write_text(json.dumps({"max_denoising_steps": 12}))
+        assert DiffusionGemmaGenerationConfig.from_pretrained(tmp).max_denoising_steps == 12
+
+
+def test_load_state_dict_from_local_directory() -> None:
+    weight = torch.randn(8)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        mock.patch("huggingface_hub.snapshot_download", side_effect=AssertionError("hub call")),
+    ):
+        save_file({"model.decoder.norm.weight": weight}, Path(tmp, "model.safetensors"))
+        sd = dgm._load_state_dict_from_hub(tmp, torch.float32, num_layers=None)
+    assert torch.equal(sd["model.decoder.norm.weight"], weight)
 
 
 def test_load_state_dict_from_hub_mocked() -> None:
