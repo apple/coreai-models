@@ -1137,7 +1137,8 @@ func tokenizeMessages(
     }
 
     // `reasoning_effort` reaches the template only as context (`enable_thinking`, `reasoning_effort`),
-    // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent.
+    // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent apart from
+    // `toolHistory`'s rewrite of past calls and results.
     var templateMessages: [[String: any Sendable]] = []
     // The raw (name, arguments) of each past call, by the index of its assistant message, for `toolHistory`.
     var pastCalls: [Int: [(name: String, arguments: String)]] = [:]

@@ -426,6 +426,40 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
+    @Test("Mixed-case roles and a developer message keep the past call in markers")
+    func mixedCaseRolesKeepPastCallInMarkers() async throws {
+        let mixedCase = #"""
+            {"model": "m",
+             "messages": [
+               {"role": "developer", "content": "Be terse."},
+               {"role": "user", "content": "What's the weather in Paris?"},
+               {"role": "Assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+               {"role": "Tool", "tool_call_id": "c1", "content": "18C, sunny"}]}
+            """#
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(mixedCase.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: Self.dropsCalls,
+            additionalSpecialTokens: [
+                "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        let toolHistory = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: detection)
+
+        let prompt = tokenizer.decode(
+            tokens: try tokenizeMessages(
+                request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection,
+                toolHistory: toolHistory))
+        #expect(
+            prompt == """
+                <|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n\
+                <|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>\
+                <|im_end|>\n<|im_start|>user\n<tool_response>\n18C, sunny\n</tool_response><|im_end|>\n
+                """)
+    }
+
     @Test("The template mode gives the same tokens as a request without the parameter")
     func templateModeIsUnchanged() async throws {
         let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(Self.weatherHistory.utf8))

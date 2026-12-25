@@ -12,7 +12,7 @@ public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
     /// `markers+response` when the template drops `tool_calls` and the vocabulary has the one-token
     /// `<tool_response>` pair; `template` (unchanged prompts) for every other model.
     case auto
-    /// Pass `tool_calls` and role `tool` to the template unchanged (the behavior before this change).
+    /// Pass `tool_calls` and role `tool` to the template unchanged (the template's own rendering).
     case template
     /// Write each past call into the assistant content between the model's tool-call markers.
     case markers

@@ -256,6 +256,8 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         return .prompt(prompt)
     }
 
+    // AGENT NOTE: this path renders no tool-history rewrite. To add one, use messagesAndPastCalls(from:)
+    // and offset the second slice's indices by the first slice's count + 1 (the image turn).
     /// The chat-template messages for `entries`, built as the text model builds them, with
     /// `imagePrefix` in front of the text of the prompt that carries the image. That prompt has a
     /// turn even when it has no text.
