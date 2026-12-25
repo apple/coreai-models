@@ -21,7 +21,7 @@ from ..common.types.export_types import (
     ExportConfig,
 )
 from ..common.types.run_types import RunConfig
-from ..common.types.source_types import SourceConfig
+from ..common.types.source_types import Precision, SourceConfig
 from ..common.utils.test import assert_allclose, validate_snr_and_psnr
 from ..export.service import ExportService
 from ..run.service import RunService
@@ -146,6 +146,17 @@ class Model(ABC):
         outputs = self.forward(reference_inputs, run_config=run_config)
         return reference_inputs, outputs
 
+    def _comparison_reference(
+        self,
+        actual: dict[str, Tensor],
+        desired: dict[str, Tensor],
+        precision: Precision,
+        rtol: float,
+        atol: float,
+    ) -> dict[str, Tensor]:
+        """Select the reference used by both elementwise and signal checks."""
+        return desired
+
     def validate(
         self: Self,
         run_config: RunConfig = RunConfig(),  # noqa: B008
@@ -170,6 +181,10 @@ class Model(ABC):
 
         _, outputs = self.generate_reference_io(run_config=run_config)
         _, reference_outputs = self.generate_reference_io(run_config=reference_run_config)
+        if run_config.precision == reference_run_config.precision:
+            reference_outputs = self._comparison_reference(
+                outputs, reference_outputs, run_config.precision, rtol, atol
+            )
         assert_allclose(
             actual=outputs,
             desired=reference_outputs,

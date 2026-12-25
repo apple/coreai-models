@@ -46,8 +46,12 @@ if _HAS_MLX:
     from mlx_lm.models.gpt_oss import AttentionBlock as MLXAttention
     from mlx_lm.models.gpt_oss import MLPBlock as MLXMoeMlp
     from mlx_lm.models.gpt_oss import ModelArgs as MLXGptOssModelArgs
-    from mlx_lm.models.gpt_oss import SwiGLU as MLXGptOssSwiGLU
     from mlx_lm.models.gpt_oss import TransformerBlock as MLXTransformer
+
+    try:
+        from mlx_lm.models.activations import SwigluOAI as MLXGptOssSwiGLU
+    except ImportError:  # Older mlx-lm kept the activation in the GPT-OSS module.
+        from mlx_lm.models.gpt_oss import SwiGLU as MLXGptOssSwiGLU
 from transformers.models.gpt_oss.modeling_gpt_oss import (
     GptOssAttention as HFGptOssAttention,
 )
@@ -76,7 +80,8 @@ from coreai_models.models.macos.gpt_oss import (
     TransformerBlock as CoreaiTorchTransformer,
 )
 from tests._runner_infra.models.model import Model
-from tests._runner_infra.testing_utils import ForCausalLMTestBase
+from tests._runner_infra.models.moe import MoELayerModel
+from tests._runner_infra.testing_utils import ForCausalLMTestBase, randn_linear_weight
 
 
 def _make_gpt_oss_config(
@@ -252,6 +257,12 @@ class _HFGptOssDecoderLayer(torch.nn.Module):
 # ---------------------------------------------------------------------------
 
 if _HAS_MLX:
+
+    def _load_mlx_rope(attn: "MLXAttention", config: GptOssConfig) -> None:
+        # mlx-lm rounds the YaRN correction range even for truncate=False.
+        # Supply the same frequencies as HF while keeping MLX's RoPE operator.
+        inv_freq = GptOssRotaryEmbedding(config).inv_freq
+        attn.rope._freqs = mx.array(inv_freq.reciprocal().numpy())
 
     class _MlxGptOssSwiGLU(mlx_nn.Module):
         """Wraps MLX SwiGLU to accept (up, gate) matching coreai-torch signature."""
@@ -443,13 +454,13 @@ class GptOssAttentionModel(Model):
         head_dim = config.head_dim
 
         # Pre-generate shared weights (separate q/k/v, with biases)
-        self._q_proj_weight = torch.randn(num_heads * head_dim, hidden_size)
+        self._q_proj_weight = randn_linear_weight(num_heads * head_dim, hidden_size)
         self._q_proj_bias = torch.randn(num_heads * head_dim)
-        self._k_proj_weight = torch.randn(num_kv_heads * head_dim, hidden_size)
+        self._k_proj_weight = randn_linear_weight(num_kv_heads * head_dim, hidden_size)
         self._k_proj_bias = torch.randn(num_kv_heads * head_dim)
-        self._v_proj_weight = torch.randn(num_kv_heads * head_dim, hidden_size)
+        self._v_proj_weight = randn_linear_weight(num_kv_heads * head_dim, hidden_size)
         self._v_proj_bias = torch.randn(num_kv_heads * head_dim)
-        self._o_proj_weight = torch.randn(hidden_size, num_heads * head_dim)
+        self._o_proj_weight = randn_linear_weight(hidden_size, num_heads * head_dim)
         self._o_proj_bias = torch.randn(hidden_size)
 
         # Pre-generate sinks
@@ -483,6 +494,7 @@ class GptOssAttentionModel(Model):
         """Load pre-generated weights into MLX AttentionBlock."""
         inner = mlx_attn.inner
         dtype = inner.q_proj.weight.dtype
+        _load_mlx_rope(inner, self._config)
 
         inner.q_proj.weight = mx.array(self._q_proj_weight.numpy()).astype(dtype)
         inner.q_proj.bias = mx.array(self._q_proj_bias.numpy()).astype(dtype)
@@ -568,10 +580,11 @@ class GptOssAttentionModel(Model):
         return named_inputs
 
 
-class GptOssMoeMlpModel(Model):
+class GptOssMoeMlpModel(MoELayerModel):
     """MoE MLP with router bias and expert biases."""
 
     _model_name = "GptOssMoeMlp"
+    _hf_router_path = "inner.router"
 
     def __init__(
         self: Self,
@@ -590,14 +603,20 @@ class GptOssMoeMlpModel(Model):
         num_experts = config.num_local_experts
 
         # Pre-generate router weights + bias
-        self._router_weight = torch.randn(num_experts, hidden_size)
+        self._router_weight = randn_linear_weight(num_experts, hidden_size)
         self._router_bias = torch.randn(num_experts)
 
         # Pre-generate expert weights + biases
         # coreai-torch SwitchGLU uses shape (1, num_experts, out, in)
-        self._experts_gate_proj_weight = torch.randn(1, num_experts, intermediate_size, hidden_size)
-        self._experts_up_proj_weight = torch.randn(1, num_experts, intermediate_size, hidden_size)
-        self._experts_down_proj_weight = torch.randn(1, num_experts, hidden_size, intermediate_size)
+        self._experts_gate_proj_weight = randn_linear_weight(
+            1, num_experts, intermediate_size, hidden_size
+        )
+        self._experts_up_proj_weight = randn_linear_weight(
+            1, num_experts, intermediate_size, hidden_size
+        )
+        self._experts_down_proj_weight = randn_linear_weight(
+            1, num_experts, hidden_size, intermediate_size
+        )
         self._experts_gate_proj_bias = torch.randn(1, num_experts, intermediate_size)
         self._experts_up_proj_bias = torch.randn(1, num_experts, intermediate_size)
         self._experts_down_proj_bias = torch.randn(1, num_experts, hidden_size)
@@ -740,10 +759,11 @@ class GptOssMoeMlpModel(Model):
                     raise NotImplementedError(msg)
 
 
-class GptOssTransformerModel(Model):
+class GptOssTransformerModel(MoELayerModel):
     """Transformer block — attention + MoE MLP + layernorms."""
 
     _model_name = "GptOssTransformer"
+    _hf_router_path = "inner.mlp.router"
 
     def __init__(
         self: Self,
@@ -767,22 +787,28 @@ class GptOssTransformerModel(Model):
         num_experts = config.num_local_experts
 
         # -- Attention weights + biases --
-        self._q_proj_weight = torch.randn(num_heads * head_dim, hidden_size)
+        self._q_proj_weight = randn_linear_weight(num_heads * head_dim, hidden_size)
         self._q_proj_bias = torch.randn(num_heads * head_dim)
-        self._k_proj_weight = torch.randn(num_kv_heads * head_dim, hidden_size)
+        self._k_proj_weight = randn_linear_weight(num_kv_heads * head_dim, hidden_size)
         self._k_proj_bias = torch.randn(num_kv_heads * head_dim)
-        self._v_proj_weight = torch.randn(num_kv_heads * head_dim, hidden_size)
+        self._v_proj_weight = randn_linear_weight(num_kv_heads * head_dim, hidden_size)
         self._v_proj_bias = torch.randn(num_kv_heads * head_dim)
-        self._o_proj_weight = torch.randn(hidden_size, num_heads * head_dim)
+        self._o_proj_weight = randn_linear_weight(hidden_size, num_heads * head_dim)
         self._o_proj_bias = torch.randn(hidden_size)
         self._sinks = torch.randn(num_heads)
 
         # -- MoE MLP weights + biases --
-        self._router_weight = torch.randn(num_experts, hidden_size)
+        self._router_weight = randn_linear_weight(num_experts, hidden_size)
         self._router_bias = torch.randn(num_experts)
-        self._experts_gate_proj_weight = torch.randn(1, num_experts, intermediate_size, hidden_size)
-        self._experts_up_proj_weight = torch.randn(1, num_experts, intermediate_size, hidden_size)
-        self._experts_down_proj_weight = torch.randn(1, num_experts, hidden_size, intermediate_size)
+        self._experts_gate_proj_weight = randn_linear_weight(
+            1, num_experts, intermediate_size, hidden_size
+        )
+        self._experts_up_proj_weight = randn_linear_weight(
+            1, num_experts, intermediate_size, hidden_size
+        )
+        self._experts_down_proj_weight = randn_linear_weight(
+            1, num_experts, hidden_size, intermediate_size
+        )
         self._experts_gate_proj_bias = torch.randn(1, num_experts, intermediate_size)
         self._experts_up_proj_bias = torch.randn(1, num_experts, intermediate_size)
         self._experts_down_proj_bias = torch.randn(1, num_experts, hidden_size)
@@ -871,6 +897,7 @@ class GptOssTransformerModel(Model):
         inner = mlx_block.inner
         attn = inner.self_attn
         dtype = attn.q_proj.weight.dtype
+        _load_mlx_rope(attn, self._config)
 
         attn.q_proj.weight = mx.array(self._q_proj_weight.numpy()).astype(dtype)
         attn.q_proj.bias = mx.array(self._q_proj_bias.numpy()).astype(dtype)
@@ -997,6 +1024,18 @@ class TestGptOssLayers:
         precision: Precision,
     ) -> None:
         """Verify coreai-torch GPT-OSS layers match HF, MLX, and Core AI export."""
+        TestGptOssLayers._check_layer(model_class, precision)
+
+    @staticmethod
+    @pytest.mark.parametrize("seed", [1290, 4216])
+    def test_bf16_transformer_rounding(seed: int) -> None:
+        """Reproduce near-zero residuals on rows where the experts agree."""
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            TestGptOssLayers._check_layer(GptOssTransformerModel, Precision.bf16)
+
+    @staticmethod
+    def _check_layer(model_class: type[Model], precision: Precision) -> None:
         oss_torch_config = RunConfig(
             author=cast("Author", Author.oss),
             source=cast("Source", Source.torch),
@@ -1029,13 +1068,13 @@ class TestGptOssLayers:
             backend=cast("Backend", Backend.coreai),
         )
 
-        # Due to we cannot use hf impl for sdpa sink reason
-        # we need relaxed tolerance
-        rtol = {Precision.f32: 1e-2, Precision.f16: 3e-1, Precision.bf16: 1e1}[precision]
-        atol = {Precision.f32: 1e-2, Precision.f16: 3e-1, Precision.bf16: 1e1}[precision]
-
-        if model_class == GptOssTransformerModel and precision == Precision.f16:
-            pytest.xfail("Unstable config")
+        # HF eager block comparisons at seeds 100–399 peaked at 1.7e-6, 0.00943
+        # and 0.0771 for |error| / (1 + |reference|) in f32, f16 and bf16.
+        rtol = atol = {Precision.f32: 1e-5, Precision.f16: 0.02, Precision.bf16: 0.1}[precision]
+        if model_class is GptOssTransformerModel and precision == Precision.bf16:
+            # At rtol=0.1, seeds 1290 and 4216 needed atol=0.1016 and 0.1012
+            # on unchanged routes. Allow headroom only for this block.
+            atol = 0.15
 
         with tempfile.TemporaryDirectory() as temp_directory:
             model = model_class(Path(temp_directory))
