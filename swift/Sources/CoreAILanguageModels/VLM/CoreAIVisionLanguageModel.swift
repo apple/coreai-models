@@ -78,6 +78,11 @@ public struct CoreAIVisionLanguageModel: LanguageModel {
             additionalStopTokenIds: additionalStopTokenIds
         )
     }
+
+    /// A model that runs on an executor configuration built elsewhere.
+    init(executorConfiguration: CoreAIVLMExecutor.Configuration) {
+        self.executorConfiguration = executorConfiguration
+    }
 }
 
 // MARK: - CoreAIVLMExecutor
@@ -156,6 +161,8 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
             imageTokenId: visionConfig.imageTokenId,
             tokenizer: tokenizer
         )
+        try CoreAILanguageModel.CoreAIExecutor.checkContextFits(
+            promptTokenCount: promptTokens.count, maxContextLength: engine.config.maxContextLength)
 
         let maxTokens = request.generationOptions.maximumResponseTokens ?? 512
         let samplingConfiguration = try SamplingConfiguration.resolving(
