@@ -161,6 +161,22 @@ struct ToolCallDialectTests {
         #expect(call?.args == #"{"big":"1.5e400","ratio":1.5}"#)
     }
 
+    @Test("XML function params that are not JSON number literals stay strings")
+    func xmlFunctionParamNonJSONNumbersStayStrings() {
+        let input =
+            "<tool_call><function=lookup>"
+            + "<parameter=zip>02134</parameter>"
+            + "<parameter=offset>+5</parameter>"
+            + "<parameter=half>.5</parameter>"
+            + "<parameter=whole>5.</parameter>"
+            + "<parameter=count>-3</parameter>"
+            + "<parameter=ratio>0.25</parameter>"
+            + "</function></tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
+        #expect(
+            call?.args == #"{"count":-3,"half":".5","offset":"+5","ratio":0.25,"whole":"5.","zip":"02134"}"#)
+    }
+
     // JSON-first routing: a JSON call whose argument text contains `<function=` must parse as
     // JSON, not be misrouted to the XML fallback.
     @Test("JSON call with <function= in arg text parses as JSON (not misrouted)")
