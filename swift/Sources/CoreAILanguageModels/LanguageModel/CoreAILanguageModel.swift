@@ -792,7 +792,11 @@ public struct CoreAILanguageModel: LanguageModel {
                     let calls = toolCalls.map {
                         ToolCallEntry(id: $0.id, name: $0.toolName, arguments: $0.arguments.jsonString)
                     }
-                    pastCalls[messages.count] = calls.map { ($0.name, $0.arguments) }
+                    // The same canonical text the `tool_calls` entry uses, so a transcript renders the same
+                    // `<tool_call>` text every turn and its prefix can be reused.
+                    pastCalls[messages.count] = calls.map {
+                        ($0.name, TemplateValues.canonicalJSON($0.arguments) ?? $0.arguments)
+                    }
                     messages.append([
                         "role": "assistant",
                         "content": "" as any Sendable,
