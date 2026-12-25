@@ -25,6 +25,9 @@ public struct ToolCallParser: Sendable {
     private let format: Format
     private var buffer: String = ""
     private var isInsideToolCall: Bool = false
+    /// Inside a `<function=…>` call written without its opening `<tool_call>` (Qwen3-Coder), held until
+    /// `</tool_call>` shows whether it is a call.
+    private var isInsideBareFunction: Bool = false
     /// Blocks emitted as `.text` because they held no call the format reads or the stream ended inside them.
     public private(set) var unparsedBlockCount = 0
     /// Calls dropped from a block that did yield calls, such as a JSON array element with no `name` or an
@@ -61,12 +64,64 @@ public struct ToolCallParser: Sendable {
 
     private mutating func drain(isFinal: Bool) -> [Event] {
         var events: [Event] = []
-        while let range = buffer.range(of: isInsideToolCall ? closeMarker : openMarker) {
+        while true {
+            if isInsideBareFunction {
+                guard endBareFunction(events: &events) else { break }
+                continue
+            }
+            if !isInsideToolCall, let bare = bareFunctionStart() {
+                let before = String(buffer[..<bare])
+                if !before.isEmpty { events.append(.text(before)) }
+                buffer = String(buffer[bare...])
+                isInsideBareFunction = true
+                continue
+            }
+            guard let range = buffer.range(of: isInsideToolCall ? closeMarker : openMarker) else { break }
             processMarker(at: range, events: &events)
             isInsideToolCall.toggle()
         }
         processRemainder(of: &events, isFinal: isFinal)
         return events
+    }
+
+    // MARK: - Qwen3-Coder call without its opening marker
+
+    private static let bareFunctionOpen = "<function="
+
+    /// Qwen3-Coder sometimes writes `<function=NAME>…</function></tool_call>`, leaving out `<tool_call>`.
+    /// Only the formats that read `<function=…>` bodies between Qwen's markers look for it.
+    private var readsBareFunctions: Bool {
+        (format == .json || format == .xmlFunction) && openMarker == "<tool_call>" && closeMarker == "</tool_call>"
+    }
+
+    /// Where a `<function=` that comes before any open marker starts in `buffer`.
+    private func bareFunctionStart() -> String.Index? {
+        guard readsBareFunctions, let bare = buffer.range(of: Self.bareFunctionOpen) else { return nil }
+        if let open = buffer.range(of: openMarker), open.lowerBound < bare.lowerBound { return nil }
+        return bare.lowerBound
+    }
+
+    /// Ends the bare `<function=…>` text at the start of `buffer` once a close or open marker follows it.
+    /// It is a call only when it ends in `</function>` and the close marker comes next; anything else is
+    /// text as written. Returns false while neither marker has arrived.
+    private mutating func endBareFunction(events: inout [Event]) -> Bool {
+        let close = buffer.range(of: closeMarker)
+        let open = buffer.range(of: openMarker)
+        if let close, open.map({ close.lowerBound < $0.lowerBound }) ?? true {
+            let body = String(buffer[..<close.lowerBound])
+            let calls =
+                body.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</function>")
+                ? readCalls(from: body) : []
+            events.append(contentsOf: calls.isEmpty ? [.text(body + closeMarker)] : calls)
+            buffer = String(buffer[close.upperBound...])
+        } else if let open {
+            events.append(.text(String(buffer[..<open.lowerBound])))
+            buffer = String(buffer[open.lowerBound...])
+        } else {
+            return false
+        }
+        isInsideBareFunction = false
+        return true
     }
 
     private mutating func processMarker(at range: Range<String.Index>, events: inout [Event]) {
@@ -80,13 +135,21 @@ public struct ToolCallParser: Sendable {
     }
 
     private mutating func processRemainder(of events: inout [Event], isFinal: Bool) {
-        if isInsideToolCall {
+        if isInsideBareFunction {
+            guard isFinal else { return }
+            events.append(.text(buffer))
+            buffer = ""
+            isInsideBareFunction = false
+        } else if isInsideToolCall {
             guard isFinal else { return }
             // A newline-closed block ends at the end of the reply, so it is whole; any other is cut off.
             events.append(contentsOf: blockEvents(buffer, close: closeMarker == "\n" ? "" : nil))
             buffer = ""
         } else {
-            let safe = isFinal ? buffer.endIndex : lastSafeIndex(in: buffer, forTag: openMarker)
+            var safe = isFinal ? buffer.endIndex : lastSafeIndex(in: buffer, forTag: openMarker)
+            if !isFinal, readsBareFunctions {
+                safe = min(safe, lastSafeIndex(in: buffer, forTag: Self.bareFunctionOpen))
+            }
             if safe > buffer.startIndex {
                 let toEmit = String(buffer[buffer.startIndex..<safe])
                 if !toEmit.isEmpty { events.append(.text(toEmit)) }
