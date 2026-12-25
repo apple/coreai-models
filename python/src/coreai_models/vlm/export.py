@@ -17,6 +17,7 @@ Exports a vision-language model to Core AI format as a multi-asset bundle
 Usage:
     uv run coreai.vlm.export qwen3-vl [--max-context-length 4096] [--num-layers N]
     uv run coreai.vlm.export muse-glimmer-vl [--max-context-length 4096]
+    uv run coreai.vlm.export muse-glimmer-1.5-vl [--max-context-length 4096]
     uv run coreai.vlm.export --list-models
 """
 
@@ -24,7 +25,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import re
 import shutil
 from collections.abc import Callable
@@ -38,10 +38,12 @@ from safetensors import safe_open
 from transformers import AutoConfig
 
 from coreai_models._constants import DEFAULT_INCLUDE_DEBUG_INFO
+from coreai_models._hf import refuse_import_only_checkpoint
 from coreai_models.export.bundle import write_tokenizer
 from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.paths import default_export_dir
+from coreai_models.models.base import resolve_safetensors_files
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
 from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
 from coreai_models.models.macos.qwen3_vl import Qwen3VLForCausalLMEmbeddings
@@ -73,6 +75,8 @@ class VLMSpec:
     rescale_factor: float
     image_strategy: str = "stretch"
     include_image_info: bool = False
+    # Picks the decoder, embedding and vision-encoder classes: "qwen3_vl" or "muse_glimmer".
+    family: str = "qwen3_vl"
 
     @property
     def num_visual_tokens(self) -> int:
@@ -155,6 +159,22 @@ SUPPORTED_MODELS: dict[str, VLMSpec | CustomVLMRecipe] = {
         image_mean=(0.48145466, 0.4578275, 0.40821073),  # CLIP normalization
         image_std=(0.26862954, 0.26130258, 0.27577711),
         rescale_factor=1.0,
+        family="muse_glimmer",
+    ),
+    "muse-glimmer-1.5-vl": VLMSpec(
+        short_name="muse-glimmer-1.5-vl",
+        hf_model_id="meta-models/Muse-Glimmer-1.5-30B",
+        output_name="muse_glimmer_1_5_30b_vlm",
+        image_token_id=200092,
+        image_size=448,  # one 32x32-patch attention window; no window partitioning yet
+        patch_size=14,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        # processor_config.json: mean = std = 0.5 after 1/255 (the runner divides by 255).
+        image_mean=(0.5, 0.5, 0.5),
+        image_std=(0.5, 0.5, 0.5),
+        rescale_factor=1.0,
+        family="muse_glimmer",
     ),
 }
 
@@ -163,19 +183,6 @@ SUPPORTED_MODELS: dict[str, VLMSpec | CustomVLMRecipe] = {
 # Text decoder: direct safetensors loader
 # (avoids the hf_memory_efficient layer-regex issue)
 # ---------------------------------------------------------------------------
-
-
-def _get_safetensors_files(model_dir: str) -> list[str]:
-    index_path = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.exists(index_path):
-        with open(index_path) as f:
-            idx = json.load(f)
-        shards = sorted(set(idx["weight_map"].values()))
-        return [os.path.join(model_dir, s) for s in shards]
-    single = os.path.join(model_dir, "model.safetensors")
-    if os.path.exists(single):
-        return [single]
-    raise FileNotFoundError(f"No safetensors in {model_dir}")
 
 
 def load_model_from_safetensors(
@@ -193,6 +200,7 @@ def load_model_from_safetensors(
       - Muse Glimmer: ``model.language_model.*`` (text), ``model.vision_*`` (vision, skipped),
         plus a top-level ``lm_head.weight`` outside the language_model prefix.
     """
+    refuse_import_only_checkpoint(hf_config, "coreai.vlm.export")
     # Set config
     text_cfg = model_class._get_reauthored_config(hf_config, max_ctx, num_layers)
 
@@ -210,7 +218,7 @@ def load_model_from_safetensors(
         "model.vision_projection.",
     )
     layer_pattern = re.compile(r"layers\.(\d+)\.")
-    st_files = _get_safetensors_files(model_dir)
+    st_files = resolve_safetensors_files(model_dir)
 
     state_dict: dict[str, torch.Tensor] = {}
     for path in st_files:
@@ -311,7 +319,7 @@ class EmbedTokensNormed(torch.nn.Module):
 def _load_embed_weight(model_dir: str) -> torch.Tensor:
     """Read the f16 embed_tokens weight table [vocab, hidden] from safetensors."""
     embed_key = "model.language_model.embed_tokens.weight"
-    for path in _get_safetensors_files(model_dir):
+    for path in resolve_safetensors_files(model_dir):
         with safe_open(path, framework="pt", device="cpu") as f:
             if embed_key in f.keys():  # noqa: SIM118 — safe_open has no __contains__
                 return f.get_tensor(embed_key).to(torch.float16)
@@ -329,8 +337,9 @@ async def export_embed_model(
     """Export the token-embedding lookup as embed.aimodel (asset role `embedding`)."""
     weight = _load_embed_weight(model_dir)
     vocab_size, hidden_size = weight.shape
-    if spec.short_name == "muse-glimmer-vl":
-        module = EmbedTokensNormed(weight, eps=1e-5).eval()
+    if spec.family == "muse_glimmer":
+        eps = AutoConfig.from_pretrained(model_dir).text_config.rms_norm_eps
+        module = EmbedTokensNormed(weight, eps=eps).eval()
     else:
         module = EmbedTokens(weight).eval()
 
@@ -404,7 +413,7 @@ async def export_text_bundle(
 
     # ---- 2. Load model directly from safetensors ----
     logging.info("Loading model from safetensors (direct, skips vision encoder)...")
-    if spec.short_name == "muse-glimmer-vl":
+    if spec.family == "muse_glimmer":
         model_class = MuseGlimmerForCausalLMEmbeddings
     else:
         model_class = Qwen3VLForCausalLMEmbeddings
@@ -781,7 +790,7 @@ async def export_vision_encoder(
     # ---- 1. Text hidden size (projection target) from the HF config ----
     text_hidden = AutoConfig.from_pretrained(spec.hf_model_id).text_config.hidden_size
 
-    if spec.short_name == "muse-glimmer-vl":
+    if spec.family == "muse_glimmer":
         # Muse Glimmer: use our standalone MuseGlimmerVisionModel which
         # handles 2D patchify, 2D RoPE, spatial merge, adapter, and
         # projection internally.  Single-image only (num_frames=1).

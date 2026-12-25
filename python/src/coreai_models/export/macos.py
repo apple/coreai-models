@@ -454,7 +454,8 @@ def export_to_coreai(
             JSON. The bundle is unchanged.
         pack_once: Pack each sub-byte constant once across the entrypoints (see
             :func:`packed_constant_memo`), and raise if that is not possible. Off by default:
-            the default export packs as coreai_torch does, and the stream-weights export sets it.
+            the default export packs as coreai_torch does, and the stream-weights export and
+            models that set ``pack_prefill_constants_once`` set it.
 
     Returns:
         A AIProgram ready for optimization and compilation.
@@ -709,7 +710,11 @@ def export_macos_model(
             else None
         ),
         digest_path=getattr(export_config, "export_digest", None),
-        pack_once=getattr(export_config, "stream_weights", False),
+        pack_once=getattr(export_config, "stream_weights", False)
+        or (
+            contract_model.exports_prefill_graph
+            and getattr(contract_model, "pack_prefill_constants_once", False)
+        ),
     )
 
     return coreai_program

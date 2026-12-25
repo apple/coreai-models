@@ -147,10 +147,35 @@ class ModelEntry:
     drafter_class: type[nn.Module] | None = None
     drafter_model_id: str | None = None
     drafter_config: dict | None = None
+    # Why the drafter cannot run on this checkpoint, or None when it can. Called with the full HF
+    # config (before the per-modality unwrap), so it can tell a newer release of the same
+    # model_type from the one the drafter was trained against. ``--with-drafter`` is refused when
+    # it returns a reason. None accepts every checkpoint.
+    drafter_unsupported_reason: Callable[[Any], str | None] | None = None
     # Extra model-specific fields of metadata.json's ``language`` block, built at export
     # time from ``(model_id_or_path, hf_config)`` (e.g. HybridAgent's ``latent_reasoning``);
     # the first argument is resolved through the export backend (``hub.resolve_local``).
     language_metadata: Callable[[str, Any], dict[str, Any]] | None = None
+
+
+def _muse_glimmer_drafter_unsupported(hf_config: Any) -> str | None:
+    """The Muse Glimmer 1.0 drafter is trained for 1.0. Only a config that positively identifies as
+    1.0 gets it: a vision_config without the 1.5 flag. 1.5 sets that flag; a config with no
+    vision_config cannot be identified, so it is refused too.
+
+    Keyed on the checkpoint's config rather than its hub id, so a local directory is judged the
+    same way as a hub download.
+    """
+    vision = getattr(hf_config, "vision_config", None)
+    if isinstance(vision, dict):
+        is_1_5 = vision.get("use_ij_pos_encoding", False)
+    else:
+        is_1_5 = getattr(vision, "use_ij_pos_encoding", False)
+    if is_1_5:
+        return "a Muse Glimmer 1.5 checkpoint (vision_config.use_ij_pos_encoding is set)"
+    if not vision:
+        return "a Muse Glimmer checkpoint not identified as 1.0 (it has no vision_config)"
+    return None
 
 
 @lru_cache(maxsize=1)
@@ -226,6 +251,7 @@ def _get_registry() -> dict[str, ModelEntry]:
             hf_state_dict_prefix="model.language_model.",
             drafter_class=MuseGlimmerDrafterForCausalLM,
             drafter_model_id="meta-models/Muse-Glimmer-30B-assistant",
+            drafter_unsupported_reason=_muse_glimmer_drafter_unsupported,
             drafter_config={
                 "num_draft_tokens": 5,
                 "shared_embeddings": True,

@@ -39,10 +39,16 @@ Architecture notes (from ``meta-models/Muse-Glimmer-30B``):
   layer_types       = [W,W,W,F]x12 + [W,F]  (37 window + 13 full)
   rope_theta        = 10000.0   (2D, per spatial dim)
 
+Position-table layout:  1.5 sets ``vision_config.use_ij_pos_encoding`` and samples
+the table row by row; 1.0 leaves it unset and samples a transposed grid (llama.cpp
+swaps the interpolation size for the 1.0 projector).  The two agree on square grids,
+which includes the 448x448 export.
+
 Window vs full attention:  The window size equals ``pos_emb_height * patch_size``
 (32*14 = 448).  At the native 448x448 resolution the entire patch grid (32x32)
 fits in one window, so window attention = full attention for all layers.  Higher
-resolutions would need proper window partitioning.
+resolutions would need window partitioning, which is not implemented: the encoder
+refuses a patch grid larger than one window.
 """
 
 import json
@@ -204,6 +210,11 @@ class VisionPatchEmbedder(nn.Module):
     Position embeddings are bilinear-interpolated from a ``(pos_emb_height *
     pos_emb_width, hidden_size)`` learned table.  At the native resolution
     (grid matches the table) this reduces to a simple lookup.
+
+    ``use_ij_pos_encoding`` (1.5) samples the table on the ``grid_h x grid_w``
+    grid in row-major order.  Without it (1.0) the table is sampled on a
+    ``grid_w x grid_h`` grid and read in that order, so rows and columns swap on
+    a non-square grid.  Defaults to False, as HF does for a config without the key.
     """
 
     def __init__(
@@ -213,6 +224,7 @@ class VisionPatchEmbedder(nn.Module):
         patch_temporal: int,
         pos_emb_height: int,
         pos_emb_width: int,
+        use_ij_pos_encoding: bool = False,
     ) -> None:
         super().__init__()
         patch_dim = patch_temporal * 3 * patch_size * patch_size
@@ -220,6 +232,7 @@ class VisionPatchEmbedder(nn.Module):
         self.position_embedding_table = nn.Embedding(pos_emb_height * pos_emb_width, hidden_size)
         self.pos_emb_height = pos_emb_height
         self.pos_emb_width = pos_emb_width
+        self.use_ij_pos_encoding = use_ij_pos_encoding
 
     def _interpolate_pos(self, grid_h: int, grid_w: int) -> torch.Tensor:
         """Bilinear-interpolated position embeddings for an arbitrary grid.
@@ -306,7 +319,11 @@ class VisionPatchEmbedder(nn.Module):
             ``[num_patches, hidden_size]``
         """
         embeddings = self.patch_embedding(patches)
-        pos = self._interpolate_pos(grid_h, grid_w)
+        if self.use_ij_pos_encoding:
+            pos = self._interpolate_pos(grid_h, grid_w)
+        else:
+            # Legacy (1.0) layout: sample a grid_w x grid_h grid and read it in that order.
+            pos = self._interpolate_pos(grid_w, grid_h)
         return embeddings + pos.to(embeddings.dtype)
 
 
@@ -344,6 +361,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         pos_emb_width: int = 32,
         layer_norm_eps: float = 1e-5,
         rope_theta: float = 10000.0,
+        use_ij_pos_encoding: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -360,6 +378,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
             patch_temporal,
             pos_emb_height,
             pos_emb_width,
+            use_ij_pos_encoding=use_ij_pos_encoding,
         )
 
         # --- Layer norms ---
@@ -461,6 +480,16 @@ class MuseGlimmerVisionEncoder(nn.Module):
             ``num_merged = (grid_h / merge) * (grid_w / merge)``.
         """
         # Patch embedding + position embeddings
+        window_h = self.patch_embedder.pos_emb_height
+        window_w = self.patch_embedder.pos_emb_width
+        if grid_h > window_h or grid_w > window_w:
+            raise NotImplementedError(
+                f"Muse Glimmer vision: a {grid_h}x{grid_w} patch grid is larger than one "
+                f"{window_h}x{window_w} attention window. Window attention is not implemented, "
+                f"so images are limited to {window_h * self.patch_size}x"
+                f"{window_w * self.patch_size} px."
+            )
+
         hidden_states = self.patch_embedder(patches, grid_h, grid_w)
 
         # Pre-norm
@@ -541,6 +570,46 @@ class MuseGlimmerMultiModalProjector(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+_SUPPORTED_VISION_LAYER_TYPES = frozenset({"window_attention", "full_attention"})
+
+
+def _check_supported_vision_config(raw_config: dict) -> None:
+    """Refuse vision and projector values this encoder would otherwise ignore.
+
+    The encoder's MLP and the projector always use GELU, and the vision RoPE is always the
+    default. ``layer_types`` is checked, not read: window and full attention are the same
+    computation on a grid that fits one window, and the encoder refuses larger grids. A
+    checkpoint that sets anything else would export without an error and give wrong image
+    features.
+
+    Raises:
+        ValueError: on a vision or projector activation other than ``gelu``, on a vision
+            ``rope_parameters.rope_type`` other than ``default``, or on a vision ``layer_types``
+            value other than ``window_attention`` or ``full_attention``.
+    """
+    vision_cfg = raw_config["vision_config"]
+    for name, activation in (
+        ("vision_config.hidden_act", vision_cfg.get("hidden_act", "gelu")),
+        ("projector_hidden_act", raw_config.get("projector_hidden_act", "gelu")),
+    ):
+        if activation != "gelu":
+            raise ValueError(
+                f"Muse Glimmer: {name} {activation!r} is not supported; only 'gelu' is implemented."
+            )
+    rope_type = vision_cfg.get("rope_parameters", {}).get("rope_type", "default")
+    if rope_type != "default":
+        raise ValueError(
+            f"Muse Glimmer: vision_config.rope_parameters.rope_type {rope_type!r} is not "
+            "supported; only 'default' RoPE is implemented."
+        )
+    unknown = sorted(set(vision_cfg.get("layer_types", [])) - _SUPPORTED_VISION_LAYER_TYPES)
+    if unknown:
+        raise ValueError(
+            f"Muse Glimmer: vision_config.layer_types has unsupported value(s) {unknown}; "
+            f"expected {sorted(_SUPPORTED_VISION_LAYER_TYPES)}."
+        )
+
+
 class MuseGlimmerVisionModel(nn.Module):
     """End-to-end Muse Glimmer vision pipeline.
 
@@ -568,6 +637,7 @@ class MuseGlimmerVisionModel(nn.Module):
         pos_emb_width: int = 32,
         layer_norm_eps: float = 1e-5,
         rope_theta: float = 10000.0,
+        use_ij_pos_encoding: bool = False,
         # Projector config (from top-level HF config)
         out_hidden_size: int = 6144,
         projector_hidden_size: int = 4096,
@@ -591,6 +661,7 @@ class MuseGlimmerVisionModel(nn.Module):
             pos_emb_width=pos_emb_width,
             layer_norm_eps=layer_norm_eps,
             rope_theta=rope_theta,
+            use_ij_pos_encoding=use_ij_pos_encoding,
         )
 
         self.projector = MuseGlimmerMultiModalProjector(
@@ -692,6 +763,7 @@ class MuseGlimmerVisionModel(nn.Module):
         with open(os.path.join(model_dir, "config.json")) as f:
             raw_config = json.load(f)
 
+        _check_supported_vision_config(raw_config)
         vision_cfg = raw_config["vision_config"]
         rope_theta = vision_cfg.get("rope_parameters", {}).get("rope_theta", 10000.0)
 
@@ -712,6 +784,7 @@ class MuseGlimmerVisionModel(nn.Module):
             pos_emb_width=vision_cfg["pos_emb_width"],
             layer_norm_eps=vision_cfg.get("layer_norm_eps", 1e-5),
             rope_theta=rope_theta,
+            use_ij_pos_encoding=bool(vision_cfg.get("use_ij_pos_encoding", False)),
             out_hidden_size=raw_config.get("out_hidden_size", 6144),
             projector_hidden_size=raw_config.get("projector_hidden_size", 4096),
             text_hidden_size=text_cfg.get("hidden_size", 6656),

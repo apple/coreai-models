@@ -25,7 +25,14 @@ from coreai_models.diffusion.presets import (
 )
 from coreai_models.export.paths import default_export_dir, find_repo_root
 from coreai_models.export.pipeline import AttentionMaskMode, ExportConfig, export_model
-from coreai_models.export.presets import ALL_PRESET_NAMES, IOS_PRESETS, MACOS_PRESETS, list_presets
+from coreai_models.export.presets import (
+    ALL_PRESET_NAMES,
+    IOS_PRESETS,
+    MACOS_PRESETS,
+    NATIVE_QUANTIZED_COMPRESSION,
+    NATIVE_QUANTIZED_DESCRIPTION,
+    list_presets,
+)
 from coreai_models.export.presets import (
     DEFAULT_IOS_COMPRESSION_PRESET as IOS_DEFAULT,
 )
@@ -340,6 +347,12 @@ def resolve_compression(
         pass
     elif not compression:
         compression = MACOS_DEFAULT if variant == "macOS" else IOS_DEFAULT
+    elif compression == NATIVE_QUANTIZED_COMPRESSION:
+        if variant != "macOS":
+            raise RuntimeError(
+                f"Compression {compression} is macOS only here; the Gemma 4 QAT checkpoints "
+                "export through models/gemma4/export.py."
+            )
     elif compression in MACOS_PRESETS and variant == "iOS":
         raise RuntimeError("macOS quantization preset provided, but platform is iOS.")
     elif compression in IOS_PRESETS and variant == "macOS":
@@ -527,6 +540,7 @@ def main() -> None:
         for name in sorted(MACOS_PRESETS):
             desc = MACOS_PRESETS[name].get("description", "")
             print(f"    {name:40s} {desc}")
+        print(f"    {NATIVE_QUANTIZED_COMPRESSION:40s} {NATIVE_QUANTIZED_DESCRIPTION}")
         print()
         print(f"  iOS (default: {IOS_DEFAULT})")
         for name in sorted(IOS_PRESETS):

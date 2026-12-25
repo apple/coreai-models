@@ -13,7 +13,22 @@ from pathlib import Path
 
 # An externalized composite is named after its module path and a random 8-hex suffix,
 # which differs from run to run for the same export, e.g. `@...down_proj.gather_mm_3ef80af9`.
-_COMPOSITE_HASH = re.compile(r"(@[\w.]+?)_([0-9a-f]{8})\b")
+# Some appear only as a quoted name, e.g. the drafter's `"encoder_norm_rmsnorm_impl_b1a559c0"`.
+_COMPOSITE_HASH = re.compile(r"([@\"][\w.]+?)_([0-9a-f]{8})\b")
+
+
+def _load_module(mlirb: Path):  # type: ignore[no-untyped-def]
+    from coreai._compiler._mlir_libs._coreaiIR._bindings.compiler import (
+        load_module_from_bytecode,
+    )
+    from coreai.authoring.context import Context
+
+    return load_module_from_bytecode(context=Context()._mlir_context, path=mlirb)
+
+
+def ir_text(mlirb: Path) -> str:
+    """The module's IR text, with large elements elided."""
+    return _load_module(mlirb).operation.get_asm(large_elements_limit=16, enable_debug_info=False)
 
 
 def ir_digest(mlirb: Path) -> str:
@@ -24,12 +39,7 @@ def ir_digest(mlirb: Path) -> str:
     payload is hashed in first-use order. Equal exports give equal digests; a different op graph,
     a different constant or a different constant order gives a different one.
     """
-    from coreai._compiler._mlir_libs._coreaiIR._bindings.compiler import (
-        load_module_from_bytecode,
-    )
-    from coreai.authoring.context import Context
-
-    module = load_module_from_bytecode(context=Context()._mlir_context, path=mlirb)
+    module = _load_module(mlirb)
     text = module.operation.get_asm(large_elements_limit=16, enable_debug_info=False)
     full = str(module.operation)
 

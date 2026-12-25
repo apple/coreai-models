@@ -15,42 +15,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
+from coreai_models.models.macos.muse_glimmer import (
+    MuseGlimmerForCausalLM,
+    MuseGlimmerForCausalLMEmbeddings,
+)
+
+from .._tiny_muse_glimmer import published_config, tiny_muse_glimmer_1_5_config
+
+_DECODERS = (MuseGlimmerForCausalLM, MuseGlimmerForCausalLMEmbeddings)
 
 
 def _make_glimmer_config(**overrides) -> SimpleNamespace:
-    defaults = dict(
-        hidden_size=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        num_hidden_layers=8,
-        intermediate_size=128,
-        vocab_size=200,
-        max_position_embeddings=32,
-        head_dim=16,
-        attention_bias=False,
-        hidden_activation="silu",
-        rms_norm_eps=1e-5,
-        sliding_window=8,
-        final_logit_softcapping=20.0,
-        tie_word_embeddings=False,
-        output_multiplier=0.196,
-        post_norm_eps=1e-8,
-        qk_scale_factor=3.87,
-        layer_types=[
-            "sliding_attention",
-            "sliding_attention",
-            "sliding_attention",
-            "full_attention",
-            "sliding_attention",
-            "sliding_attention",
-            "sliding_attention",
-            "full_attention",
-        ],
-        layer_rope_theta=[500000, 500000, 500000, 0, 500000, 500000, 500000, 0],
-    )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+    """The tiny published-1.5 config (8 layers, window 64); see ``tiny_muse_glimmer_1_5_config``."""
+    return tiny_muse_glimmer_1_5_config(**overrides)
 
 
 def _make_caches(
@@ -60,20 +37,9 @@ def _make_caches(
 
     Returns (global_k, global_v, sliding_k, sliding_v).
     """
-    n_kv_heads = config.num_key_value_heads
-    head_dim = config.head_dim
-    max_seq = config.max_position_embeddings
-    window = config.sliding_window
-
-    # Count layers per pool
-    n_global = sum(1 for t in config.layer_types if t == "full_attention")
-    n_sliding = sum(1 for t in config.layer_types if t == "sliding_attention")
-
-    global_k = torch.zeros(n_global, 1, n_kv_heads, max_seq, head_dim, dtype=dtype)
-    global_v = torch.zeros(n_global, 1, n_kv_heads, max_seq, head_dim, dtype=dtype)
-    sliding_k = torch.zeros(n_sliding, 1, n_kv_heads, window, head_dim, dtype=dtype)
-    sliding_v = torch.zeros(n_sliding, 1, n_kv_heads, window, head_dim, dtype=dtype)
-    return global_k, global_v, sliding_k, sliding_v
+    return MuseGlimmerForCausalLM.create_cache_tensors(
+        config, dtype, config.max_position_embeddings
+    )
 
 
 class TestMuseGlimmerForCausalLM:
@@ -190,9 +156,38 @@ class TestMuseGlimmerForCausalLM:
 
         torch.testing.assert_close(out1, out2)
 
+    def test_eager_step_past_the_ring_matches_decode(self):
+        """One eager_step over several rings, as a scorer passes a whole window, gives the
+        logits of a token-by-token decode through ``forward``, the exported ``main``."""
+        config = _make_glimmer_config()
+        torch.manual_seed(0)
+        model = MuseGlimmerForCausalLM(config, model_device="cpu").to(torch.float32).eval()
+        input_ids = torch.randint(0, config.vocab_size, (1, 3 * config.sliding_window + 3))
+
+        with torch.no_grad():
+            state = model.new_eager_state(dtype=torch.float32, device="cpu")
+            eager = model.eager_step(input_ids.to(torch.int32), state)
+            caches = _make_caches(config)
+            decoded = torch.cat(
+                [
+                    model(
+                        input_ids[:, t : t + 1],
+                        torch.arange(t + 1, dtype=torch.int32).unsqueeze(0),
+                        *caches,
+                    )
+                    for t in range(input_ids.shape[1])
+                ],
+                dim=1,
+            )
+
+        assert state.offset == input_ids.shape[1]
+        torch.testing.assert_close(eager, decoded, rtol=1e-4, atol=1e-4)
+
     def test_mutate_state_dict_normalizes_keys(self):
         """_mutate_state_dict should handle both raw and stripped key forms."""
-        config = _make_glimmer_config(num_hidden_layers=1)
+        config = _make_glimmer_config(
+            num_hidden_layers=1, layer_types=["sliding_attention"], layer_rope_theta=[500000]
+        )
         model = MuseGlimmerForCausalLM(config, model_device="cpu")
 
         # Simulate raw checkpoint keys
@@ -216,7 +211,9 @@ class TestMuseGlimmerForCausalLM:
 
     def test_mutate_state_dict_stripped_keys(self):
         """_mutate_state_dict should handle already-stripped keys."""
-        config = _make_glimmer_config(num_hidden_layers=1)
+        config = _make_glimmer_config(
+            num_hidden_layers=1, layer_types=["sliding_attention"], layer_rope_theta=[500000]
+        )
         model = MuseGlimmerForCausalLM(config, model_device="cpu")
 
         sd = {}
@@ -239,3 +236,47 @@ class TestMuseGlimmerForCausalLM:
         attn = model.model.layers[0].self_attn
         assert attn.qk_scale_factor == pytest.approx(3.87, rel=1e-5)
         assert hasattr(attn, "qk_norm")
+
+
+class TestMuseGlimmer15Config:
+    """The published configs build both decoders; values the decoder would ignore are refused."""
+
+    @pytest.mark.parametrize("model_class", _DECODERS)
+    @pytest.mark.parametrize(
+        "release, num_layers",
+        [("1.5", None), ("1.0", None), ("1.5", 6)],
+        ids=["1.5", "1.0", "1.5-6"],
+    )
+    def test_published_configs_pass_the_checks(self, model_class, release, num_layers):
+        """``num_layers`` is the --num-layers override, which trims the per-layer lists too."""
+        text = published_config(release)["text_config"]
+        config = model_class._get_reauthored_config(
+            SimpleNamespace(text_config=SimpleNamespace(**text)), num_layers=num_layers
+        )
+        assert config.num_hidden_layers == len(config.layer_rope_theta) == (num_layers or 52)
+        model = model_class(config, model_device="meta")
+        # NoPE exactly on the full-attention layers.
+        assert [layer.self_attn.has_rope for layer in model.model.layers] == [
+            kind == "sliding_attention" for kind in config.layer_types
+        ]
+
+    @pytest.mark.parametrize(
+        "override, match",
+        [
+            ({"rope_parameters": {"rope_theta": 500000.0, "rope_type": "yarn"}}, "rope_type"),
+            ({"rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}}, "RoPE base"),
+            ({"attention_bias": True}, "attention_bias"),
+            ({"hidden_activation": "gelu_pytorch_tanh"}, "hidden_activation"),
+            ({"layer_types": ["sliding_attention", "chunked_attention"] * 4}, "unsupported layer"),
+            ({"layer_rope_theta": None}, "layer_rope_theta has no entries"),
+            ({"layer_rope_theta": [500000.0] * 7}, "layer_rope_theta has 7 entries"),
+            ({"layer_rope_theta": [0.0] + [500000.0] * 7}, "layer 0 is sliding_attention"),
+            ({"layer_rope_theta": [500000.0] * 8}, "layer 3 is full_attention"),
+        ],
+    )
+    def test_refuses_unsupported_text_config(self, override, match):
+        config = tiny_muse_glimmer_1_5_config()
+        vars(config).update(override)
+        for model_class in _DECODERS:
+            with pytest.raises(ValueError, match=match):
+                model_class(config, model_device="meta")

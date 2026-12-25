@@ -392,6 +392,27 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant"
         ),
     ),
+    "meta-models/Muse-Glimmer-1.5-30B": AIModelMetadataFields(
+        author="Meta",
+        license="Apache-2.0",
+        model_description=(
+            "Muse Glimmer 1.5 30B is a 30B-parameter agentic and coding language model "
+            "from Meta with sliding/global attention, gated attention and an image "
+            "perception encoder. "
+            "Source: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B"
+        ),
+    ),
+    "meta-models/Muse-Glimmer-1.5-30B-INT4": AIModelMetadataFields(
+        author="Meta",
+        license="Apache-2.0",
+        model_description=(
+            "Muse Glimmer 1.5 30B INT4 is Meta's quantization-aware-trained 4-bit release of "
+            "Muse Glimmer 1.5, a 30B-parameter on-device agentic language model with "
+            "sliding/global attention and gated attention; its 4-bit weights are exported "
+            "unchanged. "
+            "Source: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4"
+        ),
+    ),
     # ---- VLMs ----
     "Qwen/Qwen3-VL-2B-Instruct": AIModelMetadataFields(
         author="Qwen Team",
