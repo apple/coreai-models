@@ -278,12 +278,15 @@ public struct CoreAILanguageModel: LanguageModel {
                 reasoningEffort = Self.reasoningEffortString(from: request.contextOptions.reasoningLevel)
             }
 
+            let toolPlan = try Self.toolCallingPlan(
+                mode: request.generationOptions.toolCallingMode, enabledTools: request.enabledToolDefinitions)
+
             let promptTokens: [Int]
             do {
                 promptTokens = try Self.makeTokens(
                     from: Array(request.transcript),
                     using: model.tokenizer,
-                    tools: request.enabledToolDefinitions,
+                    tools: toolPlan.renderedTools,
                     toolCallDetection: model.toolCallDetection,
                     reasoningEffort: reasoningEffort,
                     component: "CoreAIExecutor"
@@ -348,11 +351,62 @@ public struct CoreAILanguageModel: LanguageModel {
                         promptTokens: promptTokens,
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
-                        offersTools: !request.enabledToolDefinitions.isEmpty,
+                        toolPlan: toolPlan,
                         channel: channel
                     )
                 }
             }
+        }
+
+        // MARK: - Tool calling mode
+
+        /// What a request's tool calling mode lets the model do.
+        struct ToolCallingPlan {
+            /// The tools rendered into the prompt.
+            var renderedTools: [Transcript.ToolDefinition]
+            /// Whether tool call markup in the reply becomes tool calls.
+            var parsesToolCalls: Bool
+        }
+
+        /// The plan for `GenerationOptions.toolCallingMode`.
+        ///
+        /// - `nil` and `.allowed`: the enabled tools are offered and tool calls are parsed, as before
+        ///   the option existed.
+        /// - `.disallowed`: no tool is rendered into the prompt, and tool call markup in the reply stays
+        ///   text, so the model cannot call a tool.
+        ///
+        /// - Throws: `LanguageModelError.unsupportedCapability` for `.required`, which decoding cannot
+        ///   enforce (the model may answer without calling a tool), and for a mode this adapter does
+        ///   not know.
+        static func toolCallingPlan(
+            mode: GenerationOptions.ToolCallingMode?, enabledTools: [Transcript.ToolDefinition]
+        ) throws(LanguageModelError) -> ToolCallingPlan {
+            guard let mode else { return ToolCallingPlan(renderedTools: enabledTools, parsesToolCalls: true) }
+            switch mode.kind {
+            case .allowed:
+                return ToolCallingPlan(renderedTools: enabledTools, parsesToolCalls: true)
+            case .disallowed:
+                return ToolCallingPlan(renderedTools: [], parsesToolCalls: false)
+            case .required:
+                throw LanguageModelError.unsupportedCapability(
+                    .init(
+                        capability: .toolCalling,
+                        debugDescription:
+                            "toolCallingMode .required is not supported: this model cannot be made to call a tool. "
+                            + "Use .allowed and check the response for a tool call."
+                    ))
+            @unknown default:
+                throw LanguageModelError.unsupportedCapability(
+                    .init(capability: .toolCalling, debugDescription: "Unknown toolCallingMode \(mode)."))
+            }
+        }
+
+        /// The parser that turns tool call markup in a reply into tool calls: nil when the model has no
+        /// tool call format, or when `plan` does not parse tool calls, so the markup stays text.
+        static func toolCallParser(for detection: ToolCallDetection?, plan: ToolCallingPlan) -> ToolCallParser? {
+            guard plan.parsesToolCalls, let detection else { return nil }
+            return ToolCallParser(
+                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format)
         }
 
         /// Throws `contextSizeExceeded` when a prompt of `promptTokenCount` tokens leaves no room for
@@ -395,10 +449,11 @@ public struct CoreAILanguageModel: LanguageModel {
             promptTokens: [Int],
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
-            offersTools: Bool,
+            toolPlan: ToolCallingPlan,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
+            let offersTools = !toolPlan.renderedTools.isEmpty
             let tokenStream = try await engine.generate(
                 with: promptTokens.map(Int32.init),
                 samplingConfiguration: samplingConfig,
@@ -423,10 +478,7 @@ public struct CoreAILanguageModel: LanguageModel {
                     promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
                 toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
-            // nil when the model's tokenizer has no tool call tokens.
-            var toolCallParser: ToolCallParser? = model.toolCallDetection.map {
-                ToolCallParser(openMarker: $0.openMarker, closeMarker: $0.closeMarker, format: $0.format)
-            }
+            var toolCallParser = Self.toolCallParser(for: model.toolCallDetection, plan: toolPlan)
             var generatedTokenCount: Int = 0
             var reasoningTokenCount: Int = 0
 
