@@ -663,6 +663,22 @@ LLM_PRESETS: list[ModelPreset] = [
         ),
     ),
     ModelPreset(
+        "gemma4-e4b-it-qat",
+        "google/gemma-4-E4B-it-qat-mobile-transformers",
+        "gemma4",
+        "llm",
+        "iOS",
+        "native_quantized",
+        "float16",
+        131072,
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe, as gemma4-e4b-it). "
+            "The quantization-aware-trained checkpoint keeps its own quantized weights, so it "
+            "is not palettized: the export refuses --compression, --compression-config and "
+            "--include-vision for it."
+        ),
+    ),
+    ModelPreset(
         "qwen3.5-2b",
         "Qwen/Qwen3.5-2B",
         "qwen3.5",

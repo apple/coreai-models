@@ -34,6 +34,9 @@ public struct CoreAIVisionLanguageModel: LanguageModel {
 
     public var executorConfiguration: CoreAIVLMExecutor.Configuration
 
+    /// A set of optional overrides for sampling options.
+    public let samplingOverrides = SamplingOverrides()
+
     /// Loads a VLM bundle and builds the backing engine.
     ///
     /// - Parameter url: URL to the bundle directory (`kind=vlm`).
@@ -102,6 +105,9 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
         }
     }
 
+    /// The sampling used when a request sets none.
+    static let defaultSampling = SamplingConfiguration(temperature: 1.0, topK: 1)
+
     private let engine: any MultimodalInferenceEngine
     private let tokenizer: any Tokenizer
     private let visionConfig: VisionConfig
@@ -141,14 +147,18 @@ public struct CoreAIVLMExecutor: LanguageModelExecutor {
             imageTokenId: visionConfig.imageTokenId,
             tokenizer: tokenizer
         )
+        try CoreAILanguageModel.CoreAIExecutor.checkContextFits(
+            promptTokenCount: promptTokens.count, maxContextLength: engine.config.maxContextLength)
 
         let maxTokens = request.generationOptions.maximumResponseTokens ?? 512
+        let samplingConfiguration = try SamplingConfiguration.resolving(
+            request.generationOptions, base: Self.defaultSampling, overrides: model.samplingOverrides)
         let stopTokens = tokenizer.runtimeStopTokens(additional: additionalStopTokenIds)
 
         let stream = try await engine.generate(
             with: embeddedInput,
             tokens: promptTokens,
-            samplingConfiguration: SamplingConfiguration(temperature: 1.0, topK: 1),
+            samplingConfiguration: samplingConfiguration,
             inferenceOptions: .extend(maxTokens: maxTokens)
         )
 

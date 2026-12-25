@@ -395,6 +395,17 @@ public func injectToolsIntoSystemMessageIfNeeded(
 }
 
 extension ToolCallDetection {
+    /// `id` as the chat template takes a tool call ID. Mistral's `[TOOL_CALLS]` templates refuse any ID
+    /// that is not 9 alphanumeric characters, so for that dialect an ID such as `call_ab12cd34` becomes
+    /// its last 9 letters and digits, left-padded with `0`. A call and its result map the same way, so
+    /// they still pair up. Other dialects get `id` unchanged.
+    public func templateCallId(_ id: String) -> String {
+        guard openMarker == "[TOOL_CALLS]" else { return id }
+        let alphanumeric = id.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let last9 = String(alphanumeric.suffix(9))
+        return String(repeating: "0", count: 9 - last9.count) + last9
+    }
+
     /// The open marker's token ID when the marker is one vocabulary entry (`<tool_call>` in Qwen3 and
     /// SmolLM3); nil when the model writes it as several tokens.
     public func openMarkerTokenId(in tokenizer: any Tokenizer) -> Int32? {
