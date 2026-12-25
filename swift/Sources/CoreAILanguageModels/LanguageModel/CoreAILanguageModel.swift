@@ -596,7 +596,8 @@ public struct CoreAILanguageModel: LanguageModel {
 
         // MARK: - Transcript → Tokens
 
-        /// Extracts plain text from a segment collection, joining with `separator`.
+        /// Extracts plain text from a segment collection, joining with `separator`. Throws
+        /// `unsupportedTranscriptContent` for an attachment or a segment kind it cannot read.
         private static func textContent(
             of segments: some Collection<Transcript.Segment>,
             in entry: Transcript.Entry,
@@ -606,13 +607,25 @@ public struct CoreAILanguageModel: LanguageModel {
             for segment in segments {
                 switch segment {
                 case .attachment:
-                    continue  // CoreAILanguageModel is text-only; use CoreAIVisionLanguageModel for images
+                    throw LanguageModelError.unsupportedTranscriptContent(
+                        LanguageModelError.UnsupportedTranscriptContent(
+                            unsupportedContent: [entry],
+                            debugDescription:
+                                "CoreAILanguageModel is text-only and cannot read an attachment; "
+                                + "use CoreAIVisionLanguageModel for images."
+                        )
+                    )
                 case .structure(let structure):
                     textContents.append(try textContent(of: structure, in: entry))
                 case .text(let text):
                     textContents.append(text.content)
                 @unknown default:
-                    continue
+                    throw LanguageModelError.unsupportedTranscriptContent(
+                        LanguageModelError.UnsupportedTranscriptContent(
+                            unsupportedContent: [entry],
+                            debugDescription: "CoreAILanguageModel cannot read this kind of transcript segment."
+                        )
+                    )
                 }
             }
             return textContents.joined(separator: separator)
