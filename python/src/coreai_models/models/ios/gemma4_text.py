@@ -410,6 +410,18 @@ class GeGLUMLP(nn.Module):
         return down_tensor.transpose(-3, -1)
 
 
+def _global_head_dim(config: Any) -> int:
+    global_head_dim = getattr(config, "global_head_dim", None)
+    if global_head_dim is not None:
+        return global_head_dim
+    per_layer = getattr(config, "per_layer_config", None)
+    if per_layer is not None:
+        for layer_type, layer_cfg in zip(config.layer_types, per_layer, strict=False):
+            if layer_type == "full_attention":
+                return layer_cfg.head_dim
+    return config.head_dim
+
+
 class Attention(nn.Module):
     """Gemma4 iOS attention supporting both sliding and global modes."""
 
@@ -430,7 +442,7 @@ class Attention(nn.Module):
         dim = config.hidden_size
         self.n_heads = config.num_attention_heads
         self.n_kv_heads = config.num_key_value_heads
-        self.head_dim = config.head_dim if is_sliding else config.global_head_dim
+        self.head_dim = config.head_dim if is_sliding else _global_head_dim(config)
 
         # Global layers run the chunked flash ``BlockedSDPA`` over the flat cache;
         # sliding layers use plain ``SDPA`` over the small ring.
@@ -651,6 +663,8 @@ class Gemma4Model(nn.Module):
     def __init__(self, config) -> None:
         super().__init__()
         self.config = config
+        if hasattr(config, "allow_global_per_layer_attribute_access"):
+            config.allow_global_per_layer_attribute_access = True
         hidden_size = config.hidden_size
         num_layers = config.num_hidden_layers
         # Block size for the blocked global KV cache.
@@ -831,7 +845,7 @@ class Gemma4Extend(nn.Module):
         #    chunked flash `BlockedSDPA` walks the flat slot in block_size chunks.
         #  - sliding: small ring (static seq dim S), n_kv * head_dim channels.
         n_kv_heads = config.num_key_value_heads
-        global_channels = n_kv_heads * config.global_head_dim
+        global_channels = n_kv_heads * _global_head_dim(config)
         sliding_channels = n_kv_heads * config.head_dim
         self.global_cache = KVCacheHandler(self.model.n_global_storing, global_channels)
         self.sliding_cache = KVCacheHandler(self.model.n_sliding_storing, sliding_channels)
@@ -1271,7 +1285,7 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
                 f"{self.SLIDING_WINDOW} (see SLIDING_RING_SIZE)."
             )
         ctx, query_len = spec.cache_seq_len, spec.query_len
-        head_dim, global_head_dim = config.head_dim, config.global_head_dim
+        head_dim, global_head_dim = config.head_dim, _global_head_dim(config)
         n_kv = config.num_key_value_heads
         ring = self.SLIDING_RING_SIZE
         rope_width = head_dim + global_head_dim
@@ -1448,6 +1462,8 @@ class Gemma4ForCausalLMForiOS(BaseForCausalLMForiOS):
         if num_layers is not None:
             if hasattr(text_config, "layer_types") and text_config.layer_types:
                 text_config.layer_types = text_config.layer_types[:num_layers]
+            if hasattr(text_config, "per_layer_config") and text_config.per_layer_config:
+                text_config.per_layer_config = text_config.per_layer_config[:num_layers]
             orig_num_layers = text_config.num_hidden_layers
             orig_first_shared = orig_num_layers - text_config.num_kv_shared_layers
             new_shared = max(0, num_layers - orig_first_shared)

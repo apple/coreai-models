@@ -344,13 +344,17 @@ def test_rope_cos_sin_layouts():
 
 
 def _hf_interleaved_axes(num_freqs: int, mrope_section: list[int]) -> list[int]:
-    """The axis HF's ``apply_interleaved_mrope`` gives each frequency, read off by tagging
+    """The axis HF's ``recomposition_frequencies`` gives each frequency, read off by tagging
     every axis's frequencies with its own index."""
+    from types import SimpleNamespace
+
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
 
     tagged = torch.arange(3, dtype=torch.float32).view(3, 1, 1, 1).expand(3, 1, 1, num_freqs)
-    out = Qwen3_5TextRotaryEmbedding.apply_interleaved_mrope(None, tagged.clone(), mrope_section)
-    return out.reshape(-1).long().tolist()
+    out = Qwen3_5TextRotaryEmbedding.recomposition_frequencies(
+        SimpleNamespace(mrope_section=mrope_section), tagged.clone()
+    )
+    return out[..., :num_freqs].reshape(-1).long().tolist()
 
 
 @pytest.mark.parametrize(
@@ -378,26 +382,25 @@ def test_mrope_interleaved_axis_map_qwen3_5_layout():
 
 def test_mrope_chunked_matches_hf_qwen2_vl():
     """The chunked layout reproduces Qwen2-VL's section split of the doubled table."""
-    from transformers.models.qwen2_vl.modeling_qwen2_vl import apply_multimodal_rotary_pos_emb
+    from types import SimpleNamespace
+
+    from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLRotaryEmbedding
 
     head_dim, section = 16, [2, 3, 3]
     inv_freq = rope_inv_freq(head_dim, 10_000.0)
     positions = torch.tensor([[[0, 0, 0], [4, 4, 4], [4, 5, 7], [4, 6, 2]]])  # [B, S, 3]
 
-    # HF builds one full table per axis, (3, B, S, head_dim), then picks sections of it.
+    # HF builds one table per axis, (3, B, S, head_dim // 2), then picks sections and doubles it.
     angles = positions.permute(2, 0, 1).float().unsqueeze(-1) * inv_freq
-    per_axis = torch.cat((angles, angles), dim=-1)
-    ones = torch.ones(1, 1, positions.shape[1], head_dim)
-    zero = torch.zeros(3, *per_axis.shape[1:])
-    # With q = 1 and sin = 0, the rotated q is the selected cos table itself.
-    hf_cos, _ = apply_multimodal_rotary_pos_emb(ones, ones, per_axis.cos(), zero, section)
-    hf_sin, _ = apply_multimodal_rotary_pos_emb(ones, ones, per_axis.sin(), zero, section)
+    holder = SimpleNamespace(mrope_section=section)
+    hf_cos = Qwen2VLRotaryEmbedding.recomposition_frequencies(holder, angles.cos())
+    hf_sin = Qwen2VLRotaryEmbedding.recomposition_frequencies(holder, angles.sin())
 
     cos, sin = mrope_cos_sin(
         positions, inv_freq, mrope_axis_map(head_dim // 2, section, False), torch.float32
     )
-    assert torch.equal(cos, hf_cos[:, 0])
-    assert torch.equal(sin, hf_sin[:, 0])
+    assert torch.equal(cos, hf_cos)
+    assert torch.equal(sin, hf_sin)
 
 
 def test_mrope_equal_axes_is_1d_rope_bit_for_bit():
