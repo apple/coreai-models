@@ -9,6 +9,7 @@ Google's Gemma 4 models for on-device inference via Core AI (iOS).
 | Gemma 4 E2B Instruct                           | 5.0B       | Yes (27.2+) | 8 GB                                  |
 | Gemma 4 E4B Instruct                           | 8.0B       | Yes (27.2+) | 12 GB+                                |
 | Gemma 4 E2B Instruct (QAT mobile transformers) | 5.0B       | Yes (27.2+) | —                                     |
+| Gemma 4 E4B Instruct (QAT mobile transformers) | 8.0B       | Yes (27.2+) | —                                     |
 
 > **Device fit:** The 4-bit palettized E4B export is ~5.6 GB on disk and
 > peaks above 6 GB resident during on-device specialization. On 8 GB
@@ -76,6 +77,9 @@ uv run export.py --model google/gemma-4-E2B-it-qat-mobile-transformers
 
 # QAT checkpoint with its quantized weights only, without activation quantization
 uv run export.py --model google/gemma-4-E2B-it-qat-mobile-transformers --weights-only
+
+# QAT E4B checkpoint (same options as the QAT E2B one)
+uv run export.py --model google/gemma-4-E4B-it-qat-mobile-transformers
 
 # No palettization. The embedding and PLE tables are still 8-bit quantized.
 uv run export.py --model google/gemma-4-E2B-it --compression none

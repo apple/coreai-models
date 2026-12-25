@@ -10,6 +10,7 @@ import CoreGraphics
 import Foundation
 import HTTPTypes
 import Hummingbird
+import Jinja
 import NIOCore
 import NIOFoundationCompat
 import Tokenizers
@@ -978,12 +979,13 @@ struct PromptImages {
 
 /// Renders `chatRequest` through the chat template. For a request with images, encodes each image
 /// that `sessionID` has not cached and expands its placeholder to the image's tokens. Throws
-/// `ServerError.badRequest` for images the model does not accept or the server cannot read.
+/// `ServerError.badRequest` for images the model does not accept or the server cannot read, and for a
+/// request the chat template refuses.
 func makeChatPrompt(
     _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?
 ) async throws -> ChatPrompt {
-    func render(_ images: ImagePartRendering) -> [Int] {
-        tokenizeMessages(
+    func render(_ images: ImagePartRendering) throws -> [Int] {
+        try tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
             tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
             templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
@@ -994,7 +996,7 @@ func makeChatPrompt(
             throw ServerError.badRequest("message text must not contain the image token \(placeholder)")
         }
     }
-    guard chatRequest.hasImageInput else { return ChatPrompt(tokens: render(.omitted), images: nil) }
+    guard chatRequest.hasImageInput else { return ChatPrompt(tokens: try render(.omitted), images: nil) }
     guard let vision = state.vision else {
         throw ServerError.badRequest("model \(state.config.modelName) does not accept image input")
     }
@@ -1019,10 +1021,11 @@ func makeChatPrompt(
     }
     // The template's own image parts first, then the image token in the message text.
     let renderings: [ImagePartRendering] = [.parts(infos: infos), .text(infos.map { placeholder + "\n" + $0 })]
-    let expanded = renderings.lazy.compactMap {
-        ImagePlaceholders.expand(
-            render($0).map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: ordered.map(\.tokenCount))
-    }.first
+    var expanded: [Int32]?
+    for rendering in renderings where expanded == nil {
+        expanded = ImagePlaceholders.expand(
+            try render(rendering).map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: ordered.map(\.tokenCount))
+    }
     guard let expanded else {
         throw InferenceRuntimeError.invalidState("The chat template did not place one \(placeholder) per image")
     }
@@ -1048,12 +1051,15 @@ enum ImagePartRendering {
 /// `templateKnowsDeveloperRole`; either way it is the system message for tools that go in the system
 /// message.
 ///
+/// Throws `ServerError.badRequest` with the template's message when the template refuses the request
+/// with `raise_exception`, rather than sending the model a prompt it was not trained on.
+///
 /// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
     images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false
-) -> [Int] {
+) throws -> [Int] {
     var imageIndex = 0
     /// The template value of `content`.
     func render(_ content: MessageContent) -> any Sendable {
@@ -1104,10 +1110,14 @@ func tokenizeMessages(
 
         if role == "tool" {
             templateMessage["content"] = render(msg.content)
-            if let id = msg.toolCallId { templateMessage["tool_call_id"] = id }
+            if let id = msg.toolCallId {
+                templateMessage["tool_call_id"] = toolCallDetection?.templateCallId(id) ?? id
+            }
         } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
             templateMessage["tool_calls"] = calls.map { call in
-                TemplateValues.toolCall(id: call.id, name: call.function.name, arguments: call.function.arguments)
+                TemplateValues.toolCall(
+                    id: toolCallDetection?.templateCallId(call.id) ?? call.id, name: call.function.name,
+                    arguments: call.function.arguments)
             }
             templateMessage["content"] = render(msg.content)
         } else {
@@ -1143,6 +1153,18 @@ func tokenizeMessages(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)
         return tokens
+    } catch let error as TemplateException {
+        // `makeChatPrompt` renders the request again with the image token in the text.
+        if case .parts = images { return [] }
+        // The template refused the request (`raise_exception`), e.g. a reasoning_effort it does not
+        // know. A plain-text prompt would not be what the model was trained on, so the client gets a
+        // 400 with the template's message.
+        let message = Mirror(reflecting: error).descendant("message") as? String ?? "raise_exception"
+        CLILogger.warnOnce(
+            "chat template: \(message)",
+            "Warning: the chat template refused the request (\(message))",
+            component: "Server")
+        throw ServerError.badRequest("the chat template refused the request: \(message)")
     } catch {
         // `makeChatPrompt` renders the request again with the image token in the text.
         if case .parts = images { return [] }
