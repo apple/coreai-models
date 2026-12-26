@@ -234,35 +234,40 @@ public struct ToolHistoryRendering: Sendable, Equatable {
 
     /// Re-spaces a JSON document as Python's `json.dumps` does (`", "` and `": "`), keeping key order and
     /// the bytes of every string. `{"path":"a.py"}` becomes `{"path": "a.py"}`.
+    ///
+    /// Walks Unicode scalars, not `Character`s: a `"` followed by a combining mark is one `Character` that is
+    /// not equal to `"`, which would lose track of where strings start and end.
     public static func pythonStyleJSON(_ json: String) -> String {
-        var out = ""
+        var out = String.UnicodeScalarView()
         var inString = false
         var escaped = false
-        for character in json {
+        for scalar in json.unicodeScalars {
             if inString {
-                out.append(character)
+                out.append(scalar)
                 if escaped {
                     escaped = false
-                } else if character == "\\" {
+                } else if scalar == "\\" {
                     escaped = true
-                } else if character == "\"" {
+                } else if scalar == "\"" {
                     inString = false
                 }
                 continue
             }
-            switch character {
+            switch scalar {
             case "\"":
                 inString = true
-                out.append(character)
+                out.append(scalar)
             case ",":
-                out += ", "
+                out.append(contentsOf: ", ".unicodeScalars)
             case ":":
-                out += ": "
+                out.append(contentsOf: ": ".unicodeScalars)
+            case " ", "\t", "\n", "\r":
+                break
             default:
-                if !character.isWhitespace { out.append(character) }
+                out.append(scalar)
             }
         }
-        return out
+        return String(out)
     }
 
     /// Rewrites the template messages the callers built, before the tools injection.

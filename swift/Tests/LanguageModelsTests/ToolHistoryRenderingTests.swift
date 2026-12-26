@@ -64,6 +64,15 @@ struct ToolHistoryRenderingTests {
         #expect(ToolHistoryRendering.pythonStyleJSON("{}") == "{}")
     }
 
+    // A `"` followed by a combining mark, ZWJ or emoji modifier is one `Character` but two scalars.
+    @Test("pythonStyleJSON keeps strings that start with a combining mark, ZWJ or skin-tone modifier intact")
+    func pythonStyleJSONCombiningMarks() {
+        for mark in ["\u{0301}", "\u{200D}", "\u{1F3FD}", "\u{FE0F}"] {
+            let json = "{\"q\":\"\(mark)x, y\",\"n\":1}"
+            #expect(ToolHistoryRendering.pythonStyleJSON(json) == "{\"q\": \"\(mark)x, y\", \"n\": 1}")
+        }
+    }
+
     // MARK: - callText
 
     @Test("callText writes a call between the markers, arguments in Python's spacing")
