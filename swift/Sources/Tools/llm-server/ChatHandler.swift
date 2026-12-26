@@ -727,6 +727,10 @@ func runStreamingLoop(
     let isRaw = chatRequest.raw == true || (prepared.outputSchema != nil && !isForced)
     var forcedText = ""
     var timedOut = false
+    // A reply that ends in a throw, such as a hang-up, still flushes the tool call parser, so --log-tool-call-text
+    // logs the block the reply was cut off in.
+    var isToolParserFlushed = false
+    defer { if !isToolParserFlushed { _ = toolParser?.flush() } }
 
     // Process tool parser events: emit text as content, tool calls as deltas
     func emitToolEvents(_ events: [ToolCallParser.Event]) async throws {
@@ -814,8 +818,10 @@ func runStreamingLoop(
         }
 
         if var tp = toolParser {
-            try await emitToolEvents(tp.flush())
+            let events = tp.flush()
             toolParser = tp
+            isToolParserFlushed = true
+            try await emitToolEvents(events)
         }
     }
 

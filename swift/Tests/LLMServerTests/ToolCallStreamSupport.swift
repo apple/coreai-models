@@ -11,15 +11,17 @@ import Tokenizers
 
 @testable import llm_server
 
-/// A server over a stub engine whose tokenizer has `<tool_call>` and `</tool_call>` as special tokens.
-func makeState() async throws -> ServerState {
+/// A server over a stub engine whose tokenizer has `<tool_call>` and `</tool_call>` as special tokens, logging
+/// tool call blocks to `toolCallBlockLog`.
+func makeState(toolCallBlockLog: (@Sendable (String) -> Void)? = nil) async throws -> ServerState {
     let directory = try ByteLevelTokenizerFixture.directory(
         chatTemplate: ImageInputTests.textTemplate, additionalSpecialTokens: ["<tool_call>", "</tool_call>"])
     defer { try? FileManager.default.removeItem(at: directory) }
-    let config = ServerConfig(
+    var config = ServerConfig(
         modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
         defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
         vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+    config.toolCallBlockLog = toolCallBlockLog
     return ServerState(
         engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
 }
