@@ -6,6 +6,7 @@
 import CoreAILMCommon
 import CoreAILanguageModels
 import Foundation
+import Synchronization
 import TestUtilities
 import Testing
 import Tokenizers
@@ -100,7 +101,8 @@ struct ToolChoiceTests {
         func reply(_ text: String, finish: String, mode: ToolCallMode) -> ChatReply {
             chatReply(
                 text: text, finishReason: finish, raw: false, toolCallMode: mode, thinkingFormat: thinking,
-                promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode))
+                promptOpensReasoning: false,
+                toolCallParser: state.makeToolCallParser(in: mode, tools: nil, requestID: "test"))
         }
         let forced = ToolCallMode.forced(schema: "{}")
         let complete = reply(#"[{"name":"get_weather","arguments":{"city":"Paris"}}]"#, finish: "stop", mode: forced)
@@ -122,7 +124,8 @@ struct ToolChoiceTests {
         func reply(_ text: String, mode: ToolCallMode, raw: Bool = false) -> ChatReply {
             chatReply(
                 text: text, finishReason: "stop", raw: raw, toolCallMode: mode, thinkingFormat: thinking,
-                promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode))
+                promptOpensReasoning: false,
+                toolCallParser: state.makeToolCallParser(in: mode, tools: nil, requestID: "test"))
         }
         let disabled = reply(block, mode: .disabled)
         #expect(disabled.toolCalls == nil)
@@ -219,5 +222,71 @@ struct ToolChoiceTests {
         } catch ServerError.badRequest(let message) {
             #expect(message.contains("tool_choice") && message.contains("guided generation"))
         }
+    }
+
+    @Test("Qwen3-Coder arguments are read by the request's tool schemas, streamed or not")
+    func argumentsFollowRequestSchemas() async throws {
+        let state = try await makeState()
+        let edit =
+            #"{"type":"function","function":{"name":"Edit","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"enum":[true,false]}}}}}"#
+        let write =
+            #"{"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}}}}}"#
+        let req = try request(tools(edit, write))
+        let text =
+            "<tool_call>\n<function=Edit>\n<parameter=file_path>\n/a.tex\n</parameter>\n<parameter=old_string>\n"
+            + "  x\n</parameter>\n<parameter=new_string>\n  y\n</parameter>\n<parameter=replace_all>\nFalse\n"
+            + "</parameter>\n</function>\n</tool_call>"
+            + "<tool_call>\n<function=Write>\n<parameter=file_path>\n/n.txt\n</parameter>\n<parameter=content>\n"
+            + "9366754\n</function>\n</tool_call>"
+        let expected = [
+            #"{"file_path":"\/a.tex","new_string":"  y","old_string":"  x","replace_all":false}"#,
+            #"{"content":"9366754","file_path":"\/n.txt"}"#,
+        ]
+        let mode = ToolCallMode.auto(parallel: true)
+        let reply = chatReply(
+            text: text, finishReason: "stop", raw: false, toolCallMode: mode, thinkingFormat: thinking,
+            promptOpensReasoning: false,
+            toolCallParser: state.makeToolCallParser(in: mode, tools: req.tools, requestID: "test"))
+        #expect(reply.toolCalls?.map(\.function.arguments) == expected)
+
+        let pieces = stride(from: 0, to: text.count, by: 5).map { start in
+            String(text.dropFirst(start).prefix(5))
+        }
+        let (deltas, _) = try await streamDeltas(pieces, mode: mode, request: req, state: state)
+        #expect(deltas.flatMap { $0.toolCalls ?? [] }.compactMap(\.function?.arguments) == expected)
+    }
+
+    @Test("--log-tool-call-text logs each block's text as written and the arguments read from it")
+    func toolCallBlockLog() throws {
+        let blocks = Mutex<[ToolCallParser.Block]>([])
+        var parser = ToolCallParser(
+            format: .xmlFunction, onBlock: { block in blocks.withLock { $0.append(block) } })
+        _ = parser.consume("<tool_call>\n<function=Write>\n<parameter=path>\n/a\n</function>\n</tool_call>")
+        let block = try #require(blocks.withLock { $0.first })
+        #expect(
+            toolCallBlockLogLine(block, requestID: "r1")
+                == #"[r1] tool call block: {"calls":[{"arguments":"{\"path\":\"\\/a\"}","name":"Write"}],"#
+                + #""closed":true,"text":"\n<function=Write>\n<parameter=path>\n/a\n</function>\n"}"#)
+    }
+
+    @Test("--log-tool-call-text logs the block a streamed reply is in when sending it fails")
+    func toolCallBlockLogOnThrow() async throws {
+        struct HungUp: Error {}
+        let lines = Mutex<[String]>([])
+        let state = try await makeState(toolCallBlockLog: { line in lines.withLock { $0.append(line) } })
+        let mode = ToolCallMode.auto(parallel: true)
+        // The piece's text before the block is sent, and fails, after the parser has gone into the block.
+        let started = StartedDecode(
+            tokens: ScriptedStream(pieces: ["Hi <tool_call>\n<function=Bash>", "\n<parameter=command>\nls"]),
+            start: SuspendingClock().now)
+        await #expect(throws: HungUp.self) {
+            _ = try await runStreamingLoop(
+                started: started, prepared: preparedStream(mode: mode), chatRequest: try request(""),
+                state: state, emit: { _ in throw HungUp() })
+        }
+        #expect(
+            lines.withLock { $0 } == [
+                #"[test] tool call block: {"calls":[],"closed":false,"text":"\n<function=Bash>"}"#
+            ])
     }
 }

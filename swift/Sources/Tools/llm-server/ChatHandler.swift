@@ -284,7 +284,8 @@ func runChatCompletion(
         hasOutputSchema: prepared.outputSchema != nil, thinkingFormat: state.thinkingFormat,
         promptOpensReasoning: prepared.promptOpensReasoning,
         exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode),
-        toolCallParser: state.makeToolCallParser(in: prepared.toolCallMode))
+        toolCallParser: state.makeToolCallParser(
+            in: prepared.toolCallMode, tools: chatRequest.tools, requestID: requestID))
     if let calls = reply.toolCalls { state.recordToolCalls(calls.map(\.function.name)) }
 
     let prefillTps = promptSeconds > 0 ? Double(promptTokens.count) / promptSeconds : 0
@@ -714,7 +715,8 @@ func runStreamingLoop(
     var thinkParser = ThinkTagParser(
         format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning,
         exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode))
-    var toolParser = state.makeToolCallParser(in: prepared.toolCallMode)
+    var toolParser = state.makeToolCallParser(
+        in: prepared.toolCallMode, tools: chatRequest.tools, requestID: prepared.requestID)
     var tokenCount = 0
     var hasToolCalls = false
     var toolCallIndex = 0
@@ -725,6 +727,10 @@ func runStreamingLoop(
     let isRaw = chatRequest.raw == true || (prepared.outputSchema != nil && !isForced)
     var forcedText = ""
     var timedOut = false
+    // A reply that ends in a throw, such as a hang-up, still flushes the tool call parser, so --log-tool-call-text
+    // logs the block the reply was cut off in.
+    var isToolParserFlushed = false
+    defer { if !isToolParserFlushed { _ = toolParser?.flush() } }
 
     // Process tool parser events: emit text as content, tool calls as deltas
     func emitToolEvents(_ events: [ToolCallParser.Event]) async throws {
@@ -812,8 +818,10 @@ func runStreamingLoop(
         }
 
         if var tp = toolParser {
-            try await emitToolEvents(tp.flush())
+            let events = tp.flush()
             toolParser = tp
+            isToolParserFlushed = true
+            try await emitToolEvents(events)
         }
     }
 

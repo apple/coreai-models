@@ -280,13 +280,15 @@ public struct CoreAILanguageModel: LanguageModel {
 
             let toolPlan = try Self.toolCallingPlan(
                 mode: request.generationOptions.toolCallingMode, enabledTools: request.enabledToolDefinitions)
+            let tools = toolPlan.renderedTools.map(OfferedTool.init)
+            let argumentTypes = Self.toolArgumentTypes(tools)
 
             let promptTokens: [Int]
             do {
                 promptTokens = try Self.makeTokens(
                     from: Array(request.transcript),
                     using: model.tokenizer,
-                    tools: toolPlan.renderedTools,
+                    tools: tools,
                     toolCallDetection: model.toolCallDetection,
                     reasoningEffort: reasoningEffort,
                     component: "CoreAIExecutor"
@@ -352,6 +354,7 @@ public struct CoreAILanguageModel: LanguageModel {
                         samplingConfig: effectiveSamplingConfig,
                         maxTokens: maxTokens,
                         toolPlan: toolPlan,
+                        argumentTypes: argumentTypes,
                         channel: channel
                     )
                 }
@@ -403,10 +406,14 @@ public struct CoreAILanguageModel: LanguageModel {
 
         /// The parser that turns tool call markup in a reply into tool calls: nil when the model has no
         /// tool call format, or when `plan` does not parse tool calls, so the markup stays text.
-        static func toolCallParser(for detection: ToolCallDetection?, plan: ToolCallingPlan) -> ToolCallParser? {
+        static func toolCallParser(
+            for detection: ToolCallDetection?, plan: ToolCallingPlan,
+            argumentTypes: ToolArgumentTypes = ToolArgumentTypes()
+        ) -> ToolCallParser? {
             guard plan.parsesToolCalls, let detection else { return nil }
             return ToolCallParser(
-                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format)
+                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format,
+                argumentTypes: argumentTypes)
         }
 
         /// Throws `contextSizeExceeded` when a prompt of `promptTokenCount` tokens leaves no room for
@@ -450,6 +457,7 @@ public struct CoreAILanguageModel: LanguageModel {
             samplingConfig: SamplingConfiguration,
             maxTokens: Int,
             toolPlan: ToolCallingPlan,
+            argumentTypes: ToolArgumentTypes,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
             let tokenizer = model.tokenizer
@@ -478,7 +486,8 @@ public struct CoreAILanguageModel: LanguageModel {
                     promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
                 toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
-            var toolCallParser = Self.toolCallParser(for: model.toolCallDetection, plan: toolPlan)
+            var toolCallParser = Self.toolCallParser(
+                for: model.toolCallDetection, plan: toolPlan, argumentTypes: argumentTypes)
             var generatedTokenCount: Int = 0
             var reasoningTokenCount: Int = 0
 
@@ -799,7 +808,7 @@ public struct CoreAILanguageModel: LanguageModel {
         static func makeTokens(
             from entries: [Transcript.Entry],
             using tokenizer: any Tokenizer,
-            tools: [Transcript.ToolDefinition] = [],
+            tools: [OfferedTool] = [],
             toolCallDetection: ToolCallDetection? = nil,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
@@ -864,30 +873,46 @@ public struct CoreAILanguageModel: LanguageModel {
         /// Converts a `ToolDefinition` into the `ToolSpec` format expected by
         /// `applyChatTemplate`. Parameters are decoded into a typed `JSONValue`
         /// tree — avoids passing raw `Any` through the codebase.
-        private static func makeToolSpec(from definition: Transcript.ToolDefinition) -> ToolSpec? {
-            guard
-                let schemaData = try? JSONEncoder().encode(definition.parameters),
-                let rawObj = try? JSONSerialization.jsonObject(with: schemaData),
-                let dict = rawObj as? [String: Any]
-            else {
+        private static func makeToolSpec(from tool: OfferedTool) -> ToolSpec? {
+            guard let dict = tool.parameters else {
                 CLILogger.log(
-                    "Failed to encode parameters for tool '\(definition.name)'",
+                    "Failed to encode parameters for tool '\(tool.definition.name)'",
                     component: "CoreAIExecutor")
                 return nil
             }
             let function: [String: any Sendable] = [
-                "name": definition.name,
-                "description": definition.description,
+                "name": tool.definition.name,
+                "description": tool.definition.description,
                 "parameters": dict.mapValues { JSONValue($0).sendable },
             ]
             return ["type": "function", "function": function]
+        }
+
+        /// A tool the request offers, with its `parameters` schema decoded once for the prompt and the tool call
+        /// parser.
+        struct OfferedTool {
+            let definition: Transcript.ToolDefinition
+            /// The `parameters` schema as a JSON object, or nil when it does not encode as one.
+            let parameters: [String: Any]?
+
+            init(_ definition: Transcript.ToolDefinition) {
+                self.definition = definition
+                parameters = (try? JSONEncoder().encode(definition.parameters)).flatMap {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                }
+            }
+        }
+
+        /// The parameter types of `tools`, from each one's `parameters` schema.
+        static func toolArgumentTypes(_ tools: [OfferedTool]) -> ToolArgumentTypes {
+            ToolArgumentTypes(schemas: tools.map { (name: $0.definition.name, parameters: $0.parameters) })
         }
 
         /// Typed, `Sendable` representation of an arbitrary JSON value.
         ///
         /// Bridges the `NSObject`-bridged output of `JSONSerialization` into an
         /// explicit Swift enum so nothing untyped escapes into the rest of the code.
-        private indirect enum JSONValue: Sendable {
+        indirect enum JSONValue: Sendable {
             case string(String)
             case int(Int)
             case double(Double)
