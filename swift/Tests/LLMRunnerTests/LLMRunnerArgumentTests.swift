@@ -5,6 +5,7 @@
 
 import ArgumentParser
 import CoreAILanguageModels
+import CoreAIShared
 import Foundation
 import Testing
 
@@ -266,6 +267,37 @@ struct LLMRunnerArgumentTests {
             """
         try metadata.write(to: dir.appending(path: "metadata.json"), atomically: true, encoding: .utf8)
         return try LanguageModelBundle(at: dir)
+    }
+
+    @Test("--image-strategy parses each strategy, rejects anything else, and reaches the engine options")
+    func imageStrategyReachesEngineOptions() throws {
+        let root = FileManager.default.temporaryDirectory.appending(
+            path: "LLMRunnerArgumentTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try Self.llmBundle(named: "plain", ngramHash: false, in: root)
+
+        let unset = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])
+        #expect(unset.imageStrategy == nil)
+        #expect(unset.plainEngineOptions(bundle: bundle).imageStrategy == nil)
+
+        for (value, expected) in [("stretch", ImageStrategy.stretch), ("center_crop", .centerCrop), ("pad", .pad)] {
+            let runner = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--image-strategy", value])
+            #expect(runner.imageStrategy == expected)
+            #expect(runner.plainEngineOptions(bundle: bundle).imageStrategy == expected)
+        }
+        #expect(throws: (any Error).self) {
+            try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--image-strategy", "crop"])
+        }
+    }
+
+    @Test("--image-strategy warns on a static-shape VLM only, and only when given")
+    func imageStrategyIgnoredWarning() throws {
+        let given = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--image-strategy", "pad"])
+        #expect(given.imageStrategyIgnoredWarning(tokenMerge: .decoderGather)?.contains("--image-strategy") == true)
+        #expect(given.imageStrategyIgnoredWarning(tokenMerge: .separateEmbedding) == nil)
+
+        let unset = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])
+        #expect(unset.imageStrategyIgnoredWarning(tokenMerge: .decoderGather) == nil)
     }
 
     @Test("speculative decoding refuses a target or draft bundle that declares language.ngram_hash")

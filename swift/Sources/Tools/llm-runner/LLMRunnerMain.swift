@@ -1038,6 +1038,37 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
     }
 
+    /// The options `runModel` creates its engine with, for text and vision-language bundles.
+    func plainEngineOptions(bundle: LanguageModelBundle) -> EngineOptions {
+        // Resolve chunking config with CLI flags taking precedence over metadata.json.
+        // A nil result preserves the lower layers (deprecated env var, memory-based default).
+        // Applies to both the standard LLM path (EngineFactory) and the VLM engine.
+        let resolvedChunkSize = chunkSize ?? bundle.language.prefillChunkSize
+        let resolvedChunkThreshold = chunkThreshold ?? bundle.language.prefillChunkThreshold
+
+        return EngineOptions(
+            variant: inferenceEngineVariant,
+            kvCacheStrategy: kvCacheStrategy,
+            kvCacheSize: kvCacheInitialCapacity,
+            prefillChunkSize: resolvedChunkSize,
+            prefillChunkThreshold: resolvedChunkThreshold,
+            prefillGraphPolicy: prefillGraphPolicy,
+            tensorData: bundle.tensorData,
+            prefixCacheBytes: prefixCache.memoryBytes(defaultMB: 0),
+            prefixCacheDiskBytes: prefixCache.diskBytes,
+            prefixCacheDirectory: prefixCache.diskBytes > 0
+                ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil,
+            imageStrategy: imageStrategy
+        )
+    }
+
+    /// A warning that `--image-strategy` does not apply, or nil when it does or was not given. A
+    /// `decoder_gather` bundle runs on the static-shape engine, which always letterboxes.
+    func imageStrategyIgnoredWarning(tokenMerge: VisionTokenMerge?) -> String? {
+        guard imageStrategy != nil, tokenMerge == .decoderGather else { return nil }
+        return "Warning: the static-shape engine ignores --image-strategy. It always letterboxes images."
+    }
+
     func runModel(path modelFile: String, resolver: ModelPaths) async throws {
         // Decide whether this run scores a forced continuation, refusing options that would skip
         // the scoring. Done before the model loads, so a bad combination fails fast.
@@ -1195,25 +1226,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Create inference engine
         CLILogger.log("Creating inference engine...", component: "Main")
 
-        // Resolve chunking config with CLI flags taking precedence over metadata.json.
-        // A nil result preserves the lower layers (deprecated env var, memory-based default).
-        // Applies to both the standard LLM path (EngineFactory) and the VLM engine below.
-        let resolvedChunkSize = chunkSize ?? bundle.language.prefillChunkSize
-        let resolvedChunkThreshold = chunkThreshold ?? bundle.language.prefillChunkThreshold
-
-        let engineOptions = EngineOptions(
-            variant: inferenceEngineVariant,
-            kvCacheStrategy: kvCacheStrategy,
-            kvCacheSize: kvCacheInitialCapacity,
-            prefillChunkSize: resolvedChunkSize,
-            prefillChunkThreshold: resolvedChunkThreshold,
-            prefillGraphPolicy: prefillGraphPolicy,
-            tensorData: bundle.tensorData,
-            prefixCacheBytes: prefixCache.memoryBytes(defaultMB: 0),
-            prefixCacheDiskBytes: prefixCache.diskBytes,
-            prefixCacheDirectory: prefixCache.diskBytes > 0
-                ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil
-        )
+        let engineOptions = plainEngineOptions(bundle: bundle)
 
         measurement?.begin("prepare")
         // Parallel loading: engine compilation + tokenizer are independent.
@@ -1249,6 +1262,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Validate that the sampling strategy is supported by this engine
         try inferenceEngine.validateSamplingStrategy(samplingConfiguration)
         if let warning = prefixCache.ignoredWarning(cacheEnabled: inferenceEngine.prefixCacheEnabled) {
+            print(warning)
+        }
+        if let warning = imageStrategyIgnoredWarning(tokenMerge: bundle.visionConfig?.tokenMerge) {
             print(warning)
         }
 
