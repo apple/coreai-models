@@ -100,7 +100,7 @@ struct ToolChoiceTests {
         func reply(_ text: String, finish: String, mode: ToolCallMode) -> ChatReply {
             chatReply(
                 text: text, finishReason: finish, raw: false, toolCallMode: mode, thinkingFormat: thinking,
-                promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode))
+                promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode, tools: nil))
         }
         let forced = ToolCallMode.forced(schema: "{}")
         let complete = reply(#"[{"name":"get_weather","arguments":{"city":"Paris"}}]"#, finish: "stop", mode: forced)
@@ -122,7 +122,7 @@ struct ToolChoiceTests {
         func reply(_ text: String, mode: ToolCallMode, raw: Bool = false) -> ChatReply {
             chatReply(
                 text: text, finishReason: "stop", raw: raw, toolCallMode: mode, thinkingFormat: thinking,
-                promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode))
+                promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode, tools: nil))
         }
         let disabled = reply(block, mode: .disabled)
         #expect(disabled.toolCalls == nil)
@@ -219,5 +219,36 @@ struct ToolChoiceTests {
         } catch ServerError.badRequest(let message) {
             #expect(message.contains("tool_choice") && message.contains("guided generation"))
         }
+    }
+
+    @Test("Qwen3-Coder arguments are read by the request's tool schemas, streamed or not")
+    func argumentsFollowRequestSchemas() async throws {
+        let state = try await makeState()
+        let edit =
+            #"{"type":"function","function":{"name":"Edit","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}}}}"#
+        let write =
+            #"{"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}}}}}"#
+        let req = try request(tools(edit, write))
+        let text =
+            "<tool_call>\n<function=Edit>\n<parameter=file_path>\n/a.tex\n</parameter>\n<parameter=old_string>\n"
+            + "  x\n</parameter>\n<parameter=new_string>\n  y\n</parameter>\n<parameter=replace_all>\nFalse\n"
+            + "</parameter>\n</function>\n</tool_call>"
+            + "<tool_call>\n<function=Write>\n<parameter=file_path>\n/n.txt\n</parameter>\n<parameter=content>\n"
+            + "9366754\n</function>\n</tool_call>"
+        let expected = [
+            #"{"file_path":"\/a.tex","new_string":"  y","old_string":"  x","replace_all":false}"#,
+            #"{"content":"9366754","file_path":"\/n.txt"}"#,
+        ]
+        let mode = ToolCallMode.auto(parallel: true)
+        let reply = chatReply(
+            text: text, finishReason: "stop", raw: false, toolCallMode: mode, thinkingFormat: thinking,
+            promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: mode, tools: req.tools))
+        #expect(reply.toolCalls?.map(\.function.arguments) == expected)
+
+        let pieces = stride(from: 0, to: text.count, by: 5).map { start in
+            String(text.dropFirst(start).prefix(5))
+        }
+        let (deltas, _) = try await streamDeltas(pieces, mode: mode, request: req, state: state)
+        #expect(deltas.flatMap { $0.toolCalls ?? [] }.compactMap(\.function?.arguments) == expected)
     }
 }

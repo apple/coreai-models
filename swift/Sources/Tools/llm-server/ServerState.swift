@@ -330,19 +330,25 @@ final class ServerState: @unchecked Sendable {
         ThinkTagParser.ExitMarker.forToolCalls(toolCallDetection, offered: parsesToolCalls(in: mode))
     }
 
-    /// A tool call parser for a reply in `mode`, or nil when it is not parsed for tool calls.
-    func makeToolCallParser(in mode: ToolCallMode) -> ToolCallParser? {
-        parsesToolCalls(in: mode) ? makeToolCallParser() : nil
-    }
-
-    /// A tool call parser for the model's tool call format, or nil when it has none.
-    func makeToolCallParser() -> ToolCallParser? {
-        guard let detection = toolCallDetection else { return nil }
+    /// A tool call parser for a reply in `mode`, or nil when it is not parsed for tool calls. `tools` are the
+    /// request's: their parameter schemas decide how an argument the model writes as text is read.
+    func makeToolCallParser(in mode: ToolCallMode, tools: [ToolDefinition]?) -> ToolCallParser? {
+        guard parsesToolCalls(in: mode), let detection = toolCallDetection else { return nil }
+        let argumentTypes = ToolArgumentTypes(
+            schemas: (tools ?? []).map { tool in
+                (name: tool.function.name, parametersJSON: tool.function.parameters.flatMap(Self.encodedSchema))
+            })
         return ToolCallParser(
             openMarker: detection.openMarker,
             closeMarker: detection.closeMarker,
-            format: detection.format
+            format: detection.format,
+            argumentTypes: argumentTypes
         )
+    }
+
+    /// A tool's `parameters` schema as JSON, or nil when it does not encode.
+    private static func encodedSchema(_ schema: JSONValue) -> Data? {
+        try? JSONEncoder().encode(schema)
     }
 
     /// Prepare engine for a new request. Returns the number of prefix tokens reused.

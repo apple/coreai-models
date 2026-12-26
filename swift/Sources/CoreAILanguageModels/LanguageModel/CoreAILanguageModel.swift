@@ -403,10 +403,14 @@ public struct CoreAILanguageModel: LanguageModel {
 
         /// The parser that turns tool call markup in a reply into tool calls: nil when the model has no
         /// tool call format, or when `plan` does not parse tool calls, so the markup stays text.
-        static func toolCallParser(for detection: ToolCallDetection?, plan: ToolCallingPlan) -> ToolCallParser? {
+        static func toolCallParser(
+            for detection: ToolCallDetection?, plan: ToolCallingPlan,
+            argumentTypes: ToolArgumentTypes = ToolArgumentTypes()
+        ) -> ToolCallParser? {
             guard plan.parsesToolCalls, let detection else { return nil }
             return ToolCallParser(
-                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format)
+                openMarker: detection.openMarker, closeMarker: detection.closeMarker, format: detection.format,
+                argumentTypes: argumentTypes)
         }
 
         /// Throws `contextSizeExceeded` when a prompt of `promptTokenCount` tokens leaves no room for
@@ -478,7 +482,9 @@ public struct CoreAILanguageModel: LanguageModel {
                     promptTokens, tokenizer: tokenizer, format: model.thinkingFormat),
                 toolCallDetection: model.toolCallDetection, offersTools: offersTools)
             // Routes tool call markup to .toolCalls(...) channel events.
-            var toolCallParser = Self.toolCallParser(for: model.toolCallDetection, plan: toolPlan)
+            var toolCallParser = Self.toolCallParser(
+                for: model.toolCallDetection, plan: toolPlan,
+                argumentTypes: Self.toolArgumentTypes(toolPlan.renderedTools))
             var generatedTokenCount: Int = 0
             var reasoningTokenCount: Int = 0
 
@@ -866,7 +872,7 @@ public struct CoreAILanguageModel: LanguageModel {
         /// tree — avoids passing raw `Any` through the codebase.
         private static func makeToolSpec(from definition: Transcript.ToolDefinition) -> ToolSpec? {
             guard
-                let schemaData = try? JSONEncoder().encode(definition.parameters),
+                let schemaData = parametersJSON(of: definition),
                 let rawObj = try? JSONSerialization.jsonObject(with: schemaData),
                 let dict = rawObj as? [String: Any]
             else {
@@ -881,6 +887,16 @@ public struct CoreAILanguageModel: LanguageModel {
                 "parameters": dict.mapValues { JSONValue($0).sendable },
             ]
             return ["type": "function", "function": function]
+        }
+
+        /// A tool's `parameters` schema as JSON, or nil when it does not encode.
+        private static func parametersJSON(of definition: Transcript.ToolDefinition) -> Data? {
+            try? JSONEncoder().encode(definition.parameters)
+        }
+
+        /// The parameter types of `tools`, from each one's `parameters` schema.
+        static func toolArgumentTypes(_ tools: [Transcript.ToolDefinition]) -> ToolArgumentTypes {
+            ToolArgumentTypes(schemas: tools.map { (name: $0.name, parametersJSON: parametersJSON(of: $0)) })
         }
 
         /// Typed, `Sendable` representation of an arbitrary JSON value.

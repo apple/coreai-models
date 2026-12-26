@@ -284,7 +284,7 @@ func runChatCompletion(
         hasOutputSchema: prepared.outputSchema != nil, thinkingFormat: state.thinkingFormat,
         promptOpensReasoning: prepared.promptOpensReasoning,
         exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode),
-        toolCallParser: state.makeToolCallParser(in: prepared.toolCallMode))
+        toolCallParser: state.makeToolCallParser(in: prepared.toolCallMode, tools: chatRequest.tools))
     if let calls = reply.toolCalls { state.recordToolCalls(calls.map(\.function.name)) }
 
     let prefillTps = promptSeconds > 0 ? Double(promptTokens.count) / promptSeconds : 0
@@ -714,7 +714,7 @@ func runStreamingLoop(
     var thinkParser = ThinkTagParser(
         format: state.thinkingFormat, startsInReasoning: prepared.promptOpensReasoning,
         exitMarker: state.reasoningExitMarker(in: prepared.toolCallMode))
-    var toolParser = state.makeToolCallParser(in: prepared.toolCallMode)
+    var toolParser = state.makeToolCallParser(in: prepared.toolCallMode, tools: chatRequest.tools)
     var tokenCount = 0
     var hasToolCalls = false
     var toolCallIndex = 0
