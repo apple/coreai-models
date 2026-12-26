@@ -9,7 +9,7 @@ import Foundation
 public enum FrameSamplingStrategy: Sendable {
     /// N evenly-spaced frames across the video duration.
     case uniform(count: Int)
-    /// One frame every `rate` seconds, capped at `maxFrames`.
+    /// `rate` frames per second (one frame every `1 / rate` seconds), capped at `maxFrames`.
     case fps(rate: Double, maxFrames: Int)
 
     /// Return the same strategy with the frame count overridden.

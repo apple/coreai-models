@@ -8,8 +8,8 @@
 CLI:
     uv run coreai.model.registry --list-families --type llm
     uv run coreai.model.registry --list-models --type llm --platform iOS
-    uv run coreai.model.registry --model-info qwen3-0.6b --platform iOS --json
-    uv run coreai.model.registry --model-info qwen3-0.6b --platform iOS --as-export-args
+    uv run coreai.model.registry --model-info qwen3-0.6b --type llm --platform iOS --json
+    uv run coreai.model.registry --model-info qwen3-0.6b --type llm --platform iOS --as-export-args
     uv run coreai.model.registry --list-models --type utility
     uv run coreai.model.registry --model-info clip-vit-b32 --type utility --as-export-args
 
@@ -1655,7 +1655,7 @@ def _action_summary() -> None:
     print("  coreai.model.registry --list-models --type llm")
     print("  coreai.model.registry --list-models --type utility")
     print("  coreai.model.registry --list-families --type llm")
-    print("  coreai.model.registry --model-info qwen3-0.6b --platform iOS")
+    print("  coreai.model.registry --model-info qwen3-0.6b --type llm --platform iOS")
     print("  coreai.model.registry --model-info clip-vit-b32 --type utility --as-export-args")
     print("  coreai.model.registry --help")
 

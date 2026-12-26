@@ -69,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         type=Path,
         help=(
-            "Path to a coreai-opt YAML config."
+            "Path to a coreai-opt YAML config. "
             "Top-level key must be 'kmeans_palettization_config' (iOS) "
             "or 'quantization_config' (macOS). See models/<family>/ in the source tree for "
             "shipped recipes. Mutually exclusive with --compression."

@@ -13,8 +13,9 @@ public enum RandomSourceType: Sendable {
 }
 
 /// Generate Gaussian noise (mean 0, stdev 1) using the specified random source.
-/// `.torch` routes through `normalArray` to match `torch.randn` (batch-16 fill),
-/// not the scalar `nextNormal()` loop.
+/// `.torch` and `.nvidia` route through `normalArray` to match the reference batch
+/// draws (`torch.randn` batch-16 fill; Philox `randn(shape)` draws the whole tensor
+/// in one call), not the scalar `nextNormal()` loop.
 public func generateNoise(count: Int, seed: UInt32, sourceType: RandomSourceType = .numPy) -> [Float] {
     switch sourceType {
     case .numPy:
@@ -25,6 +26,6 @@ public func generateNoise(count: Int, seed: UInt32, sourceType: RandomSourceType
         return rng.normalArray([count])
     case .nvidia:
         var rng = CoreAIShared.NvRandomSource(seed: seed)
-        return (0..<count).map { _ in Float(rng.nextNormal()) }
+        return rng.normalArray([count])
     }
 }

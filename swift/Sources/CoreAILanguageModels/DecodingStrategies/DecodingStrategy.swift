@@ -34,7 +34,7 @@ public struct GenerationResult: Sendable {
 ///
 /// Example with tokenizer (recommended):
 /// ```swift
-/// // Automatically includes tokenizer EOS + common EOS tokens + custom sequences
+/// // Includes the tokenizer's EOS token, any additional EOS token IDs, and custom sequences
 /// let stopSequences = StopSequences(
 ///     for: tokenizer,
 ///     additionalSequences: [[456, 789]]  // Optional custom sequences

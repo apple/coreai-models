@@ -40,4 +40,25 @@ struct LLMServerArgumentTests {
             }
         }
     }
+
+    @Test("out-of-range startup sampling defaults are refused at parse time, naming the flag")
+    func refusesOutOfRangeSamplingDefaults() throws {
+        let cases: [(flags: [String], flag: String)] = [
+            (["--temperature=-1"], "--temperature"),
+            (["--top-k", "0"], "--top-k"),
+            (["--top-p", "1.5"], "--top-p"),
+            (["--min-p", "0"], "--min-p"),
+        ]
+        for (flags, flag) in cases {
+            do {
+                _ = try LLMServer.parseAsRoot(["--model", "bundle"] + flags)
+                Issue.record("\(flags) should be refused")
+            } catch {
+                #expect("\(error)".contains(flag), "\(flags) should name \(flag), got \(error)")
+            }
+        }
+        #expect(throws: Never.self) {
+            try LLMServer.parseAsRoot(["--model", "bundle", "--top-k", "40", "--top-p", "0.9", "--min-p", "0.05"])
+        }
+    }
 }
