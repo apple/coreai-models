@@ -48,6 +48,7 @@ public final class RequestQueue: Sendable {
     /// `ServerError.queueFull` when `maxDepth` waiters are already queued, or
     /// `CancellationError` if the awaiting task is cancelled while queued.
     public func acquire() async throws -> QueuePermit {
+        if Task.isCancelled { throw CancellationError() }
         let needsWait: Bool = state.withLock { s in
             if !s.isActive {
                 s.isActive = true
@@ -55,7 +56,15 @@ public final class RequestQueue: Sendable {
             }
             return true
         }
-        if !needsWait { return QueuePermit(self) }
+        if !needsWait {
+            // Cancellation may have landed after the entry check; hand the
+            // slot on instead of returning a permit to a cancelled task.
+            if Task.isCancelled {
+                release()
+                throw CancellationError()
+            }
+            return QueuePermit(self)
+        }
 
         // Reserve a token before suspending so the cancellation handler below can
         // match this waiter even if it runs before the continuation is installed.
@@ -99,6 +108,13 @@ public final class RequestQueue: Sendable {
                 return s.waiters.remove(at: idx).cont
             }
             cont?.resume(throwing: CancellationError())
+        }
+        // release() may have granted the slot just before cancellation
+        // landed, leaving onCancel with no waiter to remove. Hand the slot
+        // to the next waiter instead of returning it to a cancelled task.
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
         }
         return QueuePermit(self)
     }
