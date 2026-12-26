@@ -8,9 +8,19 @@ import Tokenizers
 
 /// Streaming parser that detects tool call blocks in the model's token stream.
 public struct ToolCallParser: Sendable {
-    public enum Event {
+    public enum Event: Sendable {
         case text(String)
         case toolCall(id: String, name: String, argsJSON: String)
+    }
+
+    /// A tool call block as the model wrote it, and the calls read from it.
+    public struct Block: Sendable {
+        /// The text between the markers, as written.
+        public let text: String
+        /// Whether the close marker ended the block; false when the stream ended inside it.
+        public let isClosed: Bool
+        /// The `.toolCall` events read from the block; empty when it held none the format reads.
+        public let calls: [Event]
     }
 
     public enum Format: Sendable, Equatable {
@@ -25,6 +35,8 @@ public struct ToolCallParser: Sendable {
     private let format: Format
     /// The offered tools' parameter types, which decide how an XML or ATEM argument value is read.
     private let argumentTypes: ToolArgumentTypes
+    /// Called once with each block, closed or cut off by the end of the stream.
+    private let onBlock: (@Sendable (Block) -> Void)?
     private var buffer: String = ""
     private var isInsideToolCall: Bool = false
     /// Blocks emitted as `.text` because they held no call the format reads or the stream ended inside them.
@@ -38,12 +50,14 @@ public struct ToolCallParser: Sendable {
         openMarker: String = "<tool_call>",
         closeMarker: String = "</tool_call>",
         format: Format = .json,
-        argumentTypes: ToolArgumentTypes = ToolArgumentTypes()
+        argumentTypes: ToolArgumentTypes = ToolArgumentTypes(),
+        onBlock: (@Sendable (Block) -> Void)? = nil
     ) {
         self.openMarker = openMarker
         self.closeMarker = closeMarker
         self.format = format
         self.argumentTypes = argumentTypes
+        self.onBlock = onBlock
     }
 
     public mutating func consume(_ delta: String) -> [Event] {
@@ -99,11 +113,23 @@ public struct ToolCallParser: Sendable {
         }
     }
 
-    /// The events for the block `body`, closed by `close` (nil if the stream ended inside it). A block with no
-    /// call the format reads, or that never closed, is text exactly as written, markers included. If only the
-    /// part after the last open marker in `body` is a call, the part before that marker is an unread block
-    /// and text, or, when it is only whitespace, a repeated marker that is dropped.
+    /// The events for the block `body`, closed by `close` (nil if the stream ended inside it), passed once to
+    /// `onBlock`.
     private mutating func blockEvents(_ body: String, close: String?) -> [Event] {
+        let events = readBlock(body, close: close)
+        if let onBlock {
+            let calls = events.filter {
+                if case .toolCall = $0 { true } else { false }
+            }
+            onBlock(Block(text: body, isClosed: close != nil, calls: calls))
+        }
+        return events
+    }
+
+    /// A block with no call the format reads, or that never closed, is text exactly as written, markers
+    /// included. If only the part after the last open marker in `body` is a call, the part before that marker
+    /// is an unread block and text, or, when it is only whitespace, a repeated marker that is dropped.
+    private mutating func readBlock(_ body: String, close: String?) -> [Event] {
         if let close {
             let calls = readCalls(from: body)
             if !calls.isEmpty { return calls }

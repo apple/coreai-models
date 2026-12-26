@@ -5,6 +5,7 @@
 
 import Foundation
 import FoundationModels
+import Synchronization
 import Testing
 
 @testable import CoreAILanguageModels
@@ -250,5 +251,30 @@ struct ToolCallArgumentTypesTests {
         #expect(types.types(ofParameter: "command", inTool: "Bash") == [.string])
         #expect(types.types(ofParameter: "run_in_background", inTool: "Bash") == [.boolean])
         #expect(types.types(ofParameter: "timeout", inTool: "Bash") == [.integer])
+    }
+
+    @Test("onBlock sees each block's text as written, closed or not, and the calls read from it")
+    func blockObserver() throws {
+        let seen = Mutex<[ToolCallParser.Block]>([])
+        var parser = ToolCallParser(
+            format: .xmlFunction, argumentTypes: claudeCodeTypes,
+            onBlock: { block in seen.withLock { $0.append(block) } })
+        let first = "\n<function=Write>\n<parameter=content>\n7\n</function>\n"
+        let cut = "\n<function=Bash>\n<parameter=command>\nls"
+        _ = parser.consume("text <tool_call>" + first + "</tool_call> more <tool_call>" + cut)
+        _ = parser.flush()
+        let blocks = seen.withLock { $0 }
+        try #require(blocks.count == 2)
+        #expect(blocks[0].text == first)
+        #expect(blocks[0].isClosed)
+        guard case .toolCall(_, let name, let argsJSON) = try #require(blocks[0].calls.first) else {
+            Issue.record("not a call")
+            return
+        }
+        #expect(name == "Write")
+        #expect(argsJSON == #"{"content":"7"}"#)
+        #expect(blocks[1].text == cut)
+        #expect(!blocks[1].isClosed)
+        #expect(blocks[1].calls.isEmpty)
     }
 }

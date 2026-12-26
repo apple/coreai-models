@@ -32,6 +32,8 @@ struct ServerConfig: Sendable {
     var requestTimeout: Duration? = nil
     /// Whether a slow non-streamed reply pads with spaces so a hang-up cancels it (`--pad-slow-replies`).
     var padsSlowReplies = false
+    /// Whether each tool call block's text and the calls read from it go to stderr (`--log-tool-call-text`).
+    var logsToolCallText = false
 }
 
 // MARK: - Server Stats
@@ -331,18 +333,24 @@ final class ServerState: @unchecked Sendable {
     }
 
     /// A tool call parser for a reply in `mode`, or nil when it is not parsed for tool calls. `tools` are the
-    /// request's: their parameter schemas decide how an argument the model writes as text is read.
-    func makeToolCallParser(in mode: ToolCallMode, tools: [ToolDefinition]?) -> ToolCallParser? {
+    /// request's: their parameter schemas decide how an argument the model writes as text is read. With
+    /// `--log-tool-call-text`, each block is logged under `requestID`.
+    func makeToolCallParser(in mode: ToolCallMode, tools: [ToolDefinition]?, requestID: String) -> ToolCallParser? {
         guard parsesToolCalls(in: mode), let detection = toolCallDetection else { return nil }
         let argumentTypes = ToolArgumentTypes(
             schemas: (tools ?? []).map { tool in
                 (name: tool.function.name, parametersJSON: tool.function.parameters.flatMap(Self.encodedSchema))
             })
+        var onBlock: (@Sendable (ToolCallParser.Block) -> Void)? = nil
+        if config.logsToolCallText {
+            onBlock = { @Sendable block in logToolCallBlock(block, requestID: requestID) }
+        }
         return ToolCallParser(
             openMarker: detection.openMarker,
             closeMarker: detection.closeMarker,
             format: detection.format,
-            argumentTypes: argumentTypes
+            argumentTypes: argumentTypes,
+            onBlock: onBlock
         )
     }
 
@@ -607,4 +615,28 @@ final class RequestAccess: Sendable {
         lease?.release()
         permit?.release()
     }
+}
+
+/// Writes `block` to stderr as one line of JSON (`--log-tool-call-text`).
+private func logToolCallBlock(_ block: ToolCallParser.Block, requestID: String) {
+    guard let line = toolCallBlockLogLine(block, requestID: requestID) else { return }
+    FileHandle.standardError.write(Data((line + "\n").utf8))
+}
+
+/// `block` as a log line: the request, then JSON with the text the model wrote, whether its close marker ended
+/// it, and the calls read from it with their arguments.
+func toolCallBlockLogLine(_ block: ToolCallParser.Block, requestID: String) -> String? {
+    let calls: [[String: String]] = block.calls.compactMap { event in
+        switch event {
+        case .toolCall(_, let name, let argsJSON): ["name": name, "arguments": argsJSON]
+        case .text: nil
+        }
+    }
+    let record: [String: Any] = ["closed": block.isClosed, "text": block.text, "calls": calls]
+    guard
+        let data = try? JSONSerialization.data(
+            withJSONObject: record, options: [.sortedKeys, .withoutEscapingSlashes]),
+        let json = String(data: data, encoding: .utf8)
+    else { return nil }
+    return "[\(requestID)] tool call block: \(json)"
 }
