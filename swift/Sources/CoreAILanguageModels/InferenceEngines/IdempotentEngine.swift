@@ -5,8 +5,28 @@
 
 // MARK: - Idempotent Engine
 
+/// The engine-specific state of one session: KV caches, recurrent states, anything the model binds.
+package protocol SessionStateStore: AnyObject {
+    /// Whether the store holds recurrent state that cannot be rewound partway.
+    var hasNonTruncatableStates: Bool { get }
+    /// Whether the states, with `processed` positions written, can be rewound to `target`, when the
+    /// forward that restarts there runs in batches of `alignment` positions.
+    func canRewind(from processed: Int, to target: Int, alignment: Int) -> Bool
+    /// Clears every state, as for a restart at position 0.
+    func reset()
+    /// Bytes held by the states at their current capacity.
+    var estimatedBytes: Int { get }
+}
+
+/// One conversation's state on an idempotent engine: a cursor plus the engine's state store.
+package protocol IdempotentSession: AnyObject {
+    associatedtype Store: SessionStateStore
+    var cursor: SessionCursor { get }
+    var store: Store { get }
+}
+
 /// An inference engine that keeps a request's KV cache and history in a
-/// caller-owned `GenerationSessionState` instead of on the engine, so one engine
+/// caller-owned session (`Session`) instead of on the engine, so one engine
 /// can serve independent sessions. Detected with `engine is any IdempotentEngine`
 /// (like `ConstrainedGenerationCapable`).
 ///
@@ -28,16 +48,19 @@
 /// - Sessions do not affect each other. The engine-level `lastPrefixHitCount` reports only the
 ///   session that ran last.
 package protocol IdempotentEngine: InferenceEngine {
-    /// Mint a fresh, independent per-request state (fresh KV cache + empty history).
-    func makeSessionState() throws -> GenerationSessionState
+    /// The engine's session type.
+    associatedtype Session: IdempotentSession
+
+    /// Mint a fresh, independent per-request state (fresh states + empty history).
+    func makeSessionState() throws -> Session
 
     /// Generate over the given session: resolve any reusable prefix from the
-    /// session's `history`, run the model, and advance the session's cursor and
+    /// session cursor's `history`, run the model, and advance the session's cursor and
     /// history as generation proceeds. Returns the output sequence, which yields
     /// each generated token and, when `inferenceOptions` requests it, its logits.
     func generate(
         with input: [TokenId],
-        sessionState: GenerationSessionState,
+        sessionState: Session,
         samplingConfiguration: SamplingConfiguration,
         inferenceOptions: InferenceOptions
     ) async throws -> OutputSequence

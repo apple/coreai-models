@@ -7,11 +7,53 @@ import CoreAI
 
 // MARK: - Generation Session State
 
+/// The state store of a Sequential session: an NDArray-backed KV cache plus any hybrid states.
+package final class NDArraySessionStore: SessionStateStore {
+    /// KV cache — grows dynamically as tokens are processed.
+    let kvCache: any SyncStateHandler
+
+    /// Optional persistent fixed-shape states for hybrid models.
+    let additionalStates: FixedNDArrayState?
+
+    /// Whether the session carries non-truncatable (recurrent) state.
+    /// Fixed by the model/handlers at creation time — never varies per request.
+    package let hasNonTruncatableStates: Bool
+
+    /// Ring capacity of an engine-managed sliding-window KV state, nil without one.
+    let ringCapacity: Int?
+
+    init(
+        kvCache: any SyncStateHandler,
+        additionalStates: FixedNDArrayState?,
+        hasNonTruncatableStates: Bool,
+        ringCapacity: Int?
+    ) {
+        self.kvCache = kvCache
+        self.additionalStates = additionalStates
+        self.hasNonTruncatableStates = hasNonTruncatableStates
+        self.ringCapacity = ringCapacity
+    }
+
+    /// Agrees with `CoreAISequentialEngine.reset(to:)`: recurrent state rewinds only to 0.
+    package func canRewind(from processed: Int, to target: Int, alignment _: Int) -> Bool {
+        if hasNonTruncatableStates && target != 0 { return false }
+        return StateHandlerFactory.ringRewindIsSafe(from: processed, to: target, ringCapacity: ringCapacity)
+    }
+
+    package func reset() {
+        kvCache.reset()
+        additionalStates?.reset()
+    }
+
+    package var estimatedBytes: Int { kvCache.estimatedBytes + (additionalStates?.estimatedBytes ?? 0) }
+}
+
 /// Single-owner container for the per-request mutable state of an idempotent engine.
 ///
-/// It holds the KV cache, any hybrid states, the processed-token cursor, the prefix-cache history,
-/// the in-flight generation token, and the last prefix-hit count. Use a new session for each
-/// conversation, or reuse one to keep its prefix.
+/// It holds a `SessionCursor` (the processed-token cursor, the prefix-cache history, the in-flight
+/// generation token, and the last prefix-hit count) and an `NDArraySessionStore` (the KV cache and
+/// any hybrid states), plus the Sequential engine's per-session scratch (logits buffer, input
+/// handler). Use a new session for each conversation, or reuse one to keep its prefix.
 ///
 /// Not thread-safe. Only one generation drives a session at a time: starting a generation cancels
 /// the previous one on the same session through its own `GenerationTokenBox`. Other sessions are
@@ -24,32 +66,28 @@ import CoreAI
 /// sessions from another isolation domain, revisit its concurrency story then rather
 /// than reaching for `@unchecked` now.
 ///
-/// It is a reference type on purpose: `processedTokenCount` and `history` are mutated
+/// It is a reference type on purpose: its `SessionCursor` fields are mutated
 /// by the generation `Iterator` and observed by the engine's `generate()` shim across
 /// calls. A value type would give the iterator its own copy and break prefix reuse.
-package final class GenerationSessionState {
-    /// KV cache — grows dynamically as tokens are processed.
-    let kvCache: any SyncStateHandler
+package final class GenerationSessionState: IdempotentSession {
+    package let cursor = SessionCursor()
+    package let store: NDArraySessionStore
 
-    /// Optional persistent fixed-shape states for hybrid models.
-    let additionalStates: FixedNDArrayState?
-
-    /// Whether the session carries non-truncatable (recurrent) state.
-    /// Fixed by the model/handlers at creation time — never varies per request.
-    let hasNonTruncatableStates: Bool
-
-    /// Tokens processed so far in this session (incremental-inference cursor).
-    var processedTokenCount: Int = 0
-
-    /// Token history backing implicit prefix caching.
-    var history = TokenHistory()
-
-    /// This session's in-flight generation. A new generation cancels only this session's previous one.
-    let tokenBox = GenerationTokenBox()
-
-    /// Prefix-cache hit count of this session's last generation. The engine-level
-    /// `lastPrefixHitCount` is copied from whichever session ran last.
-    var lastPrefixHitCount: Int = 0
+    // Forwarders, so CoreAISequentialEngine compiles unchanged.
+    var kvCache: any SyncStateHandler { store.kvCache }
+    var additionalStates: FixedNDArrayState? { store.additionalStates }
+    var hasNonTruncatableStates: Bool { store.hasNonTruncatableStates }
+    var processedTokenCount: Int {
+        get { cursor.processedTokenCount }
+        set { cursor.processedTokenCount = newValue }
+    }
+    var tokenBox: GenerationTokenBox { cursor.tokenBox }
+    var lastPrefixHitCount: Int {
+        get { cursor.lastPrefixHitCount }
+        set { cursor.lastPrefixHitCount = newValue }
+    }
+    // NO `history` forwarder: a get/set forwarder copies the token array on every append (O(n) per token).
+    // Call sites use `cursor.history` directly.
 
     /// Reusable logits output for the single-row path, reallocated when the step's token count
     /// changes. `decodeBatch` does not use it.
@@ -63,15 +101,16 @@ package final class GenerationSessionState {
     init(
         kvCache: any SyncStateHandler,
         additionalStates: FixedNDArrayState?,
-        hasNonTruncatableStates: Bool
+        hasNonTruncatableStates: Bool,
+        ringCapacity: Int?
     ) {
-        self.kvCache = kvCache
-        self.additionalStates = additionalStates
-        self.hasNonTruncatableStates = hasNonTruncatableStates
+        self.store = NDArraySessionStore(
+            kvCache: kvCache, additionalStates: additionalStates,
+            hasNonTruncatableStates: hasNonTruncatableStates, ringCapacity: ringCapacity)
     }
 
     /// Bytes held by this session's KV cache and persistent states at their current capacity.
-    var estimatedStateBytes: Int { kvCache.estimatedBytes + (additionalStates?.estimatedBytes ?? 0) }
+    var estimatedStateBytes: Int { store.estimatedBytes }
 
     /// Bytes held by this session's reusable logits buffer; 0 until it is first allocated.
     var estimatedLogitsScratchBytes: Int { logitsScratch.map(estimatedArrayBytes) ?? 0 }

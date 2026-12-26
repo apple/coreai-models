@@ -231,7 +231,7 @@ struct BatchSchedulerKVTests {
             calls.withLock { $0.append("session \(batchSize)") }
             return GenerationSessionState(
                 kvCache: MockStateHandler(names: ["k"], shape: [1, 1, 1, 1, 1]),
-                additionalStates: nil, hasNonTruncatableStates: false)
+                additionalStates: nil, hasNonTruncatableStates: false, ringCapacity: nil)
         }
 
         func prefillPiece(_ tokens: ArraySlice<Int32>, scratch: GenerationSessionState) async throws {

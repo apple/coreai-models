@@ -414,7 +414,7 @@ struct VLMSessionParityTests {
             fixture: fixture)
         // As in decode, the last forced token is not run.
         #expect(session.processedTokenCount == turn1.count + answer1.tokens.count - 1)
-        #expect(session.history.count == session.processedTokenCount)
+        #expect(session.cursor.history.count == session.processedTokenCount)
 
         let agree = zip(scored.logits, answer1.tokens).filter { logits, token in
             logits.indices.max { logits[$0] < logits[$1] } == Int(token)

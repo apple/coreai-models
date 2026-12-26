@@ -284,7 +284,8 @@ struct StateMemoryEstimateTests {
         let session = GenerationSessionState(
             kvCache: MockStateHandler(names: ["k", "v"], shape: [1, 4, 8, 16], scalarType: .float16),
             additionalStates: nil,
-            hasNonTruncatableStates: false)
+            hasNonTruncatableStates: false,
+            ringCapacity: nil)
         #expect(session.estimatedStateBytes == 2 * 4 * 8 * 16 * 2)
         #expect(session.estimatedLogitsScratchBytes == 0)
         session.logitsScratch = NDArray(shape: [1, 1, 1000], scalarType: .float32)
