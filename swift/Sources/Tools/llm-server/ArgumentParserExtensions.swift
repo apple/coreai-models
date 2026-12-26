@@ -37,4 +37,32 @@ extension KVCacheStrategy: ExpressibleByArgument {
 
 extension PrefillGraphPolicy: ExpressibleByArgument {}
 
-extension ToolHistoryMode: ExpressibleByArgument {}
+extension ToolHistoryMode: ExpressibleByArgument {
+    /// A mode name, or `markers` and `response` joined by a comma in either order.
+    public init?(argument: String) {
+        let parts = argument.lowercased().split(separator: ",").map { String($0.filter { !$0.isWhitespace }) }
+        if parts.sorted() == ["markers", "response"] {
+            self = .markersAndResponse
+        } else if parts.count == 1, let mode = ToolHistoryMode(rawValue: parts[0]) {
+            self = mode
+        } else {
+            return nil
+        }
+    }
+
+    public static var allValueDescriptions: [String: String] {
+        [
+            ToolHistoryMode.auto.rawValue:
+                "markers,response for templates that drop past tool calls and have a one-token "
+                + "<tool_response> (SmolLM3); template for every other model. The startup log prints the choice.",
+            ToolHistoryMode.template.rawValue:
+                "No rewrite: the chat template renders tool_calls and role tool messages as the client sent them.",
+            ToolHistoryMode.markers.rawValue:
+                "Write each past tool call into the assistant text between the model's tool-call markers "
+                + "(e.g. <tool_call>...</tool_call>), as the model wrote it. JSON tool-call dialects only.",
+            ToolHistoryMode.response.rawValue:
+                "Wrap each tool result in <tool_response>...</tool_response> so it is not read as a user turn.",
+            ToolHistoryMode.markersAndResponse.rawValue: "Both markers and response.",
+        ]
+    }
+}

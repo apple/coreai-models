@@ -184,7 +184,7 @@ struct ToolHistoryRenderingTests {
         #expect(resolved.responseMarkers == responsePair)
         #expect(
             resolved.summary
-                == "auto -> markers+response (template drops tool_calls; role tool renders as user; "
+                == "auto -> markers,response (template drops tool_calls; role tool renders as user; "
                 + "<tool_response> is one token)")
     }
 

@@ -7,19 +7,34 @@ import Foundation
 import Tokenizers
 
 /// How past tool calls and tool results reach the chat template. `--tool-history` in llm-server.
+///
+/// In an agentic loop the client sends back the model's earlier calls (`tool_calls` on an assistant message) and
+/// their results (role `tool` messages). Some chat templates drop the calls or render the results as plain user
+/// turns, so the model never sees what it already called and calls it again. The two rewrites put that history
+/// into the prompt in the model's own format:
+///
+/// - `markers` writes each past call into the assistant message's text between the model's tool-call markers, as
+///   the model wrote it, e.g. `<tool_call>{"name": "get_weather", "arguments": {...}}</tool_call>`, and removes
+///   `tool_calls` from that message so the template cannot render the call twice. JSON tool-call dialects only;
+///   the others keep the template's rendering.
+/// - `response` wraps each tool result in `<tool_response>` ... `</tool_response>`, so the model can tell a result
+///   from a user message.
+///
+/// `markers,response` applies both.
 public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
-    /// Decide from the template and vocabulary (`ToolHistoryRendering.resolve`). Rewrites only the measured case:
-    /// `markers+response` when the template drops `tool_calls` and the vocabulary has the one-token
-    /// `<tool_response>` pair; `template` (unchanged prompts) for every other model.
+    /// Decide per model from the chat template and vocabulary (`ToolHistoryRendering.resolve`). Applies
+    /// `markers,response` only to the measured case: the template drops `tool_calls`, renders role `tool` as a user
+    /// turn, and the vocabulary has a one-token `<tool_response>` pair (SmolLM3). Every other model resolves to
+    /// `template`, so its prompts are unchanged.
     case auto
-    /// Pass `tool_calls` and role `tool` to the template unchanged (the template's own rendering).
+    /// No rewrite: pass `tool_calls` and role `tool` messages to the chat template as the client sent them.
     case template
-    /// Write each past call into the assistant content between the model's tool-call markers.
+    /// Write each past call into the assistant text between the model's tool-call markers.
     case markers
     /// Wrap each tool result in `<tool_response>` ... `</tool_response>`.
     case response
-    /// Both.
-    case markersAndResponse = "markers+response"
+    /// Both `markers` and `response`.
+    case markersAndResponse = "markers,response"
 }
 
 /// An open and a close marker, e.g. `<tool_call>` and `</tool_call>`.
@@ -45,7 +60,7 @@ public struct ToolHistoryRendering: Sendable, Equatable {
     public let callMarkers: MarkerPair?
     /// Markers for tool results; nil leaves role `tool` content as is.
     public let responseMarkers: MarkerPair?
-    /// One line for the startup log, e.g. "auto -> markers+response (template drops tool_calls; ...)".
+    /// One line for the startup log, e.g. "auto -> markers,response (template drops tool_calls; ...)".
     public let summary: String
     /// The mode this rendering resolved to, never `.auto`. Its raw name is what the server fingerprint hashes.
     public let mode: ToolHistoryMode

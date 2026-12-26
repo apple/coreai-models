@@ -47,8 +47,23 @@ struct LLMServerArgumentTests {
         for mode in ToolHistoryMode.allCases {
             #expect(try LLMServer.parse(["--model", "bundle", "--tool-history", mode.rawValue]).toolHistory == mode)
         }
-        #expect(throws: (any Error).self) {
-            try LLMServer.parse(["--model", "bundle", "--tool-history", "foo"])
+        for both in ["response,markers", "markers, response"] {
+            #expect(
+                try LLMServer.parse(["--model", "bundle", "--tool-history", both]).toolHistory == .markersAndResponse)
+        }
+        for bad in ["foo", "markers+response", "markers,template", "markers,markers", "auto,response"] {
+            #expect(throws: (any Error).self) {
+                try LLMServer.parse(["--model", "bundle", "--tool-history", bad])
+            }
+        }
+    }
+
+    @Test("--help describes every --tool-history value")
+    func toolHistoryHelpListsEachValue() {
+        let help = LLMServer.helpMessage()
+        for mode in ToolHistoryMode.allCases {
+            #expect(help.contains(mode.rawValue))
+            #expect(ToolHistoryMode.allValueDescriptions[mode.rawValue] != nil)
         }
     }
 }

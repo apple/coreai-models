@@ -106,9 +106,12 @@ struct LLMServer: AsyncParsableCommand {
     @Option(
         name: .customLong("tool-history"),
         help: ArgumentHelp(
-            "How past tool calls and results reach the chat template: auto (default: markers+response only when the "
-                + "template drops tool_calls and the vocabulary has a one-token <tool_response>, else template), "
-                + "template, markers, response, markers+response."))
+            "How the model's earlier tool calls and their results are written into the prompt.",
+            discussion:
+                "Some chat templates drop earlier tool calls or render tool results as user turns, so the model "
+                + "repeats a call instead of answering. markers and response write that history in the model's "
+                + "own format.",
+            valueName: "mode"))
     var toolHistory: ToolHistoryMode = .auto
 
     @Option(name: .customLong("kv-cache-initial-capacity"), help: "Initial KV cache capacity in tokens")
