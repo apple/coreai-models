@@ -10,6 +10,33 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _flash_sdpa_from_flat(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    causal_mask: torch.Tensor,
+    head_dim: int,
+    scale: float | torch.Tensor,
+) -> torch.Tensor:
+    """Fused SDPA over iOS BC1S tensors with an explicit additive mask."""
+    batch_size, _, _, q_len = query.shape
+    kv_len = key.shape[-1]
+    n_heads = query.shape[1] // head_dim
+    n_kv = key.shape[1] // head_dim
+    q = query.reshape(batch_size, n_heads, head_dim, q_len).transpose(2, 3).contiguous()
+    k = key.reshape(batch_size, n_kv, head_dim, kv_len).transpose(2, 3).contiguous()
+    v = value.reshape(batch_size, n_kv, head_dim, kv_len).transpose(2, 3).contiguous()
+    out = F.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=causal_mask.permute(0, 2, 3, 1),
+        scale=float(scale),
+        enable_gqa=(n_kv != n_heads),
+    )
+    return out.transpose(2, 3).reshape(batch_size, n_heads * head_dim, 1, q_len)
+
+
 class SDPA(nn.Module):
     """iOS-optimized Scaled Dot-Product Attention.
 
@@ -22,9 +49,11 @@ class SDPA(nn.Module):
         self,
         head_dim: int | None = None,
         scale: float | torch.Tensor | None = None,
+        flash_uses_mask: bool = False,
     ) -> None:
         super().__init__()
         self.head_dim = head_dim
+        self._flash_uses_mask = flash_uses_mask
         with torch.device("cpu"):
             if scale is None:
                 self._scale_factor = nn.Buffer(torch.tensor(head_dim**-0.5), persistent=False)
@@ -62,6 +91,10 @@ class SDPA(nn.Module):
         # are zeros masked by -inf) so we can use is_causal=True, which is
         # required for the FlashAttention kernel.
         if query.is_cuda and self._use_hf_impl:
+            if self._flash_uses_mask:
+                return _flash_sdpa_from_flat(
+                    query, key, value, causal_mask, self.head_dim, self._scale_factor
+                )
             B, _, _, S = query.shape
             n_heads = query.shape[1] // self.head_dim
             n_kv_heads = key.shape[1] // self.head_dim
@@ -172,6 +205,7 @@ class BlockedSDPA(nn.Module):
                 if scale is None:
                     scale = head_dim**-0.5
                 self._scale_factor = nn.Buffer(torch.tensor(scale), persistent=False)
+        self._use_hf_impl = os.environ.get("USE_HF_IMPL", "").lower() == "true"
 
     def forward(
         self,
@@ -190,6 +224,10 @@ class BlockedSDPA(nn.Module):
         Returns:
             ``(1, n_heads*head_dim, 1, q_len)`` — identical layout to ``SDPA``.
         """
+        if query.is_cuda and self._use_hf_impl:
+            return _flash_sdpa_from_flat(
+                query, key, value, causal_mask, self.head_dim, self._scale_factor
+            )
         head_dim, block_size = self.head_dim, self.block_size
         ctx = key.shape[-1]
 
