@@ -228,7 +228,7 @@ struct ToolChoiceTests {
     func argumentsFollowRequestSchemas() async throws {
         let state = try await makeState()
         let edit =
-            #"{"type":"function","function":{"name":"Edit","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}}}}}"#
+            #"{"type":"function","function":{"name":"Edit","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"enum":[true,false]}}}}}"#
         let write =
             #"{"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}}}}}"#
         let req = try request(tools(edit, write))
