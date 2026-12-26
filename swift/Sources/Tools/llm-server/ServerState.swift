@@ -339,7 +339,7 @@ final class ServerState: @unchecked Sendable {
         guard parsesToolCalls(in: mode), let detection = toolCallDetection else { return nil }
         let argumentTypes = ToolArgumentTypes(
             schemas: (tools ?? []).map { tool in
-                (name: tool.function.name, parametersJSON: tool.function.parameters.flatMap(Self.encodedSchema))
+                (name: tool.function.name, parameters: tool.function.parameters?.asJSONObject() as? [String: Any])
             })
         var onBlock: (@Sendable (ToolCallParser.Block) -> Void)? = nil
         if config.logsToolCallText {
@@ -352,11 +352,6 @@ final class ServerState: @unchecked Sendable {
             argumentTypes: argumentTypes,
             onBlock: onBlock
         )
-    }
-
-    /// A tool's `parameters` schema as JSON, or nil when it does not encode.
-    private static func encodedSchema(_ schema: JSONValue) -> Data? {
-        try? JSONEncoder().encode(schema)
     }
 
     /// Prepare engine for a new request. Returns the number of prefix tokens reused.

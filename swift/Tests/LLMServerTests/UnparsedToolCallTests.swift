@@ -35,7 +35,8 @@ private func streamDeltas(_ pieces: [String], stop: StopReason = .eos, state: Se
 private func wholeReply(_ text: String, finish: String, state: ServerState) -> ChatReply {
     chatReply(
         text: text, finishReason: finish, raw: false, toolCallMode: autoMode, thinkingFormat: thinking,
-        promptOpensReasoning: false, toolCallParser: state.makeToolCallParser(in: autoMode))
+        promptOpensReasoning: false,
+        toolCallParser: state.makeToolCallParser(in: autoMode, tools: nil, requestID: "test"))
 }
 
 @Suite("llm-server — tool-call blocks the parser cannot read are content")

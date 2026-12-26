@@ -26,8 +26,13 @@ private let claudeCodeSchemaText: [(String, String)] = [
     ),
 ]
 
+/// `text`, a JSON object, decoded.
+private func jsonObject(_ text: String) -> [String: Any]? {
+    try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+}
+
 private let claudeCodeTypes = ToolArgumentTypes(
-    schemas: claudeCodeSchemaText.map { (name: $0.0, parametersJSON: Data($0.1.utf8)) })
+    schemas: claudeCodeSchemaText.map { (name: $0.0, parameters: jsonObject($0.1)) })
 
 /// A Qwen3-Coder call as its chat template lays it out: each tag on its own line.
 private func qwen3CoderCall(_ name: String, _ parameters: [(String, String)], closesLast: Bool = true) -> String {
@@ -139,33 +144,93 @@ struct ToolCallArgumentTypesTests {
         #expect(try onlyCall(in: bare)["content"] as? String == " x ")
     }
 
-    @Test("A parameter whose </parameter> is missing ends at the next parameter or at </function>")
+    @Test("A parameter with no </parameter> after it ends at the next parameter or at </function>")
     func missingParameterClose() throws {
         let last = try onlyCall(
             in: qwen3CoderCall("Write", [("file_path", "/app/a.txt"), ("content", "hello")], closesLast: false))
         #expect(last["file_path"] as? String == "/app/a.txt")
         #expect(last["content"] as? String == "hello")
+        // The value's final newline stays, as it does before a next parameter.
+        let newline = try onlyCall(in: qwen3CoderCall("Write", [("content", "hello\n")], closesLast: false))
+        #expect(newline["content"] as? String == "hello\n")
+        let next = try onlyCall(
+            in: "<tool_call>\n<function=Write>\n<parameter=content>\nhello\n\n"
+                + "<parameter=file_path>\n/a\n</function>\n</tool_call>")
+        #expect(next["content"] as? String == "hello\n")
 
         let middle =
-            "<tool_call>\n<function=Edit>\n<parameter=old_string>\nfoo\n<parameter=new_string>\nbar\n</parameter>\n"
+            "<tool_call>\n<function=Edit>\n<parameter=old_string>\nfoo\n<parameter=new_string>\nbar\n"
             + "<parameter=replace_all>\nTrue\n</function>\n</tool_call>"
         let edit = try onlyCall(in: middle)
         #expect(edit["old_string"] as? String == "foo")
         #expect(edit["new_string"] as? String == "bar")
         #expect(edit["replace_all"] as? Bool == true)
+        // With a </parameter> later, the parameter runs to it, as it did before missing closes were read.
+        let closedLater = try onlyCall(
+            in: "<tool_call>\n<function=Edit>\n<parameter=old_string>\nfoo\n<parameter=new_string>\nbar\n"
+                + "</parameter>\n</function>\n</tool_call>")
+        #expect(closedLater["old_string"] as? String == "foo\n<parameter=new_string>\nbar")
+        #expect(closedLater["new_string"] == nil)
     }
 
-    @Test("Without a schema the value is still guessed, with one-newline stripping")
+    @Test("A closed value keeps parameter tag text it holds, in XML and ATEM")
+    func closedValueHoldsParameterText() throws {
+        let xml = try onlyCall(in: qwen3CoderCall("Write", [("content", "Use <parameter=NAME> tags.")]))
+        #expect(xml["content"] as? String == "Use <parameter=NAME> tags.")
+        #expect(xml.count == 1)
+        // A value that holds a whole parameter ends at its first </parameter>, as before, with no argument added.
+        let nested = try onlyCall(
+            in: qwen3CoderCall("Write", [("content", "Docs: write <parameter=x>v</parameter> in the call")]))
+        #expect(nested["content"] as? String == "Docs: write <parameter=x>v")
+        #expect(nested["x"] == nil)
+
+        let atem = """
+            <atem:function_calls><atem:invoke name="Write">\
+            <atem:parameter name="content">Use <atem:parameter name="k"> tags.</atem:parameter>\
+            </atem:invoke></atem:function_calls>
+            """
+        let found = try calls(in: atem, format: .atem, open: "<atem:function_calls>", close: "</atem:function_calls>")
+        try #require(found.count == 1)
+        #expect(found[0].args["content"] as? String == #"Use <atem:parameter name="k"> tags."#)
+        #expect(found[0].args.count == 1)
+    }
+
+    @Test("Without a schema the value is trimmed and guessed, as before schemas were read")
     func noSchemaGuesses() throws {
         let call = qwen3CoderCall(
-            "Other", [("count", "5"), ("tags", #"["a","b"]"#), ("flag", "true"), ("text", "two words\n")])
+            "Other",
+            [("count", "5"), ("tags", #"["a","b"]"#), ("flag", "true"), ("text", "two words\n"), ("city", "  Paris  ")])
         let args = try onlyCall(in: call)
         #expect(args["count"] as? Int == 5)
         #expect(args["tags"] as? [String] == ["a", "b"])
         #expect(args["flag"] as? Bool == true)
-        #expect(args["text"] as? String == "two words\n")
+        #expect(args["text"] as? String == "two words")
+        #expect(args["city"] as? String == "Paris")
         // A known tool's undeclared parameter is guessed too.
         #expect(try onlyCall(in: qwen3CoderCall("Write", [("mode", "7")]))["mode"] as? Int == 7)
+        let atem = """
+            <atem:function_calls><atem:invoke name="Other">\
+            <atem:parameter name="city">
+              Paris
+            </atem:parameter></atem:invoke></atem:function_calls>
+            """
+        let found = try calls(in: atem, format: .atem, open: "<atem:function_calls>", close: "</atem:function_calls>")
+        #expect(found.first?.args["city"] as? String == "Paris")
+    }
+
+    @Test("A parameter with an anyOf choice that names no type, such as a $ref, is guessed")
+    func refChoiceIsUnknown() throws {
+        let schema = #"""
+            {"type":"object","$defs":{"Address":{"type":"object","properties":{"city":{"type":"string"}}}},
+             "properties":{"address":{"anyOf":[{"$ref":"#/$defs/Address"},{"type":"null"}]},
+               "home":{"$ref":"#/$defs/Address"},"note":{"anyOf":[{"type":"string"},{"type":"null"}]}}}
+            """#
+        let types = ToolArgumentTypes(schemas: [(name: "t", parameters: jsonObject(schema))])
+        #expect(types.types(ofParameter: "address", inTool: "t") == nil)
+        #expect(types.types(ofParameter: "home", inTool: "t") == nil)
+        #expect(types.types(ofParameter: "note", inTool: "t") == [.string, .null])
+        let args = try onlyCall(in: qwen3CoderCall("t", [("address", #"{"city": "Paris"}"#)]), types: types)
+        #expect((args["address"] as? [String: Any])?["city"] as? String == "Paris")
     }
 
     @Test("Each schema type converts, in vLLM's order when a parameter allows several")
@@ -176,7 +241,7 @@ struct ToolCallArgumentTypesTests {
               "maybe":{"type":["string","null"]},"either":{"anyOf":[{"type":"integer"},{"type":"string"}]},
               "level":{"enum":[1,2,3]},"mode":{"enum":["fast","slow"]}}}
             """#
-        let types = ToolArgumentTypes(schemas: [(name: "t", parametersJSON: Data(schema.utf8))])
+        let types = ToolArgumentTypes(schemas: [(name: "t", parameters: jsonObject(schema))])
         #expect(types.types(ofParameter: "maybe", inTool: "t") == [.string, .null])
         #expect(types.types(ofParameter: "either", inTool: "t") == [.integer, .string])
         #expect(types.types(ofParameter: "level", inTool: "t") == [.integer])
@@ -247,7 +312,7 @@ struct ToolCallArgumentTypesTests {
         let tool = Transcript.ToolDefinition(
             name: "Bash", description: "Run a command",
             parameters: try GenerationSchema(root: root, dependencies: []))
-        let types = CoreAILanguageModel.CoreAIExecutor.toolArgumentTypes([tool])
+        let types = CoreAILanguageModel.CoreAIExecutor.toolArgumentTypes([.init(tool)])
         #expect(types.types(ofParameter: "command", inTool: "Bash") == [.string])
         #expect(types.types(ofParameter: "run_in_background", inTool: "Bash") == [.boolean])
         #expect(types.types(ofParameter: "timeout", inTool: "Bash") == [.integer])
@@ -276,5 +341,18 @@ struct ToolCallArgumentTypesTests {
         #expect(blocks[1].text == cut)
         #expect(!blocks[1].isClosed)
         #expect(blocks[1].calls.isEmpty)
+    }
+
+    @Test("onBlock: a newline-closed block the stream ends inside is not closed, and its call is read")
+    func newlineClosedBlockAtEnd() throws {
+        let seen = Mutex<[ToolCallParser.Block]>([])
+        var parser = ToolCallParser(
+            openMarker: "[TOOL_CALLS]", closeMarker: "\n", onBlock: { block in seen.withLock { $0.append(block) } })
+        _ = parser.consume(#"[TOOL_CALLS][{"name":"f","arguments":{}}]\#n[TOOL_CALLS][{"name":"g","arguments":{}}]"#)
+        _ = parser.flush()
+        let blocks = seen.withLock { $0 }
+        try #require(blocks.count == 2)
+        #expect(blocks.map(\.isClosed) == [true, false])
+        #expect(blocks.map(\.calls.count) == [1, 1])
     }
 }

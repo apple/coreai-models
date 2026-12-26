@@ -17,7 +17,8 @@ public struct ToolCallParser: Sendable {
     public struct Block: Sendable {
         /// The text between the markers, as written.
         public let text: String
-        /// Whether the close marker ended the block; false when the stream ended inside it.
+        /// Whether the close marker ended the block; false when the stream ended inside it. A newline-closed block
+        /// (Mistral's `[TOOL_CALLS]`) that the stream ends inside is not closed either, though its calls are read.
         public let isClosed: Bool
         /// The `.toolCall` events read from the block; empty when it held none the format reads.
         public let calls: [Event]
@@ -121,7 +122,7 @@ public struct ToolCallParser: Sendable {
             let calls = events.filter {
                 if case .toolCall = $0 { true } else { false }
             }
-            onBlock(Block(text: body, isClosed: close != nil, calls: calls))
+            onBlock(Block(text: body, isClosed: close?.isEmpty == false, calls: calls))
         }
         return events
     }
@@ -266,10 +267,11 @@ public struct ToolCallParser: Sendable {
         }
     }
 
-    /// A parameter with no `</atem:parameter>` ends at the next `<atem:parameter` or at the end of the invoke.
+    /// A parameter ends at the first `</atem:parameter>` after it, so its value may hold `<atem:parameter` text. One
+    /// with no `</atem:parameter>` after it ends at the next `<atem:parameter` or at the end of the invoke.
     private func parseATEMParameters(from body: String, tool: String) -> [String: Any] {
         let paramPattern =
-            "<atem:parameter\\s+name=\"([^\"]+)\">(.*?)(?:</atem:parameter>|(?=<atem:parameter\\s)|$)"
+            "<atem:parameter\\s+name=\"([^\"]+)\">(?:(.*?)</atem:parameter>|(.*?)(?=<atem:parameter\\s|\\z))"
         guard let paramRegex = try? NSRegularExpression(pattern: paramPattern, options: .dotMatchesLineSeparators)
         else { return [:] }
 
@@ -278,11 +280,11 @@ public struct ToolCallParser: Sendable {
 
         var result: [String: Any] = [:]
         for match in matches {
-            guard match.numberOfRanges >= 3 else { continue }
+            guard match.numberOfRanges >= 4 else { continue }
             let key = nsBody.substring(with: match.range(at: 1))
-            let rawValue = nsBody.substring(with: match.range(at: 2))
             result[key] = Self.argumentValue(
-                rawValue, types: argumentTypes.types(ofParameter: key, inTool: tool), guessesJSON: false)
+                Self.value(of: match, in: nsBody), types: argumentTypes.types(ofParameter: key, inTool: tool),
+                guessesJSON: false)
         }
         return result
     }
@@ -309,11 +311,11 @@ public struct ToolCallParser: Sendable {
         }
     }
 
-    /// A parameter with no `</parameter>` ends at the next `<parameter=` or at `</function>`, as in vLLM's
-    /// Qwen3-Coder parser. ICU's `$`, like Python's, also matches before a final newline, so the newline that would
-    /// follow the missing `</parameter>` is not part of the value.
+    /// A parameter ends at the first `</parameter>` after it, so its value may hold `<parameter=` text, and a
+    /// parameter missing its `</parameter>` before a later one's runs to that one, as before. One with no
+    /// `</parameter>` after it ends at the next `<parameter=` or at `</function>`, as in vLLM's Qwen3-Coder parser.
     private func parseXMLFunctionParameters(from body: String, tool: String) -> [String: Any] {
-        let paramPattern = "<parameter=([^>]+)>(.*?)(?:</parameter>|(?=<parameter=)|$)"
+        let paramPattern = "<parameter=([^>]+)>(?:(.*?)</parameter>|(.*?)(?=<parameter=|\\z))"
         guard let paramRegex = try? NSRegularExpression(pattern: paramPattern, options: .dotMatchesLineSeparators)
         else { return [:] }
 
@@ -321,25 +323,32 @@ public struct ToolCallParser: Sendable {
         let matches = paramRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
 
         var result: [String: Any] = [:]
-        for match in matches where match.numberOfRanges >= 3 {
+        for match in matches where match.numberOfRanges >= 4 {
             let key = nsBody.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = nsBody.substring(with: match.range(at: 2))
             result[key] = Self.argumentValue(
-                value, types: argumentTypes.types(ofParameter: key, inTool: tool), guessesJSON: true)
+                Self.value(of: match, in: nsBody), types: argumentTypes.types(ofParameter: key, inTool: tool),
+                guessesJSON: true)
         }
         return result
     }
 
     // MARK: - Argument Values
 
+    /// The value text of a parameter `match`: group 2 when its close tag ended it, else group 3.
+    private static func value(of match: NSTextCheckingResult, in body: NSString) -> String {
+        let closed = match.range(at: 2)
+        return body.substring(with: closed.location != NSNotFound ? closed : match.range(at: 3))
+    }
+
     /// The JSON value of an argument the model wrote as `raw` text between parameter tags.
     ///
-    /// One newline after the open tag and one before the close are part of the format and are dropped; any
-    /// other whitespace is the value's (a file's final newline, an `old_string`'s indentation). With `types`,
-    /// the value is the first of null, integer, number, boolean, object, array and string that the type list
-    /// has and the text reads as, booleans in any case, as vLLM converts; a string type keeps the text as it
-    /// is. Text that fits none of the types stays a string, for the client to refuse. Without `types`, the
-    /// value is guessed: `true`/`false`, a whole number, a decimal and, when `guessesJSON`, a JSON array or
+    /// With `types`, one newline after the open tag and one before the close (or the end of the call, when the
+    /// close is missing) are part of the format and are dropped; any other whitespace is the value's (a file's
+    /// final newline, an `old_string`'s indentation). The value is the first of null, integer, number, boolean,
+    /// object, array and string that the type list has and the text reads as, as vLLM converts: a boolean is
+    /// `true`, `false`, `1` or `0` in any case; a string type keeps the text as it is. Text that fits none of the
+    /// types stays a string, for the client to refuse. Without `types`, the value is trimmed of surrounding
+    /// whitespace and guessed: `true`/`false`, a whole number, a decimal and, when `guessesJSON`, a JSON array or
     /// object.
     static func argumentValue(_ raw: String, types: Set<ToolArgumentTypes.ValueType>?, guessesJSON: Bool) -> Any {
         var value = Substring(raw)
@@ -347,7 +356,7 @@ public struct ToolCallParser: Sendable {
         if value.hasSuffix("\n") { value = value.dropLast() }
         let text = String(value)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let types, !types.isEmpty else { return guessedValue(text, trimmed: trimmed, guessesJSON: guessesJSON) }
+        guard let types, !types.isEmpty else { return guessedValue(trimmed, guessesJSON: guessesJSON) }
         for type in ToolArgumentTypes.ValueType.conversionOrder where types.contains(type) {
             switch type {
             case .null:
@@ -374,8 +383,8 @@ public struct ToolCallParser: Sendable {
         return text
     }
 
-    /// The value of an argument whose parameter type is not known.
-    private static func guessedValue(_ text: String, trimmed: String, guessesJSON: Bool) -> Any {
+    /// The value of an argument whose parameter type is not known, from its `trimmed` text.
+    private static func guessedValue(_ trimmed: String, guessesJSON: Bool) -> Any {
         if guessesJSON, trimmed.hasPrefix("[") || trimmed.hasPrefix("{"), let json = jsonContainer(trimmed) {
             return json
         }
@@ -383,7 +392,7 @@ public struct ToolCallParser: Sendable {
         if trimmed == "false" { return false }
         if let int = Int(trimmed) { return int }
         if trimmed.contains("."), let double = finiteDouble(trimmed) { return double }
-        return text
+        return trimmed
     }
 
     /// A value too large for Double parses as infinity, which JSONSerialization rejects by raising an
@@ -433,23 +442,19 @@ public struct ToolArgumentTypes: Sendable, Equatable {
         self.byTool = byTool
     }
 
-    /// Types from each tool's name and its `parameters` JSON schema, encoded as JSON. A parameter's types come
-    /// from its `type` (a name or a list), its `enum` values and its `anyOf`, `oneOf` and `allOf` choices. A tool
-    /// whose schema is nil or has no `properties`, and a parameter with no type found, have none. A later tool
-    /// with the same name replaces an earlier one.
-    public init(schemas: [(name: String, parametersJSON: Data?)]) {
+    /// Types from each tool's name and its `parameters` JSON schema, decoded as by JSONSerialization. A
+    /// parameter's types come from its `type` (a name or a list), its `enum` values and its `anyOf`, `oneOf` and
+    /// `allOf` choices. A tool whose schema is nil or has no `properties`, a parameter with no type found, and
+    /// one with an `anyOf` or `oneOf` choice that names no type (such as a `$ref`) have none. A later tool with
+    /// the same name replaces an earlier one.
+    public init(schemas: [(name: String, parameters: [String: Any]?)]) {
         var byTool: [String: [String: Set<ValueType>]] = [:]
-        for (name, json) in schemas {
-            guard let json, let schema = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-                let properties = schema["properties"] as? [String: Any]
-            else {
+        for (name, schema) in schemas {
+            guard let properties = schema?["properties"] as? [String: Any] else {
                 byTool[name] = nil
                 continue
             }
-            byTool[name] = properties.compactMapValues { property in
-                let types = Self.types(in: property)
-                return types.isEmpty ? nil : types
-            }
+            byTool[name] = properties.compactMapValues { Self.types(in: $0) }
         }
         self.byTool = byTool
     }
@@ -459,8 +464,9 @@ public struct ToolArgumentTypes: Sendable, Equatable {
         byTool[tool]?[parameter]
     }
 
-    private static func types(in schema: Any) -> Set<ValueType> {
-        guard let schema = schema as? [String: Any] else { return [] }
+    /// The types `schema` allows, or nil when it names none or allows a choice it names no type for.
+    private static func types(in schema: Any) -> Set<ValueType>? {
+        guard let schema = schema as? [String: Any] else { return nil }
         var types = Set<ValueType>()
         switch schema["type"] {
         case let name as String:
@@ -473,23 +479,29 @@ public struct ToolArgumentTypes: Sendable, Equatable {
         for value in schema["enum"] as? [Any] ?? [] {
             types.insert(valueType(of: value))
         }
-        for key in ["anyOf", "oneOf", "allOf"] {
+        for key in ["anyOf", "oneOf"] {
             for choice in schema[key] as? [Any] ?? [] {
-                types.formUnion(Self.types(in: choice))
+                // A value may be any type a choice such as `{"$ref": ...}` allows, so the types are not known.
+                guard let choiceTypes = Self.types(in: choice) else { return nil }
+                types.formUnion(choiceTypes)
             }
         }
-        return types
+        for choice in schema["allOf"] as? [Any] ?? [] {
+            types.formUnion(Self.types(in: choice) ?? [])
+        }
+        return types.isEmpty ? nil : types
     }
 
     /// The type of a value JSONSerialization decoded.
     private static func valueType(of value: Any) -> ValueType {
-        switch value {
-        case is String: return .string
-        case let number as NSNumber where CFGetTypeID(number) == CFBooleanGetTypeID(): return .boolean
-        case let number as NSNumber: return number.doubleValue == number.doubleValue.rounded() ? .integer : .number
-        case is [Any]: return .array
-        case is [String: Any]: return .object
-        default: return .null
+        switch CoreAILanguageModel.CoreAIExecutor.JSONValue(value) {
+        case .string: .string
+        case .int: .integer
+        case .double: .number
+        case .bool: .boolean
+        case .array: .array
+        case .object: .object
+        case .null: .null
         }
     }
 }
