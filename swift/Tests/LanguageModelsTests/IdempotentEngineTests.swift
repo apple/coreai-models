@@ -613,3 +613,95 @@ extension OnDeviceEngineTests {
         }
     }
 }
+
+// MARK: - Pipelined Engine Cancellation (on-device)
+
+/// On-device coverage for cancelling pipelined generation. The gate's `acquire()`
+/// throws `CancellationError` into `runCompletion`; a step cancelled at the gate wrote
+/// no KV and must not be counted as cached, and the end-of-generation sentinel must
+/// still drain before the error propagates so `cancel()` returns only once submitted
+/// GPU steps have finished. Uses the same fixture as the parity suite.
+extension OnDeviceEngineTests {
+    @Suite("Pipelined engine cancellation (on-device)")
+    struct PipelinedEngineCancellationTests {
+        private func makePipelinedEngine() async throws -> CoreAIPipelinedEngine {
+            let configData = try Data(contentsOf: URL(fileURLWithPath: ParityFixture.configPath!))
+            let modelURL = URL(fileURLWithPath: ParityFixture.modelPath!)
+            let engine = try await EngineFactory.createEngine(
+                config: configData,
+                modelURL: modelURL,
+                options: EngineOptions(variant: "coreai-pipelined")
+            )
+            return try #require(
+                engine as? CoreAIPipelinedEngine,
+                "Fixture must resolve to CoreAIPipelinedEngine")
+        }
+
+        private func collect(_ sequence: CoreAIPipelinedEngine.GenerationSequence) async throws -> [Int32] {
+            var tokens: [Int32] = []
+            for try await output in sequence {
+                tokens.append(output.tokenId)
+            }
+            return tokens
+        }
+
+        @Test("immediate cancel does not count the unwritten prompt as cached")
+        func immediateCancelDoesNotCountPrompt() async throws {
+            let engine = try await makePipelinedEngine()
+            let options = InferenceOptions(maxTokens: ParityFixture.halfTokens)
+
+            // Cancel before generation can finish: prefill does not check for
+            // cancellation and history already holds the prompt, so the final
+            // prefill step's acquire() throws from its entry check. That step
+            // encoded nothing and must not be counted.
+            let sequence = try await engine.generate(
+                with: ParityFixture.prompt, samplingConfiguration: .greedy,
+                inferenceOptions: InferenceOptions(maxTokens: 512))
+            try await engine.cancel()
+            _ = try await collect(sequence)
+
+            // Legitimately encoded prefill chunks may count; the final step may
+            // not. Pre-fix, the whole prompt was counted as cached.
+            #expect(engine.processedTokenCount < ParityFixture.prompt.count)
+
+            // Re-sending the same prompt replays the unwritten tail instead of
+            // reusing it as cached KV: greedy output matches a fresh engine.
+            let reusedTokens = try await collect(
+                engine.generate(
+                    with: ParityFixture.prompt, samplingConfiguration: .greedy,
+                    inferenceOptions: options))
+
+            let fresh = try await makePipelinedEngine()
+            let freshTokens = try await collect(
+                fresh.generate(
+                    with: ParityFixture.prompt, samplingConfiguration: .greedy,
+                    inferenceOptions: options))
+
+            #expect(reusedTokens == freshTokens)
+            #expect(!reusedTokens.isEmpty)
+        }
+
+        @Test("cancel during decode drains the sentinel before returning")
+        func cancelDuringDecodeDrainsSentinel() async throws {
+            let engine = try await makePipelinedEngine()
+
+            let sequence = try await engine.generate(
+                with: ParityFixture.prompt, samplingConfiguration: .greedy,
+                inferenceOptions: InferenceOptions(maxTokens: 512))
+
+            // Read the first token so decode steps are submitted and in flight,
+            // then cancel mid-generation.
+            var iterator = sequence.makeAsyncIterator()
+            let first = try await iterator.next()
+            #expect(first != nil)
+
+            try await engine.cancel()
+
+            // Only the sentinel drain sets penaltyStateIdle on this path, so
+            // true here proves runCompletion drained before rethrowing — and
+            // cancel() returned only after submitted steps finished.
+            #expect(engine.engine.penaltyStateIdle == true)
+            #expect(engine.engine.inFlightGate._inFlightForTesting == 0)
+        }
+    }
+}
