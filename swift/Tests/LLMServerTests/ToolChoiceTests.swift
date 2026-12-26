@@ -268,4 +268,25 @@ struct ToolChoiceTests {
                 == #"[r1] tool call block: {"calls":[{"arguments":"{\"path\":\"\\/a\"}","name":"Write"}],"#
                 + #""closed":true,"text":"\n<function=Write>\n<parameter=path>\n/a\n</function>\n"}"#)
     }
+
+    @Test("--log-tool-call-text logs the block a streamed reply is in when sending it fails")
+    func toolCallBlockLogOnThrow() async throws {
+        struct HungUp: Error {}
+        let lines = Mutex<[String]>([])
+        let state = try await makeState(toolCallBlockLog: { line in lines.withLock { $0.append(line) } })
+        let mode = ToolCallMode.auto(parallel: true)
+        // The piece's text before the block is sent, and fails, after the parser has gone into the block.
+        let started = StartedDecode(
+            tokens: ScriptedStream(pieces: ["Hi <tool_call>\n<function=Bash>", "\n<parameter=command>\nls"]),
+            start: SuspendingClock().now)
+        await #expect(throws: HungUp.self) {
+            _ = try await runStreamingLoop(
+                started: started, prepared: preparedStream(mode: mode), chatRequest: try request(""),
+                state: state, emit: { _ in throw HungUp() })
+        }
+        #expect(
+            lines.withLock { $0 } == [
+                #"[test] tool call block: {"calls":[],"closed":false,"text":"\n<function=Bash>"}"#
+            ])
+    }
 }

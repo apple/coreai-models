@@ -295,6 +295,9 @@ struct LLMServer: AsyncParsableCommand {
         let resolvedReasoningDefault = try ReasoningEffort.resolveDefault(
             defaultReasoningEffort: defaultReasoningEffort, noThinking: noThinking)
 
+        let writeToStandardError: @Sendable (String) -> Void = { line in
+            FileHandle.standardError.write(Data((line + "\n").utf8))
+        }
         let config = ServerConfig(
             modelName: modelName,
             defaultMaxTokens: maxTokens,
@@ -310,7 +313,7 @@ struct LLMServer: AsyncParsableCommand {
             maxQueueDepth: maxQueueDepth,
             requestTimeout: requestTimeout.map { .seconds($0) },
             padsSlowReplies: padSlowReplies,
-            logsToolCallText: logToolCallText
+            toolCallBlockLog: logToolCallText ? writeToStandardError : nil
         )
 
         // The scheduler holds up to --concurrent-requests plus --max-queue-depth requests, then rejects.

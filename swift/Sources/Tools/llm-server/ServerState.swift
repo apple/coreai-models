@@ -32,8 +32,9 @@ struct ServerConfig: Sendable {
     var requestTimeout: Duration? = nil
     /// Whether a slow non-streamed reply pads with spaces so a hang-up cancels it (`--pad-slow-replies`).
     var padsSlowReplies = false
-    /// Whether each tool call block's text and the calls read from it go to stderr (`--log-tool-call-text`).
-    var logsToolCallText = false
+    /// Where each tool call block's log line, its text and the calls read from it, goes: stderr with
+    /// `--log-tool-call-text`, nowhere when nil.
+    var toolCallBlockLog: (@Sendable (String) -> Void)? = nil
 }
 
 // MARK: - Server Stats
@@ -341,9 +342,10 @@ final class ServerState: @unchecked Sendable {
             schemas: (tools ?? []).map { tool in
                 (name: tool.function.name, parameters: tool.function.parameters?.asJSONObject() as? [String: Any])
             })
-        var onBlock: (@Sendable (ToolCallParser.Block) -> Void)? = nil
-        if config.logsToolCallText {
-            onBlock = { @Sendable block in logToolCallBlock(block, requestID: requestID) }
+        let onBlock = config.toolCallBlockLog.map { log in
+            { @Sendable (block: ToolCallParser.Block) in
+                if let line = toolCallBlockLogLine(block, requestID: requestID) { log(line) }
+            }
         }
         return ToolCallParser(
             openMarker: detection.openMarker,
@@ -610,12 +612,6 @@ final class RequestAccess: Sendable {
         lease?.release()
         permit?.release()
     }
-}
-
-/// Writes `block` to stderr as one line of JSON (`--log-tool-call-text`).
-private func logToolCallBlock(_ block: ToolCallParser.Block, requestID: String) {
-    guard let line = toolCallBlockLogLine(block, requestID: requestID) else { return }
-    FileHandle.standardError.write(Data((line + "\n").utf8))
 }
 
 /// `block` as a log line: the request, then JSON with the text the model wrote, whether its close marker ended
