@@ -390,7 +390,7 @@ For models with bespoke export logic that doesn't fit the standard `coreai.llm.e
 - `export.py` — Standalone conversion script with [PEP 723](https://peps.python.org/pep-0723/) inline dependencies. It must accept a `--include-debug-info` flag and construct its `TorchConverter` with `TorchConverter.Mode.RELEASE` by default, so that every export path in the repo produces assets with the same debug information. See [Debug Information](#debug-information).
 - `README.md` — Model introduction, export recipe and example Swift code to make app integration easier.
 
-For models that fit the standard `coreai.llm.export` or `coreai.diffusion.export` pipeline, add a `ModelPreset` entry to [`model_registry.py`](../python/src/coreai_models/model_registry.py) instead.
+For models that fit the standard `coreai.llm.export` or `coreai.diffusion.export` pipeline, add a `ModelPreset` entry to [`model_registry.py`](../python/src/coreai_models/model_registry.py) instead. An LLM that exports through its own recipe can have a preset too: set `export_script` to the recipe's path, and `coreai.llm.export` skips the preset and names the script.
 
 ### Declaring State Kinds
 

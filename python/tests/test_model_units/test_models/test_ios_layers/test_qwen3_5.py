@@ -693,13 +693,18 @@ class TestExportRecipe:
 
     def test_registry_points_ios_export_at_the_recipe(self):
         """`coreai.llm.export --variant iOS` must refuse Qwen3.5 up front and name the recipe,
-        so the registry entry has to point at a script that exists."""
+        so the registry entry has to point at a script that exists, and the iOS presets at the
+        same one."""
+        from coreai_models.model_registry import LLM_PRESETS
         from coreai_models.models.registry import get_model_entry
 
         entry = get_model_entry("qwen3_5")
         assert entry.ios_export_script == "models/qwen3_5/export.py"
         repo_root = pathlib.Path(__file__).resolve().parents[5]
         assert (repo_root / entry.ios_export_script).is_file()
+        presets = [p for p in LLM_PRESETS if p.family == "qwen3.5" and p.variant == "iOS"]
+        assert {p.hf_id for p in presets} == set(_recipe().SUPPORTED_MODELS)
+        assert {p.export_script for p in presets} == {entry.ios_export_script}
 
     def test_constraints_name_real_graph_io(self):
         """Constraints are looked up by I/O name, so a name the graph does not have is
