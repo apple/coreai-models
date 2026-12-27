@@ -2,7 +2,7 @@
 
 FastVLM uses the Qwen2 language model with:
   - attention_bias = True (QKV have bias)
-  - tie_word_embeddings = False (0.5B, 1.5B, 7B)
+  - tie_word_embeddings = True (0.5B, 1.5B) or False (7B)
   - rope_theta = 1000000.0
 
 This file provides the ``inputs_embeds`` variant used by the VLM export path.
