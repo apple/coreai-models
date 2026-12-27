@@ -131,6 +131,7 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     let outputSchema: String?
     do {
         try checkMessageRoles(chatRequest)
+        try checkContentParts(chatRequest)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -566,6 +567,7 @@ func prepareStreaming(
         throw ServerError.badRequest("stream_options is only allowed when stream is true")
     }
     try checkMessageRoles(chatRequest)
+    try checkContentParts(chatRequest)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -954,6 +956,25 @@ func checkMessageRoles(_ chatRequest: ChatCompletionRequest) throws {
     }
 }
 
+/// Throws `ServerError.badRequest` when any message has a content part whose `type` is not `text`
+/// or `image_url`. The HTTP route checks before the request takes a slot; `prepareStreaming` checks
+/// again for `--replay` and other callers.
+func checkContentParts(_ chatRequest: ChatCompletionRequest) throws {
+    for (index, message) in chatRequest.messages.enumerated() {
+        guard case .parts(let parts) = message.content else { continue }
+        for part in parts {
+            switch part {
+            case .text, .imageURL:
+                break
+            case .unsupported(let type):
+                throw ServerError.badRequest(
+                    "messages[\(index)]: unsupported content part type '\(type)'; expected 'text' or 'image_url'"
+                )
+            }
+        }
+    }
+}
+
 /// A 400 `invalid_request_error` response with `message` and an optional error `code`.
 func badRequestResponse(_ message: String, code: String? = nil) throws -> Response {
     let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: code))
@@ -1073,28 +1094,38 @@ func tokenizeMessages(
         case .parts(let infos):
             var rendered: [[String: any Sendable]] = []
             for part in parts {
-                guard case .text(let text) = part else {
+                switch part {
+                case .text(let text):
+                    rendered.append(["type": "text", "text": text])
+                case .imageURL:
                     rendered.append(["type": "image"])
                     if imageIndex < infos.count, !infos[imageIndex].isEmpty {
                         rendered.append(["type": "text", "text": infos[imageIndex]])
                     }
                     imageIndex += 1
-                    continue
+                // Unsupported content parts are rejected by checkContentParts(_:) before tokenization.
+                case .unsupported:
+                    break
                 }
-                rendered.append(["type": "text", "text": text])
             }
             return rendered
         case .text(let texts):
             var text = ""
             var previousIsText = false
             for part in parts {
-                if case .text(let t) = part {
+                switch part {
+                case .text(let t):
                     text += (previousIsText ? " " : "") + t
                     previousIsText = true
-                } else if imageIndex < texts.count {
-                    text += (previousIsText ? "\n" : "") + texts[imageIndex]
-                    imageIndex += 1
-                    previousIsText = false
+                case .imageURL:
+                    if imageIndex < texts.count {
+                        text += (previousIsText ? "\n" : "") + texts[imageIndex]
+                        imageIndex += 1
+                        previousIsText = false
+                    }
+                // Unsupported content parts are rejected by checkContentParts(_:) before tokenization.
+                case .unsupported:
+                    break
                 }
             }
             return text
