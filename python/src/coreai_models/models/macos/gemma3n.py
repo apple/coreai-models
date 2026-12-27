@@ -27,7 +27,7 @@ from typing_extensions import Self, override
 
 from coreai_models._constants import MAX_GATHER_CONSTANT_ELEMENTS
 from coreai_models.hub import BackendName
-from coreai_models.models.base import BaseForCausalLM
+from coreai_models.models.base import BaseForCausalLM, EagerState
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.rms_norm import RMSNorm
 from coreai_models.primitives.macos.rope import initialize_rope
@@ -600,19 +600,39 @@ class Gemma3nForCausalLM(BaseForCausalLM):
 
     @classmethod
     def create_cache_tensors(
-        cls, config, dtype: torch.dtype = torch.float32
+        cls, config, dtype: torch.dtype = torch.float32, seq_len: int | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Create KV cache with compact slots (shared layers reuse source slots)."""
         n_kv_heads = config.num_key_value_heads
-        max_seq_len = config.max_position_embeddings
+        max_seq_len = config.max_position_embeddings if seq_len is None else seq_len
         head_dim = config.head_dim
 
         first_kv_shared = config.num_hidden_layers - config.num_kv_shared_layers
-        n_slots = first_kv_shared if config.num_kv_shared_layers > 0 else config.num_hidden_layers
+        n_slots = (
+            first_kv_shared
+            if 0 < first_kv_shared < config.num_hidden_layers
+            else config.num_hidden_layers
+        )
 
         k_cache = torch.zeros(n_slots, 1, n_kv_heads, max_seq_len, head_dim, dtype=dtype)
         v_cache = torch.zeros(n_slots, 1, n_kv_heads, max_seq_len, head_dim, dtype=dtype)
         return k_cache, v_cache
+
+    @override
+    def new_eager_state(
+        self, *, dtype: torch.dtype, device: torch.device | str, max_seq_len: int | None = None
+    ) -> EagerState:
+        """Compact KV caches for up to ``max_seq_len`` tokens (default: context)."""
+        seq_len = self.config.max_position_embeddings if max_seq_len is None else max_seq_len
+        shape = (
+            self.model.num_cache_slots,
+            1,
+            self.config.num_key_value_heads,
+            seq_len,
+            self.config.head_dim,
+        )
+        with torch.device(device):
+            return EagerState((torch.zeros(shape, dtype=dtype), torch.zeros(shape, dtype=dtype)))
 
     @BaseForCausalLM.cast_logits_bfloat16_to_float16
     def forward(
