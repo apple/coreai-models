@@ -35,6 +35,24 @@ struct LLMRunnerArgumentTests {
         #expect(runner.rawContinuation == "continuation.json")
     }
 
+    @Test(
+        "--continuation with an option that takes its own path is refused, naming the option",
+        arguments: [
+            ["--image", "photo.jpg"], ["--video", "clip.mp4"], ["--batch-prototype", "2"],
+        ])
+    func refusesContinuationConflicts(option: [String]) throws {
+        let scoring = [
+            "--model", "bundle", "--prompt", "q", "--apply-chat-template=false",
+            "--continuation", "a", "--save-logits", "out.json",
+        ]
+        #expect(try LLMRunner.parse(scoring).continuation == "a")
+        #expect {
+            try LLMRunner.parse(scoring + option)
+        } throws: { error in
+            LLMRunner.message(for: error).contains("--continuation cannot be used with \(option[0])")
+        }
+    }
+
     private static let base = LatentReasoningConfig(
         latentOpenTokenId: 1, latentCloseTokenId: 2, thinkOpenTokenId: 3, thinkCloseTokenId: 4, eosTokenIds: [0])
 

@@ -544,6 +544,17 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if imagePath != nil && videoPath != nil {
             throw ValidationError("--image and --video cannot be used together")
         }
+        if continuation != nil {
+            // Each of these takes its own path and would skip the scoring.
+            let conflicting = [
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                imagePath != nil ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+            ].compactMap { $0 }
+            if !conflicting.isEmpty {
+                throw ValidationError("--continuation cannot be used with \(conflicting.joined(separator: ", "))")
+            }
+        }
         if memoryOptions.measuresMemory && (imagePath != nil || videoPath != nil || batchPrototypeRows != nil) {
             throw ValidationError("Memory measurement doesn't support --image, --video, or --batch-prototype")
         }
