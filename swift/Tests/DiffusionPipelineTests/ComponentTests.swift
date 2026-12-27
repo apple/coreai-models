@@ -71,6 +71,60 @@ struct ComponentTests {
         }
     }
 
+    @Test("hasFunction reads the names from disk without loading the model")
+    func hasFunctionReadsNamesFromDisk() async throws {
+        let url = try Self.writeUnloadableAsset(program: #require(Self.mainAndHalfProgram))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fn = CoreAIDiffusionModelFunction(modelURL: url)
+
+        #expect(try await fn.hasFunction(named: "main"))
+        #expect(try await fn.hasFunction(named: "half"))
+        #expect(try await !fn.hasFunction(named: "img2img_full"))
+        await #expect(throws: (any Error).self) {
+            try await fn.loadResources()
+        }
+    }
+
+    @Test(
+        "hasFunction loads an asset whose names can't be read from disk",
+        arguments: [
+            // No program, as in an asset compiled ahead of time.
+            nil,
+            // A program in bytecode version 127, newer than this OS reads.
+            Data([0x4D, 0x4C, 0xEF, 0x52, 0xFF, 0x00]),
+        ])
+    func hasFunctionLoadsUnreadableProgram(program: Data?) async throws {
+        let url = try Self.writeUnloadableAsset(program: program)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fn = CoreAIDiffusionModelFunction(modelURL: url)
+
+        // The error of the attempted load, not a "no such function".
+        await #expect(throws: (any Error).self) {
+            _ = try await fn.hasFunction(named: "main")
+        }
+    }
+
+    /// An asset with `program`, if any, and no `main.hash`, which `AIModel` refuses to load without.
+    private static func writeUnloadableAsset(program: Data?) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).aimodel")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try program?.write(to: url.appending(path: "main.mlirb"))
+        return url
+    }
+
+    /// The bytecode of a program with two functions, `main` and `half`, that return their input.
+    /// Exported with `coreai_models.diffusion.gpu.export_multifunction`.
+    private static let mainAndHalfProgram = Data(
+        base64Encoded: """
+            TUzvUg1NTElSMjIuMC4wZ2l0AAEXAwMHAwUHAQcHCw8DdWMHAWMTGwcTDwsLDxsbHxsTDwsTCxMTDxMLCw8TCxsPCxMTEwsbDwsT
+            ExMPCxMTEw8LExMTAQcTFwcC5gIFAwEAPxkBAQEBXRMJAyELAycJAwsBCwMvUQMFAQNPUQMFAQNZBUEBaAqgJlEDBQEDGz0LDQ1H
+            Dx1DH1sFByMDERMTAyUFgQERCwMpExUDKwMXAxkLAzETFQMzAxtRAwUBAzdHDzlDO1sFBz0TEwM/BYEBBQMdUQMFAQNFRw9HQ0lb
+            BQdLExMDTQWBAQ1HD1FDU1sFB1UTEwNXBYEBCUcPW0NdWwUHXxMTA2EFgQEBBQMFBT0DAQMBDQRjBQVQFwEHBFMDAQkBUDUDBwQZ
+            AwMHAwMTAAMEEwMBAVBDBQcEGQMDBwMDEQADBBEDAQYDAQUBABYCHwsFCwUZDQ8NAwULKSclD2FpY29kZQBkYXRhZmxvdy5ncmFw
+            aF92MQBkYXRhZmxvdy5vdXRwdXRfdjEAc2VyaWFsaXphdGlvbi5hc3NldAB0eXBlAC0AAG9wX2lkAGNvcmVhaQB2YWx1ZQBhaWNv
+            ZGUubmFtZQB4AG1haW4AeQBoYWxmAAgxBwUBKxMJAQELAS0BDQ8TCQEBCwFBAQ0P
+            """, options: .ignoreUnknownCharacters)
+
     // MARK: - CoreAIDenoiser
 
     @Test("Denoiser requires function to be loaded")

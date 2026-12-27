@@ -57,14 +57,17 @@ public actor CoreAIDiffusionModelFunction {
 
     /// Whether the model asset declares a function with the given name.
     ///
-    /// Only looks at the asset's function table. This is so that it does not resolve the
-    /// function, so no weights are materialized. `loadFunction` would make a
-    /// GPU-resident copy of the entire weight set and hold it for the lifetime of this actor.
-    /// The asset is released once this function returns.
+    /// Reads the names from the asset's program on disk, so nothing is specialized and no weights
+    /// are materialized. `loadFunction` would make a GPU-resident copy of the entire weight set and
+    /// hold it for the lifetime of this actor. An asset whose program can't be read, such as one
+    /// compiled ahead of time, is loaded for its names and released once this function returns.
     public func hasFunction(named name: String) async throws -> Bool {
         if let model { return model.functionNames.contains(name) }
         guard FileManager.default.fileExists(atPath: modelURL.path) else {
             throw CoreAIDiffusionError.modelFileNotFound(modelURL)
+        }
+        if let names = try? PreparedModel.functionNames(at: modelURL), !names.isEmpty {
+            return names.contains(name)
         }
         let probe = try await AIModel(contentsOf: modelURL, options: options)
         return probe.functionNames.contains(name)
