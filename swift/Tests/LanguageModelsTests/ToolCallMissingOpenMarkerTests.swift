@@ -72,12 +72,41 @@ struct ToolCallMissingOpenMarkerTests {
         #expect(calls(events).map(\.name) == ["b"])
     }
 
-    @Test("a </tool_call> after an unfinished <function= stays text")
+    @Test("a </tool_call> after an unfinished <function= stays text and counts as unread")
     func unfinishedBareFunctionIsText() {
         let input = "<function=run_tests>\n<parameter=path>\ntests/\n</tool_call>"
-        let events = parse([input])
+        var parser = ToolCallParser()
+        let events = parser.consume(input) + parser.flush()
         #expect(text(events) == input)
         #expect(calls(events).isEmpty)
+        #expect(parser.unparsedBlockCount == 1)
+    }
+
+    @Test("a call at the very start of the reply, or indented on its own line, is a call")
+    func bareCallAtLineStart() {
+        #expect(calls(parse([Self.bareCall])).map(\.name) == ["run_tests"])
+        #expect(calls(parse(["Running the tests.\n  " + Self.bareCall])).map(\.name) == ["run_tests"])
+        #expect(calls(parse(["Running the tests.\r\n" + Self.bareCall])).map(\.name) == ["run_tests"])
+    }
+
+    @Test("<function= in the middle of a line streams out at once and is never a call")
+    func midSentenceBareFunctionStreams() {
+        var parser = ToolCallParser()
+        let prose = "Qwen3-Coder writes calls as <function=NAME>, then its parameters."
+        #expect(text(parser.consume(prose)) == prose)
+
+        let closed = "See <function=run_tests>\n</function>\n</tool_call> for the format."
+        let events = parse([closed])
+        #expect(text(events) == closed)
+        #expect(calls(events).isEmpty)
+    }
+
+    @Test("a mention split across chunks mid-line is not held")
+    func midSentenceMentionAcrossChunks() {
+        var parser = ToolCallParser()
+        var streamed = parser.consume("Use <func")
+        streamed += parser.consume("tion=NAME> to call a tool. More text follows.")
+        #expect(text(streamed) == "Use <function=NAME> to call a tool. More text follows.")
     }
 
     @Test("formats with other markers do not look for <function=")
