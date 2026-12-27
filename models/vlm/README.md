@@ -12,9 +12,9 @@ Export recipes for vision-language models, exposed through the
 | `muse-glimmer-vl` | `meta-models/Muse-Glimmer-30B` | ViT-G/14 vision encoder, f16 text decoder |
 | [`paddleocr-vl-1.6`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.6` | Document region recognition |
 | [`paddleocr-vl-1.8`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.8` | Document region recognition |
-| `fastvlm-0.5b` | `apple/FastVLM-0.5B` | CLIP-based ViT vision encoder, f16 text decoder, 1024×1024 center-crop |
-| `fastvlm-1.5b` | `apple/FastVLM-1.5B` | CLIP-based ViT vision encoder, f16 text decoder, 1024×1024 center-crop |
-| `fastvlm-7b`   | `apple/FastVLM-7B`   | CLIP-based ViT vision encoder, f16 text decoder, 1024×1024 center-crop |
+| `fastvlm-0.5b` | `apple/FastVLM-0.5B` | FastViTHD (hybrid convolution and attention) vision encoder, f16 text decoder, 1024×1024 pad |
+| `fastvlm-1.5b` | `apple/FastVLM-1.5B` | FastViTHD (hybrid convolution and attention) vision encoder, f16 text decoder, 1024×1024 pad |
+| `fastvlm-7b`   | `apple/FastVLM-7B`   | FastViTHD (hybrid convolution and attention) vision encoder, f16 text decoder, 1024×1024 pad |
 
 ## Exporting
 
@@ -65,8 +65,11 @@ reaches that square is controlled by `image_strategy` in `metadata.json`:
 | Strategy      | Behavior                                 | Use when                             |
 |---------------|------------------------------------------|--------------------------------------|
 | `stretch`     | Resize directly to target size           | Default. Works for most models.      |
-| `center_crop` | Shortest-edge resize, then center crop   | CLIP-based vision towers (FastVLM)   |
-| `pad`         | Longest-edge resize, zero-pad remainder  | Models expecting preserved geometry  |
+| `center_crop` | Shortest-edge resize, then center crop   | CLIP-based vision towers             |
+| `pad`         | Longest-edge resize, zero-pad remainder  | Models expecting preserved geometry (FastVLM) |
+
+FastVLM uses `pad` because its training and ml-fastvlm's `predict.py` pad images
+to a square with black fill.
 
 The strategy is inferred from the model's `preprocessor_config.json` at export
 time and written into the bundle's `metadata.json`. Override at runtime:
