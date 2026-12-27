@@ -151,7 +151,9 @@ def test_cli_selects_preset(monkeypatch, tmp_path, option, expected, version):
     export.main()
 
 
-@pytest.mark.parametrize("name", ["qwen3-vl", "muse-glimmer-vl"])
+@pytest.mark.parametrize(
+    "name", ["qwen3-vl", "muse-glimmer-vl", "fastvlm-0.5b", "fastvlm-1.5b", "fastvlm-7b"]
+)
 def test_standard_recipes_use_shared_pipeline(monkeypatch, tmp_path, name):
     async def capture(recipe, args):
         assert recipe is export.SUPPORTED_MODELS[name]
