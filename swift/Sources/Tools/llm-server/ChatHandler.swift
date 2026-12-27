@@ -105,7 +105,7 @@ private func handleAutoRoute(request: Request, state: ServerState) async throws 
     }
 }
 
-private func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState, sessionID: String? = nil) async throws
+func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState, sessionID: String? = nil) async throws
     -> Response
 {
     let chatRequest: ChatCompletionRequest
@@ -132,6 +132,8 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     do {
         try checkMessageRoles(chatRequest)
         try checkContentParts(chatRequest)
+        try ReasoningEffort.validateTemplateKwargs(
+            reasoningEffort: chatRequest.reasoningEffort, chatTemplateKwargs: chatRequest.chatTemplateKwargs)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -568,6 +570,8 @@ func prepareStreaming(
     }
     try checkMessageRoles(chatRequest)
     try checkContentParts(chatRequest)
+    try ReasoningEffort.validateTemplateKwargs(
+        reasoningEffort: chatRequest.reasoningEffort, chatTemplateKwargs: chatRequest.chatTemplateKwargs)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -575,14 +579,31 @@ func prepareStreaming(
     let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
     let requestedEffort = ReasoningEffort.resolve(
-        request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort)
+        request: chatRequest.reasoningEffort,
+        default: state.config.defaultReasoningEffort,
+        chatTemplateKwargs: chatRequest.chatTemplateKwargs)
     let reasoningEffort = promptReasoningEffort(requestedEffort, hasOutputSchema: outputSchema != nil)
     if let requestedEffort, reasoningEffort != requestedEffort {
         CLILogger.log(
             "[\(requestID)] constrained reply: reasoning_effort \(requestedEffort) ignored", component: "Server")
     }
+    let chatTemplateKwargs: [String: JSONValue]?
+    if outputSchema != nil, let kwargs = chatRequest.chatTemplateKwargs {
+        let filtered = kwargs.filter { key, value in
+            !(key == "enable_thinking" && value != .bool(false)) && key != "reasoning_effort"
+        }
+        if filtered.count != kwargs.count {
+            CLILogger.log(
+                "[\(requestID)] constrained reply: chat_template_kwargs thinking setting ignored",
+                component: "Server")
+        }
+        chatTemplateKwargs = filtered
+    } else {
+        chatTemplateKwargs = chatRequest.chatTemplateKwargs
+    }
     let prompt = try await makeChatPrompt(
-        chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID)
+        chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID,
+        chatTemplateKwargs: chatTemplateKwargs)
     let promptTokens = prompt.tokens
     let stopSequences = buildStopSequences(
         stop: chatRequest.stop,
@@ -1003,12 +1024,15 @@ struct PromptImages {
 /// `ServerError.badRequest` for images the model does not accept or the server cannot read, and for a
 /// request the chat template refuses.
 func makeChatPrompt(
-    _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?
+    _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?,
+    chatTemplateKwargs: [String: JSONValue]? = nil
 ) async throws -> ChatPrompt {
+    let effectiveKwargs = chatTemplateKwargs ?? chatRequest.chatTemplateKwargs
     func render(_ images: ImagePartRendering) throws -> [Int] {
         try tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
-            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
+            chatTemplateKwargs: effectiveKwargs, tokenizer: state.tokenizer,
+            toolCallDetection: state.toolCallDetection, images: images,
             templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
     }
     if let vision = state.vision {
@@ -1078,7 +1102,8 @@ enum ImagePartRendering {
 /// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
-    reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
+    reasoningEffort: String? = nil, chatTemplateKwargs: [String: JSONValue]? = nil,
+    tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
     images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false
 ) throws -> [Int] {
     var imageIndex = 0
@@ -1178,8 +1203,9 @@ func tokenizeMessages(
     templateMessages = injectToolsIntoSystemMessageIfNeeded(
         templateMessages, toolSpecs: toolSpecs, detection: toolCallDetection)
 
+    let additionalContext = try ReasoningEffort.mergedTemplateContext(
+        reasoningEffort: reasoningEffort, chatTemplateKwargs: chatTemplateKwargs)
     do {
-        let additionalContext = ReasoningEffort.templateContext(reasoningEffort)
         let tokens = try tokenizer.applyChatTemplate(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)

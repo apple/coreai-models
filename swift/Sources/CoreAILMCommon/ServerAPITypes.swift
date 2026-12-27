@@ -35,6 +35,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// Reasoning-effort control, OpenAI-compatible. Canonical values are none, low, medium, high;
     /// other values pass through to the model's chat template.
     public let reasoningEffort: String?
+    /// Extra keyword arguments forwarded to the model's chat template context (vLLM's field).
+    public let chatTemplateKwargs: [String: JSONValue]?
     /// Return the prompt's token IDs and each choice's generated token IDs (vLLM's field). Off by
     /// default, and then the response has neither and generation records nothing.
     public let returnTokenIds: Bool?
@@ -56,6 +58,7 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         case toolChoice = "tool_choice"
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
+        case chatTemplateKwargs = "chat_template_kwargs"
         case returnTokenIds = "return_token_ids"
     }
 
@@ -83,6 +86,7 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         parallelToolCalls = try container.decodeIfPresent(Bool.self, forKey: .parallelToolCalls)
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        chatTemplateKwargs = try container.decodeIfPresent([String: JSONValue].self, forKey: .chatTemplateKwargs)
         returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
         if container.contains(.streamOptions) {
             let options = try container.nestedContainer(keyedBy: StreamOptionsKeys.self, forKey: .streamOptions)
@@ -165,7 +169,7 @@ public struct ResponseFormat: Decodable, Sendable {
 }
 
 /// Generic JSON value for preserving arbitrary schema objects
-public enum JSONValue: Codable, Sendable {
+public enum JSONValue: Codable, Sendable, Equatable {
     case string(String)
     case number(Double)
     case bool(Bool)
