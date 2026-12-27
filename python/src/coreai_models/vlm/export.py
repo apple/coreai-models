@@ -45,7 +45,6 @@ from coreai_models.export.macos import export_to_coreai
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.paths import default_export_dir
 from coreai_models.models.macos.fastvlm import FastVLMForCausalLMEmbeddings
-from coreai_models.models.macos.fastvlm_vision import FastVLMVisionModel
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
 from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
 from coreai_models.models.macos.qwen3_vl import Qwen3VLForCausalLMEmbeddings
@@ -891,6 +890,9 @@ async def export_vision_encoder(
 
     if spec.short_name.startswith("fastvlm-"):
         # FastVLM: FastViTHD vision encoder + MLP projector, single-image only.
+        # Imported here so that other models' exports do not load timm.
+        from coreai_models.models.macos.fastvlm_vision import FastVLMVisionModel
+
         if num_frames != 1:
             raise NotImplementedError(
                 "FastVLM vision encoder supports single-image only "
