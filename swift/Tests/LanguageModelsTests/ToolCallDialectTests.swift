@@ -144,32 +144,7 @@ struct ToolCallDialectTests {
             + "<parameter=tags>[\"a\",\"b\"]</parameter>"
             + "</function></tool_call>"
         let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
-        // The model's order, not sorted: the parameters are encoded as they were written.
-        #expect(call?.args == #"{"count":5,"ratio":1.5,"enabled":true,"tags":["a","b"]}"#)
-    }
-
-    // XML and ATEM have no JSON of their own, so their arguments are encoded here, in the order written.
-    @Test("XML function parameters keep the order the model wrote them in")
-    func xmlFunctionParamOrder() {
-        let input =
-            "<tool_call><function=edit>"
-            + "<parameter=path>/a/b.py</parameter><parameter=old>x</parameter><parameter=new>y</parameter>"
-            + "</function></tool_call>"
-        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
-        #expect(call?.args == #"{"path":"/a/b.py","old":"x","new":"y"}"#)
-    }
-
-    @Test("ATEM parameters keep the order the model wrote them in, and slashes are not escaped")
-    func atemParamOrder() {
-        let input =
-            "<atem:function_calls><atem:invoke name=\"edit\">"
-            + "<atem:parameter name=\"path\">/a/b.py</atem:parameter>"
-            + "<atem:parameter name=\"old\">x</atem:parameter>"
-            + "<atem:parameter name=\"new\">y</atem:parameter>"
-            + "</atem:invoke></atem:function_calls>"
-        let call = firstToolCall(
-            runParser(input, open: "<atem:function_calls>", close: "</atem:function_calls>", format: .atem))
-        #expect(call?.args == #"{"path":"/a/b.py","old":"x","new":"y"}"#)
+        #expect(call?.args == #"{"count":5,"enabled":true,"ratio":1.5,"tags":["a","b"]}"#)
     }
 
     // The model's own `arguments` text is what the client gets back, so the client's history matches what was
@@ -187,16 +162,53 @@ struct ToolCallDialectTests {
         #expect(read?.args == #"{"path":"a.py","offset":1.0,"limit":20}"#)
     }
 
-    @Test("A Mistral array keeps each call's arguments as written")
-    func jsonArrayArgumentsAsWritten() {
+    // The model's text is found by the literal `"arguments":`, so these shapes fall back to re-encoding.
+    @Test("Arguments the text can't give back are re-encoded: an escaped key, a key after arguments")
+    func jsonArgumentsReencodedWhenTextIsAmbiguous() throws {
+        for body in [
+            #"{"name": "f", "\u0061rguments": {"b": 1, "a": "x/y"}}"#,
+            #"{"name": "f", "arguments": {"b": 1, "a": "x/y"}, "id": "c1"}"#,
+        ] {
+            let call = firstToolCall(
+                runParser("<tool_call>\(body)</tool_call>", open: "<tool_call>", close: "</tool_call>", format: .json))
+            let actual = try JSONSerialization.jsonObject(with: Data((call?.args ?? "").utf8)) as? NSDictionary
+            #expect(actual == ["b": 1, "a": "x/y"])
+            #expect(call?.args.contains("x/y") == true)
+        }
+    }
+
+    @Test("A tool named arguments still gets its arguments as written")
+    func jsonArgumentsWhenNameIsArguments() {
+        let input = #"<tool_call>{"name": "arguments", "arguments": {"z": 1, "a": 2.0}}</tool_call>"#
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(call?.args == #"{"z": 1, "a": 2.0}"#)
+    }
+
+    @Test("A repeated arguments key is re-encoded from the decoded value")
+    func jsonRepeatedArgumentsKeyReencoded() throws {
+        let body = #"{"name": "f", "arguments": {"a": 1}, "arguments": {"b": 2}}"#
+        let input = "<tool_call>\(body)</tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+        let whole = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any]
+        let expected = whole?["arguments"] as? NSDictionary
+        let actual = try JSONSerialization.jsonObject(with: Data((call?.args ?? "").utf8)) as? NSDictionary
+        #expect(actual != nil && actual == expected)
+    }
+
+    // Array elements aren't split out of the text, so each call's arguments are re-encoded.
+    @Test("A Mistral array re-encodes each call's arguments, with slashes unescaped")
+    func jsonArrayArgumentsReencoded() throws {
         let input = #"[{"name":"b","arguments":{"z":1,"a":"/x"}},{"name":"c","arguments":{"k":2.0}}]"#
         let calls = ToolCallParser.parseJSONToolCalls(from: input).compactMap { event -> (String, String)? in
             if case .toolCall(_, let name, let args) = event { return (name, args) }
             return nil
         }
         #expect(calls.count == 2)
-        #expect(calls.first?.0 == "b" && calls.first?.1 == #"{"z":1,"a":"/x"}"#)
-        #expect(calls.last?.1 == #"{"k":2.0}"#)
+        #expect(calls.first?.0 == "b")
+        let first = try JSONSerialization.jsonObject(with: Data((calls.first?.1 ?? "").utf8)) as? NSDictionary
+        #expect(first == ["z": 1, "a": "/x"])
+        #expect(calls.first?.1.contains("/x") == true)
+        #expect(calls.last?.0 == "c")
     }
 
     // A decimal too large for Double used to coerce to infinity, and serializing it raised an

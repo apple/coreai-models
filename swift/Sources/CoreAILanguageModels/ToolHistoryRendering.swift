@@ -226,10 +226,20 @@ public struct ToolHistoryRendering: Sendable, Equatable {
         } else if (try? JSONSerialization.jsonObject(with: Data(arguments.utf8), options: [.fragmentsAllowed])) != nil {
             args = Self.pythonStyleJSON(arguments)
         } else {
-            args = RawJSON.string(arguments)
+            args = Self.jsonString(arguments)
         }
-        return callMarkers.open + "\n" + "{\"name\": " + RawJSON.string(name) + ", \"arguments\": " + args
+        return callMarkers.open + "\n" + "{\"name\": " + Self.jsonString(name) + ", \"arguments\": " + args
             + "}\n" + callMarkers.close
+    }
+
+    /// A JSON string literal for `text`, with `/` left unescaped.
+    static func jsonString(_ text: String) -> String {
+        // JSONSerialization writes a one-element array; the brackets are the array's, not the string's.
+        guard
+            let data = try? JSONSerialization.data(withJSONObject: [text], options: [.withoutEscapingSlashes]),
+            let encoded = String(data: data, encoding: .utf8), encoded.count >= 2
+        else { return "\"\"" }
+        return String(encoded.dropFirst().dropLast())
     }
 
     /// Re-spaces a JSON document as Python's `json.dumps` does (`", "` and `": "`), keeping key order and
