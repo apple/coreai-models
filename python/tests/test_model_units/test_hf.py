@@ -13,9 +13,22 @@ from typing import Any
 import pytest
 from transformers import Qwen3Config
 
-from coreai_models._hf import is_default_rope_scaling
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_type
 
 _DEFAULT = {"rope_type": "default", "rope_theta": 10000.0}
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        (None, "default"),
+        ({"rope_theta": 10000.0}, "default"),
+        ({"type": "linear"}, "linear"),
+        ({"type": "su", "rope_type": "longrope"}, "longrope"),
+    ],
+)
+def test_resolve_rope_type(params: dict[str, Any] | None, expected: str) -> None:
+    assert resolve_rope_type(params) == expected
 
 
 @pytest.mark.parametrize(
@@ -27,7 +40,13 @@ _DEFAULT = {"rope_type": "default", "rope_theta": 10000.0}
         {"rope_scaling": {"type": "default"}},
         {"rope_scaling": None, "rope_parameters": _DEFAULT},
         {"rope_parameters": {"rope_theta": 10000.0}},
-        {"rope_parameters": {"full_attention": _DEFAULT, "sliding_attention": _DEFAULT}},
+        {
+            "rope_parameters": {
+                **_DEFAULT,
+                "full_attention": _DEFAULT,
+                "sliding_attention": _DEFAULT,
+            }
+        },
     ],
 )
 def test_unscaled_rope_is_default(fields: dict[str, Any]) -> None:
@@ -38,7 +57,7 @@ def test_unscaled_rope_is_default(fields: dict[str, Any]) -> None:
 def test_rope_scaling_is_not_default(key: str) -> None:
     """Scaling counts under either key, in every place a config can keep it."""
     yarn = {key: "yarn", "factor": 4.0}
-    per_layer_type = {"full_attention": yarn, "sliding_attention": _DEFAULT}
+    per_layer_type = {**_DEFAULT, "full_attention": yarn, "sliding_attention": _DEFAULT}
     assert not is_default_rope_scaling(SimpleNamespace(rope_scaling=yarn))
     assert not is_default_rope_scaling(SimpleNamespace(rope_scaling=None, rope_parameters=yarn))
     assert not is_default_rope_scaling(
@@ -46,14 +65,26 @@ def test_rope_scaling_is_not_default(key: str) -> None:
     )
 
 
-def test_rope_scaling_of_one_layer_type_in_a_transformers_config() -> None:
-    """Transformers 5.12 adds an outer ``rope_type: default`` next to the per-layer-type entries."""
+@pytest.mark.parametrize(
+    ("full_attention", "sliding_attention"),
+    [
+        pytest.param({**_DEFAULT, "rope_type": "linear", "factor": 4.0}, _DEFAULT, id="scaling"),
+        pytest.param({**_DEFAULT, "rope_theta": 1e6}, _DEFAULT, id="theta"),
+        # Both agree, but the model is built with the flat theta that Transformers adds.
+        pytest.param(
+            {**_DEFAULT, "rope_theta": 1e6}, {**_DEFAULT, "rope_theta": 1e6}, id="both_thetas"
+        ),
+    ],
+)
+def test_layer_type_entries_that_differ_are_refused(
+    full_attention: dict[str, Any], sliding_attention: dict[str, Any]
+) -> None:
     config = Qwen3Config(
         num_hidden_layers=2,
         layer_types=["full_attention", "sliding_attention"],
         rope_parameters={
-            "full_attention": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0},
-            "sliding_attention": dict(_DEFAULT),
+            "full_attention": dict(full_attention),
+            "sliding_attention": dict(sliding_attention),
         },
     )
     assert not is_default_rope_scaling(config)

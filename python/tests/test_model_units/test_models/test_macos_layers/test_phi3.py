@@ -469,6 +469,21 @@ class TestLongRoPE:
         )
         torch.testing.assert_close(rope._freqs, expected)
 
+    def test_initialize_rope_prefers_rope_type_over_type(self):
+        """Transformers renames Phi-3's old `yarn` to longrope in `rope_type`, but keeps `type`."""
+        config = Phi3Config(
+            hidden_size=32,
+            num_attention_heads=4,
+            original_max_position_embeddings=4096,
+            rope_scaling={
+                "type": "yarn",
+                "short_factor": _SHORT_FACTOR,
+                "long_factor": _LONG_FACTOR,
+            },
+        )
+        rope = initialize_rope(dims=8, scaling_config=config.rope_scaling)
+        assert isinstance(rope, LongRoPE)
+
 
 class TestDecomposedPartialRotary:
     """Partial-rotary models (e.g. Phi-4) use the decomposed RoPE path because
