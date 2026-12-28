@@ -253,6 +253,30 @@ struct CompletionTypesTests {
         #expect(request.messages[0].content.textContent == "")
     }
 
+    @Test("Missing or null content decodes as empty text")
+    func missingOrNullContent() throws {
+        let json = """
+            {"messages":[{"role":"assistant","content":null},{"role":"assistant"}]}
+            """.data(using: .utf8)!
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
+        #expect(request.messages.map(\.content.textContent) == ["", ""])
+    }
+
+    @Test(
+        "A malformed content part refuses the request instead of emptying the message",
+        arguments: [
+            // An image part with no url; before, the whole message, text part included, became "".
+            #"[{"type":"text","text":"Summarize"},{"type":"image_url","image_url":{}}]"#,
+            #"[{"type":"text"}]"#,
+            "42",
+        ])
+    func malformedContentThrows(content: String) {
+        let json = #"{"messages":[{"role":"user","content":\#(content)}]}"#
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
+        }
+    }
+
     // MARK: - ChatCompletionResponse Usage
 
     @Test("Usage encodes with snake_case keys")
