@@ -118,6 +118,21 @@ struct SamplingConfigurationTests {
         #expect(normalized.temperature == 0)
     }
 
+    @Test("Normalized config turns topK=1 into greedy unless a penalty or bias would be lost")
+    func normalizedTopK1() {
+        #expect(SamplingConfiguration(temperature: 0.8, topK: 1).normalized() == .greedy)
+        #expect(SamplingConfiguration(temperature: 0.8, topK: 1, repetitionPenalty: 1).normalized() == .greedy)
+
+        for config in [
+            SamplingConfiguration(temperature: 0.8, topK: 1, repetitionPenalty: 1.3, repetitionPenaltyWindow: 64),
+            SamplingConfiguration(temperature: 0.8, topK: 1, frequencyPenalty: 0.5),
+            SamplingConfiguration(temperature: 0.8, topK: 1, presencePenalty: 0.5),
+            SamplingConfiguration(temperature: 0.8, topK: 1, logitBias: [3: 2]),
+        ] {
+            #expect(config.normalized() == config)
+        }
+    }
+
     // MARK: - Sampler Tests
 
     @Test("Fallback sampler selects greedy for zero temperature")

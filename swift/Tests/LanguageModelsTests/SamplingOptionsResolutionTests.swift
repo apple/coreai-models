@@ -101,6 +101,16 @@ struct SamplingOptionsResolutionTests {
         #expect(try resolve(GenerationOptions(), overrides: overrides) == .greedy)
     }
 
+    @Test("A repetition penalty changes what the VLM default picks")
+    func vlmDefaultWithRepetitionPenalty() throws {
+        let overrides = SamplingOverrides()
+        overrides.repetitionPenalty = 1.3
+        let config = try resolve(GenerationOptions(), base: vlmBase, overrides: overrides)
+        // The engine normalizes the configuration before it samples.
+        var logits: [Float16] = [2.0, 1.9, 0]
+        #expect(config.normalized().cpuSampler(from: &logits, tokenHistory: [0]) == 1)
+    }
+
     @Test("Out-of-range values throw")
     func outOfRangeThrows() {
         #expect(message { try resolve(GenerationOptions(samplingMode: .random(top: 0))) } == "topK must be > 0, got 0")
