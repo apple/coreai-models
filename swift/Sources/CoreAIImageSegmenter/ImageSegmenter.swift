@@ -9,15 +9,28 @@ import Foundation
 
 /// High-level runner that combines optional tokenization, engine inference, and output decoding.
 public struct ImageSegmenter {
-    private let engine: CoreAISegmentationEngine
+    private let engine: any SegmentationEngine
     private let tokenizer: CLIPTokenizer?
 
-    /// Designated init: takes a pre-initialized engine and a tokenizer.
+    /// Parameters for every `segment` call that does not pass its own.
+    public let parameters: SegmentationParameters
+
+    /// Takes a pre-initialized engine and a tokenizer.
     ///
     /// `tokenizer` is required when `engine.supportsTextQuery` is `true` (throws otherwise),
     /// and ignored when the engine is point-only.
-    public init(engine: CoreAISegmentationEngine, tokenizer: CLIPTokenizer? = nil) throws {
+    public init(
+        engine: CoreAISegmentationEngine,
+        tokenizer: CLIPTokenizer? = nil,
+        parameters: SegmentationParameters = .default
+    ) throws {
+        try self.init(engine: engine as any SegmentationEngine, tokenizer: tokenizer, parameters: parameters)
+    }
+
+    /// Designated init.
+    init(engine: any SegmentationEngine, tokenizer: CLIPTokenizer?, parameters: SegmentationParameters) throws {
         self.engine = engine
+        self.parameters = parameters
         if engine.supportsTextQuery {
             guard let tokenizer else {
                 throw SegmentationRuntimeError.modelLoadFailed(
@@ -36,7 +49,8 @@ public struct ImageSegmenter {
     /// `tokenizerFolder` may be `nil` when the engine is point-only.
     public init(
         engine: CoreAISegmentationEngine,
-        tokenizerFolder: URL?
+        tokenizerFolder: URL?,
+        parameters: SegmentationParameters = .default
     ) throws {
         let tokenizer: CLIPTokenizer?
         if engine.supportsTextQuery, let folder = tokenizerFolder {
@@ -44,7 +58,7 @@ public struct ImageSegmenter {
         } else {
             tokenizer = nil
         }
-        try self.init(engine: engine, tokenizer: tokenizer)
+        try self.init(engine: engine, tokenizer: tokenizer, parameters: parameters)
     }
 
     /// Warm up the engine with a dummy forward pass to trigger kernel compilation.
@@ -63,19 +77,21 @@ public struct ImageSegmenter {
     /// - Parameters:
     ///   - image: Input image (any size; the engine resizes internally).
     ///   - textQuery: Text input — a raw prompt, pre-tokenized tokens, or pre-computed embeddings.
-    ///   - parameters: Decoding parameters (threshold, max segments).
+    ///   - parameters: Decoding parameters (threshold, max segments) for this call; nil for
+    ///     the segmenter's own ``parameters``.
     /// - Returns: A `SegmentationResponse` with segments sorted by score descending,
     ///   and a `SemanticSegmentationMap` if the model exposes a semantic head.
     public func segment(
         image: CGImage,
         textQuery: TextQuery,
-        parameters: SegmentationParameters = .default
+        parameters: SegmentationParameters? = nil
     ) async throws -> SegmentationResponse {
         guard let tokenizer else {
             throw SegmentationRuntimeError.unsupportedEngine(
                 "The loaded model does not support text queries. Use segment(image:pointQuery:) instead."
             )
         }
+        let parameters = parameters ?? self.parameters
         let resolvedQuery: TextQuery
         if case .prompt(let text) = textQuery {
             let tokens = tokenizer.encode(text, contextLength: parameters.tokenizerContextLength)
@@ -92,7 +108,7 @@ public struct ImageSegmenter {
     public func segment(
         image: CGImage,
         prompt: String,
-        parameters: SegmentationParameters = .default
+        parameters: SegmentationParameters? = nil
     ) async throws -> SegmentationResponse {
         try await segment(image: image, textQuery: .prompt(prompt), parameters: parameters)
     }
@@ -109,18 +125,20 @@ public struct ImageSegmenter {
     /// - Parameters:
     ///   - image: Input image (any size; the engine resizes internally).
     ///   - pointQuery: Point/box prompts in input-image pixel coordinates. Empty = segment everything.
-    ///   - parameters: Decoding parameters (threshold, max segments).
+    ///   - parameters: Decoding parameters (threshold, max segments) for this call; nil for
+    ///     the segmenter's own ``parameters``.
     /// - Returns: A `SegmentationResponse` with segments sorted by score descending.
     public func segment(
         image: CGImage,
         pointQuery: PointQuery = PointQuery(),
-        parameters: SegmentationParameters = .default
+        parameters: SegmentationParameters? = nil
     ) async throws -> SegmentationResponse {
         guard engine.supportsPointQuery else {
             throw SegmentationRuntimeError.unsupportedEngine(
                 "The loaded model does not support point queries. Use segment(image:textQuery:) instead."
             )
         }
+        let parameters = parameters ?? self.parameters
         let output = try await self.engine.segment(image: image, pointQuery: pointQuery, parameters: parameters)
         let inputSize = CGSize(width: image.width, height: image.height)
         return SegmentationPostprocessor.decode(output: output, inputSize: inputSize, parameters: parameters)
@@ -137,12 +155,13 @@ public struct ImageSegmenter {
     /// let runner = try await ImageSegmenter(resourcesAt: "~/models/my-model")
     /// let segments = try await runner.segment(image: cgImage, prompt: "cat")
     /// ```
+    ///
+    /// `parameters` apply to every `segment` call that does not pass its own.
     public init(resourcesAt path: String, parameters: SegmentationParameters = .default)
         async throws
     {
         let bundle = try ImageSegmentationBundle(from: path)
-        let engine = try await CoreAISegmentationEngine(
-            parameters: parameters, modelURL: bundle.modelURL)
-        try self.init(engine: engine, tokenizerFolder: bundle.tokenizerFolder)
+        let engine = try await CoreAISegmentationEngine(modelURL: bundle.modelURL)
+        try self.init(engine: engine, tokenizerFolder: bundle.tokenizerFolder, parameters: parameters)
     }
 }

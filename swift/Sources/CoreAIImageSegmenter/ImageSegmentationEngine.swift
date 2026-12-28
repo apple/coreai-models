@@ -8,6 +8,22 @@ import CoreAIShared
 import CoreGraphics
 import Foundation
 
+// MARK: - SegmentationEngine
+
+/// Runs a segmentation model. `CoreAISegmentationEngine` runs Core AI models; tests use fakes.
+protocol SegmentationEngine {
+    var supportsTextQuery: Bool { get }
+    var supportsPointQuery: Bool { get }
+
+    func warmup() async throws
+
+    func segment(image: CGImage, textQuery: TextQuery, parameters: SegmentationParameters) async throws
+        -> SegmentationOutput
+
+    func segment(image: CGImage, pointQuery: PointQuery, parameters: SegmentationParameters) async throws
+        -> SegmentationOutput
+}
+
 // MARK: - CoreAISegmentationEngine
 
 /// Core AI-backed segmentation engine.
@@ -20,7 +36,7 @@ import Foundation
 ///     together at runtime. Produced by the SAM3 lite export. The engine pipes the encoder
 ///     outputs into the detector and returns the same `SegmentationOutput` shape as the
 ///     single-function path.
-public struct CoreAISegmentationEngine {
+public struct CoreAISegmentationEngine: SegmentationEngine {
     private let backend: Backend
 
     // MARK: - Capabilities
@@ -41,7 +57,12 @@ public struct CoreAISegmentationEngine {
 
     // MARK: - Init
 
+    @available(*, deprecated, message: "Use init(modelURL:). `parameters` had no effect here; pass it to segment().")
     public init(parameters: SegmentationParameters, modelURL: URL) async throws {
+        try await self.init(modelURL: modelURL)
+    }
+
+    public init(modelURL: URL) async throws {
         let preparedAsset = try await PreparedModel.prepare(at: modelURL)
         let model = preparedAsset.model
 
