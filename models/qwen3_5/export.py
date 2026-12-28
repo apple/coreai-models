@@ -59,10 +59,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import torch
-import yaml
 from coreai.authoring import AIProgram
 from coreai.authoring.types import AllocationType, HardwareConstraints
-from coreai_opt.palettization.config.palettization_config import KMeansPalettizerConfig
 from coreai_torch import TorchConverter
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 
@@ -84,7 +82,10 @@ from coreai_models._constants import (
     VALUE_CACHE_INPUT_NAME,
 )
 from coreai_models.export.bundle import bundle_llm_asset
-from coreai_models.export.compression import palettize_pytorch_model
+from coreai_models.export.compression import (
+    load_compression_config_object,
+    palettize_pytorch_model,
+)
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.mlir_ops import (
     place_state_reads_first,
@@ -254,22 +255,6 @@ def _resolve_bundle_paths(output_dir: str, output_name: str, overwrite: bool) ->
         raise SystemExit(f"{aimodel_path} already exists. Use --overwrite to replace it.")
     bundle_path.mkdir(parents=True, exist_ok=True)
     return bundle_path, aimodel_path
-
-
-def _load_compression_yaml(yaml_path: Path):  # type: ignore[no-untyped-def]
-    """Load a coreai-opt compression YAML and validate it.
-
-    iOS compresses via k-means palettization, so the YAML's single top-level key must be
-    ``kmeans_palettization_config``. Returned as a prebuilt ``KMeansPalettizerConfig``.
-    """
-    with yaml_path.open() as fh:
-        data = yaml.safe_load(fh)
-
-    if not isinstance(data, dict) or set(data) != {"kmeans_palettization_config"}:
-        raise SystemExit(
-            f"{yaml_path}: expected a single top-level key 'kmeans_palettization_config'."
-        )
-    return KMeansPalettizerConfig.from_dict(data)
 
 
 # ===========================================================================
@@ -654,7 +639,7 @@ async def _export_ios(args: argparse.Namespace) -> str:
     # Resolved before any weights are loaded so a bad recipe or an existing bundle fails fast.
     palettization_config = None
     if args.compression_config is not None:
-        palettization_config = _load_compression_yaml(args.compression_config)
+        palettization_config = load_compression_config_object(args.compression_config, "iOS")
         compression = args.compression_config.stem
     else:
         compression = "none"

@@ -12,10 +12,12 @@ using the coreai-opt library, including calibration data preparation.
 
 import logging
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn as nn
+import yaml
 from datasets import load_dataset
 from tqdm import tqdm
 
@@ -25,6 +27,7 @@ from coreai_models._constants import (
     QUANT_TRACE_QUERY_LEN,
     TRACE_KV_CACHE_SEQ_LEN,
 )
+from coreai_models.export.paths import find_repo_root
 from coreai_models.export.phases import log_export_phase
 from coreai_models.models.base import BaseForCausalLM, TraceSpec
 
@@ -78,6 +81,109 @@ def split_compression_config(
     if isinstance(compression_config_object, KMeansPalettizerConfig):
         return None, compression_config_object
     return compression_config_object, None
+
+
+def load_compression_config_object(yaml_path: Path, variant: str):  # type: ignore[no-untyped-def]
+    """Load a coreai-opt YAML config and return either a prebuilt coreai-opt config object
+    (palettization) or a config dict with extra keys
+    (currently `coreai_models.calibrate_activations`) considered for quantization.
+
+    The YAML's top-level must contain exactly one coreai-opt schema key
+    (`kmeans_palettization_config` or `quantization_config`).
+
+    Raises SystemExit on any validation mismatch.
+    """
+    _require_coreai_opt()
+    try:
+        with yaml_path.open() as fh:
+            yaml_data = yaml.safe_load(fh)
+    except FileNotFoundError as exc:
+        raise SystemExit(f"compression config: file not found: {yaml_path}") from exc
+
+    if not isinstance(yaml_data, dict):
+        raise SystemExit(f"{yaml_path}: expected a YAML mapping at top level.")
+
+    pipeline_level_options = yaml_data.pop("coreai_models", {})
+    if not isinstance(pipeline_level_options, dict):
+        raise SystemExit(
+            f"{yaml_path}: 'coreai_models' must be a mapping, got "
+            f"{type(pipeline_level_options).__name__}."
+        )
+    allowed_pipeline_level_keys = {"calibrate_activations", "untie_word_embeddings"}
+    unknown = set(pipeline_level_options) - allowed_pipeline_level_keys
+    if unknown:
+        raise SystemExit(
+            f"{yaml_path}: unknown key(s) in 'coreai_models' block: "
+            f"{sorted(unknown)}. Allowed: {sorted(allowed_pipeline_level_keys)}."
+        )
+
+    if len(yaml_data) != 1:
+        raise SystemExit(
+            f"{yaml_path}: expected exactly one coreai-opt top-level key "
+            "('kmeans_palettization_config' or 'quantization_config'), "
+            f"got {sorted(yaml_data)}."
+        )
+    top_key = next(iter(yaml_data))
+    inner = yaml_data[top_key]
+
+    if top_key == "kmeans_palettization_config":
+        if pipeline_level_options:
+            raise SystemExit(
+                f"{yaml_path}: palettization configs do not support the 'coreai_models' block."
+            )
+        if variant != "iOS":
+            raise SystemExit(
+                f"{yaml_path}: palettization YAML requires --platform iOS (got '{variant}')."
+            )
+        return KMeansPalettizerConfig.from_dict({top_key: inner})
+
+    if top_key == "quantization_config":
+        if variant != "macOS":
+            raise SystemExit(
+                f"{yaml_path}: quantization YAML requires --platform macOS (got '{variant}')."
+            )
+        # Validate the coreai-opt block early so schema errors surface before
+        # we merge pipeline-level options back in.
+        QuantizerConfig.from_dict({top_key: inner})
+        # Re-inline our extension keys into the inner dict. The downstream
+        # pipeline path (pipeline.py + compression.quantize_pytorch_model)
+        # pops `calibrate_activations` off the dict before rebuilding the
+        # coreai-opt config, mirroring how the built-in presets path
+        # carries the flag.
+        merged = dict(inner)
+        if "calibrate_activations" in pipeline_level_options:
+            merged["calibrate_activations"] = pipeline_level_options["calibrate_activations"]
+        if "untie_word_embeddings" in pipeline_level_options:
+            merged["untie_word_embeddings"] = pipeline_level_options["untie_word_embeddings"]
+        return merged
+
+    raise SystemExit(
+        f"{yaml_path}: unknown top-level key '{top_key}'. Expected "
+        "'kmeans_palettization_config' or 'quantization_config'."
+    )
+
+
+def resolve_registry_compression_config(relpath: str, variant: str) -> tuple[object, str]:
+    """Resolve a registry preset's `compression_config` to a loaded coreai-opt object.
+
+    `relpath` is interpreted relative to the repo root (e.g.
+    `models/qwen3/qwen3_0_6b_mixed_4bit_8bit.yaml`). The YAML lives in the
+    source tree and is not shipped with the wheel, so this only works when
+    running from a coreai-models checkout.
+    """
+    root = find_repo_root()
+    if root is None:
+        raise SystemExit(
+            f"Registry preset references {relpath}, but the YAML lives in "
+            "the source tree which is unavailable in this install. "
+            "Run from a coreai-models checkout or pass --compression-config explicitly."
+        )
+    yaml_path = root / relpath
+    if not yaml_path.is_file():
+        raise SystemExit(
+            f"Registry preset references missing YAML: {yaml_path}. Expected file at {relpath}."
+        )
+    return load_compression_config_object(yaml_path, variant), yaml_path.stem
 
 
 def get_c4(

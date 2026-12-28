@@ -58,6 +58,7 @@ from coreai_models._constants import (
 )
 from coreai_models.export.bundle import bundle_llm_asset
 from coreai_models.export.compression import (
+    load_compression_config_object,
     palettize_pytorch_model,
 )
 from coreai_models.export.metadata import build_aimodel_metadata
@@ -67,7 +68,6 @@ from coreai_models.export.mlir_ops import (
     remove_functionalization,
 )
 from coreai_models.export.pipeline import ExportConfig, _generate_output_name
-from coreai_models.llm.export import _load_compression_config_object
 from coreai_models.models.base import TraceSpec
 from coreai_models.models.ios.gemma4_text import (
     EMBEDDING_SCALE_INPUT_NAME,
@@ -240,7 +240,7 @@ def _resolve_compression(args: argparse.Namespace, native_quantized: bool) -> tu
             return None, "native_quantized_weights_only"
         return None, "native_quantized"
     if args.compression_config is not None:
-        return _load_compression_config_object(args.compression_config, "iOS"), (
+        return load_compression_config_object(args.compression_config, "iOS"), (
             args.compression_config.stem
         )
     return None, "none"

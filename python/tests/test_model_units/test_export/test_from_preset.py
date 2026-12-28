@@ -22,7 +22,12 @@ def test_every_registry_field_reaches_the_config(preset) -> None:
     )
     assert config.hf_model_id == preset.hf_id
     assert config.variant == preset.variant
-    assert config.compression == preset.compression
+    if preset.compression_config is not None:
+        assert config.compression == Path(preset.compression_config).stem
+        assert config.compression_config_object is not None
+    else:
+        assert config.compression == preset.compression
+        assert config.compression_config_object is None
     assert config.max_context_length == preset.max_context_length
     assert config.model_type_override == preset._model_type_override
 
@@ -81,3 +86,30 @@ def test_smollm3_mixed_compression_yaml_loads_untie_word_embeddings() -> None:
     assert isinstance(config_obj, dict)
     assert config_obj.get("untie_word_embeddings") is True
     assert "lm_head" in config_obj["module_name_configs"]
+
+
+def test_a_preset_with_a_compression_config_loads_its_yaml_recipe() -> None:
+    preset = lookup_preset("smollm3-3b", model_type="llm", variant="macOS")
+    assert preset is not None
+    config = ExportConfig.from_preset(preset)
+    assert config.compression == "smollm3_mixed_4bit_8bit"
+    assert isinstance(config.compression_config_object, dict)
+    assert config.compression_config_object.get("untie_word_embeddings") is True
+    assert "lm_head" in config.compression_config_object["module_name_configs"]
+
+
+def test_passing_compression_overrides_the_presets_yaml_recipe() -> None:
+    preset = lookup_preset("smollm3-3b", model_type="llm", variant="macOS")
+    assert preset is not None
+    config = ExportConfig.from_preset(preset, compression="none")
+    assert config.compression == "none"
+    assert config.compression_config_object is None
+
+
+def test_passing_a_compression_config_object_overrides_the_presets_yaml_recipe() -> None:
+    preset = lookup_preset("smollm3-3b", model_type="llm", variant="macOS")
+    assert preset is not None
+    custom_config = {"custom": True}
+    config = ExportConfig.from_preset(preset, compression_config_object=custom_config)
+    assert config.compression_config_object is custom_config
+    assert config.compression == preset.compression

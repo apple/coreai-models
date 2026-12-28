@@ -39,6 +39,7 @@ from coreai_models.export.compression import (
     is_compression_mode_graph,
     palettize_pytorch_model,
     quantize_for_export,
+    resolve_registry_compression_config,
     split_compression_config,
 )
 from coreai_models.export.externalize import patch_model_for_externalization
@@ -180,10 +181,20 @@ class ExportConfig:
             raise ValueError(
                 f"{preset.short_name!r} registers no compute precision; pass one explicitly."
             )
+        variant = platform or preset.variant or "macOS"
+        resolved_compression = compression if compression is not None else preset.compression
+        if (
+            compression is None
+            and compression_config_object is None
+            and preset.compression_config is not None
+        ):
+            compression_config_object, resolved_compression = resolve_registry_compression_config(
+                preset.compression_config, variant
+            )
         return cls(
             hf_model_id=preset.hf_id,
-            variant=platform or preset.variant or "macOS",
-            compression=compression if compression is not None else preset.compression,
+            variant=variant,
+            compression=resolved_compression,
             compression_config_object=compression_config_object,
             compute_precision=precision,
             max_context_length=max_context_length or preset.max_context_length,
