@@ -184,3 +184,12 @@ def test_local_checkpoint_directory(
 
     for name in ("lm_head.weight", "model.layers.1.self_attn.o_proj.weight"):
         assert torch.equal(loaded[name], source[name]), name
+
+
+def test_directory_without_weights_is_an_error(tmp_path: Path) -> None:
+    """gpt-oss loads with ``strict=False``, so no weight files must not mean an empty model."""
+    load, _ = _save_gpt_oss(tmp_path)
+    (tmp_path / "gpt_oss" / "model.safetensors").unlink()
+
+    with pytest.raises(FileNotFoundError, match=r"model\*\.safetensors"):
+        load()

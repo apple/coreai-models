@@ -23,6 +23,9 @@ def load_named_tensors_from_weight_files(
     The hub manages local cache, so will not re-download if already cached.
     With the default backend this keeps the original
     ``huggingface_hub.snapshot_download`` call (via ``HuggingFaceBackend``).
+
+    Raises:
+        FileNotFoundError: if the checkpoint has no ``model*.safetensors`` file.
     """
     allow_patterns = [
         "*.json",
@@ -38,6 +41,8 @@ def load_named_tensors_from_weight_files(
     path_str = resolve_checkpoint_dir(huggingface_model_id, backend, allow_patterns=allow_patterns)
     model_path = Path(path_str)
     weight_files = glob.glob(str(model_path / "model*.safetensors"))
+    if not weight_files:
+        raise FileNotFoundError(f"No model*.safetensors files found in {model_path}")
     state_dict: dict[str, torch.Tensor] = {}
     for weight_file in weight_files:
         with safetensors.safe_open(weight_file, framework="pt") as safe_open:
