@@ -338,6 +338,17 @@ struct LLMRunnerArgumentTests {
         }
     }
 
+    @Test("--seed reaches the sampling configuration of a speculative run only")
+    func onlySpeculativeSamplingTakesSeed() throws {
+        let seeded = ["--model", "bundle", "--prompt", "q", "--temperature", "0.7", "--seed", "7"]
+        // The pipelined engine and the bnns sampler refuse a seeded configuration.
+        for flags in [["--inference-engine-variant", "coreai-pipelined"], ["--sampler", "bnns"]] {
+            #expect(try LLMRunner.parse(seeded + flags).parseSamplingStrategy().seed == nil)
+        }
+        let speculative = try LLMRunner.parse(seeded + ["--prompt-lookup"])
+        #expect(try speculative.parseSamplingStrategy(seed: speculative.seed).seed == 7)
+    }
+
     @Test("speculative decoding refuses a target or draft bundle that declares language.ngram_hash")
     func speculativeRefusesNgramHash() throws {
         let root = FileManager.default.temporaryDirectory.appending(

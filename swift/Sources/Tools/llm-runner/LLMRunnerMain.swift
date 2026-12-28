@@ -823,7 +823,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
 
         // Warm up the engine(s) so their graphs are specialized before the loop.
-        let sampling = try parseSamplingStrategy()
+        let sampling = try parseSamplingStrategy(seed: seed)
         var warmEngines: [(any SpeculativeEngine, String)] = [(targetEngine, "target")]
         if let draftEngine { warmEngines.append((draftEngine, "draft")) }
         for (engine, label) in warmEngines {
@@ -1702,7 +1702,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         await PerformanceMetrics.shared.endOverallTiming()
     }
 
-    func parseSamplingStrategy() throws -> SamplingConfiguration {
+    /// The sampling configuration of the command-line options, without `--seed` unless it is passed
+    /// as `seed`. Only speculative decoding does: the GPU pipelined engine and the `bnns` sampler
+    /// refuse a seed.
+    func parseSamplingStrategy(seed: UInt64? = nil) throws -> SamplingConfiguration {
         let strategy = samplingStrategy.lowercased()
 
         let config: SamplingConfiguration
