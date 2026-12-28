@@ -638,6 +638,11 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 continuation != nil ? "--continuation" : nil,
                 rawContinuation != nil ? "--raw-continuation" : nil,
                 batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                // It samples with --temperature alone; see SpeculativeDecoder.validateSamplingStrategy.
+                topK != nil ? "--top-k" : nil,
+                topP != nil ? "--top-p" : nil,
+                minP != nil ? "--min-p" : nil,
+                repetitionPenalty != nil ? "--repetition-penalty" : nil,
             ].compactMap { $0 }
             if let problem = SpeculativeDecodingOptions.unsupportedProblem(used: unsupported) {
                 throw ValidationError(problem)
@@ -818,7 +823,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
 
         // Warm up the engine(s) so their graphs are specialized before the loop.
-        let warmupSampling = try parseSamplingStrategy()
+        let sampling = try parseSamplingStrategy()
         var warmEngines: [(any SpeculativeEngine, String)] = [(targetEngine, "target")]
         if let draftEngine { warmEngines.append((draftEngine, "draft")) }
         for (engine, label) in warmEngines {
@@ -826,7 +831,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 print("Warming up \(label)...")
                 try await performWarmup(
                     mode: warmup, warmupLength: warmupLength, engine: inferenceEngine,
-                    samplingConfiguration: warmupSampling)
+                    samplingConfiguration: sampling)
                 try await engine.reset(to: 0)
             }
         }
@@ -901,16 +906,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             throw ValidationError(problem)
         }
 
-        let useGreedy = samplingStrategy.lowercased() == "greedy" || temperature == 0
-
-        // The speculative path samples with temperature only (or takes the argmax).
         let ignoredOptions =
             [
-                topK != nil ? "--top-k" : nil,
-                topP != nil ? "--top-p" : nil,
-                minP != nil ? "--min-p" : nil,
-                repetitionPenalty != nil ? "--repetition-penalty" : nil,
-                repetitionPenaltyWindow != nil ? "--repetition-penalty-window" : nil,
                 synchronousSampling ? "--synchronous-sampling" : nil,
                 saveLogits != nil ? "--save-logits" : nil,
                 printLogits ? "--print-logits" : nil,
@@ -984,7 +981,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
         decoder.alignProposalsToForward = !noAlignProposals
         print(
-            "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(useGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
+            "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(sampling.isGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
         )
 
         var generatedIds: [Int] = []
@@ -1002,17 +999,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         let stats: SpeculativeDecoder.Stats
         do {
-            if useGreedy {
-                stats = try await decoder.generateGreedy(
-                    promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
-                    stopTokenIds: stopTokenIds, constraint: constraint,
-                    onPrefillReady: onPrefillReady, onToken: onToken)
-            } else {
-                stats = try await decoder.generateSampling(
-                    promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
-                    stopTokenIds: stopTokenIds, temperature: temperature, seed: seed,
-                    onPrefillReady: onPrefillReady, onToken: onToken)
-            }
+            stats = try await decoder.generate(
+                promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
+                stopTokenIds: stopTokenIds, sampling: sampling, constraint: constraint,
+                onPrefillReady: onPrefillReady, onToken: onToken)
         } catch {
             print("\n[spec-decode] error: \(error)  |  reflected: \(String(reflecting: error))")
             throw error
@@ -1726,6 +1716,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 repetitionPenalty: repetitionPenalty,
                 repetitionPenaltyWindow: repetitionPenaltyWindow,
                 combined: !synchronousSampling,
+                seed: seed,
                 backend: sampler
             )
         case "greedy":

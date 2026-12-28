@@ -318,6 +318,26 @@ struct LLMRunnerArgumentTests {
         #expect(unset.imageStrategyIgnoredWarning(tokenMerge: .decoderGather) == nil)
     }
 
+    @Test("speculative decoding refuses each sampling flag it cannot apply, naming it")
+    func speculativeRefusesSamplingFlags() throws {
+        for mode in [["--speculative"], ["--prompt-lookup"], ["--draft-model", "draft"]] {
+            let speculating = ["--model", "bundle", "--prompt", "q"] + mode
+            for (flag, value) in [
+                ("--top-k", "40"), ("--top-p", "0.9"), ("--min-p", "0.05"), ("--repetition-penalty", "1.3"),
+            ] {
+                do {
+                    _ = try LLMRunner.parse(speculating + [flag, value])
+                    Issue.record("\(mode) should refuse \(flag)")
+                } catch {
+                    #expect("\(error)".contains("\(flag) cannot be used with speculative decoding"), "\(error)")
+                }
+            }
+            #expect(throws: Never.self) {
+                try LLMRunner.parse(speculating + ["--temperature", "0.7", "--seed", "7"])
+            }
+        }
+    }
+
     @Test("speculative decoding refuses a target or draft bundle that declares language.ngram_hash")
     func speculativeRefusesNgramHash() throws {
         let root = FileManager.default.temporaryDirectory.appending(
