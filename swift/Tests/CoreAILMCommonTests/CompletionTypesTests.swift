@@ -253,6 +253,19 @@ struct CompletionTypesTests {
         #expect(request.messages[0].content.textContent == "")
     }
 
+    @Test("Unknown content part types decode as .unsupported preserving their type string")
+    func unsupportedContentPartPreservesType() throws {
+        for type in ["input_audio", "file", "video_url", "textt"] {
+            let json = """
+                {"messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"\(type)"}]}]}
+                """.data(using: .utf8)!
+            let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
+            #expect(request.messages[0].content == .parts([.text("Hi"), .unsupported(type: type)]))
+            #expect(request.messages[0].content.textContent == "Hi")
+            #expect(request.messages[0].content.imageDataURLs.isEmpty)
+        }
+    }
+
     // MARK: - ChatCompletionResponse Usage
 
     @Test("Usage encodes with snake_case keys")

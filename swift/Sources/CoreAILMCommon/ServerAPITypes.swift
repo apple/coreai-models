@@ -274,7 +274,7 @@ public struct ChatMessage: Decodable, Sendable {
     }
 }
 
-public enum MessageContent: Sendable {
+public enum MessageContent: Sendable, Equatable {
     case text(String)
     case parts([ContentPart])
 
@@ -282,9 +282,11 @@ public enum MessageContent: Sendable {
         switch self {
         case .text(let s): return s
         case .parts(let parts):
-            return parts.compactMap {
-                if case .text(let t) = $0 { return t }
-                return nil
+            return parts.compactMap { part -> String? in
+                switch part {
+                case .text(let t): return t
+                case .imageURL, .unsupported: return nil
+                }
             }.joined(separator: " ")
         }
     }
@@ -293,17 +295,20 @@ public enum MessageContent: Sendable {
         switch self {
         case .text: return []
         case .parts(let parts):
-            return parts.compactMap {
-                if case .imageURL(let url) = $0 { return url }
-                return nil
+            return parts.compactMap { part -> String? in
+                switch part {
+                case .imageURL(let url): return url
+                case .text, .unsupported: return nil
+                }
             }
         }
     }
 }
 
-public enum ContentPart: Decodable, Sendable {
+public enum ContentPart: Decodable, Sendable, Equatable {
     case text(String)
     case imageURL(String)
+    case unsupported(type: String)
 
     enum CodingKeys: String, CodingKey {
         case type, text
@@ -330,7 +335,7 @@ public enum ContentPart: Decodable, Sendable {
                 self = .imageURL(try imageContainer.decode(String.self, forKey: .url))
             }
         default:
-            self = .text("")
+            self = .unsupported(type: type)
         }
     }
 }
