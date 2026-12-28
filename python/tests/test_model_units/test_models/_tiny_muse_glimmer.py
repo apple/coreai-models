@@ -34,6 +34,7 @@ from coreai_models._constants import (
 from coreai_models.models.macos import muse_glimmer
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
 from coreai_models.primitives.macos.fractional_q4 import unpack_fractional_q4
+from tests._runner_infra.testing_utils import uses_os_coreai
 
 #: ``config.json`` of https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B (Apache 2.0).
 MUSE_GLIMMER_1_5_DIR = Path(__file__).parent / "data" / "muse_glimmer_1_5"
@@ -345,6 +346,14 @@ def dense_reference_model(
     for layer in model.model.layers:
         nn.init.ones_(layer.self_attn.qk_norm.weight)
     return model
+
+
+def xfail_on_os_coreai() -> None:
+    """End the calling test as an expected failure on the macOS Core AI framework, before it loads a
+    graph: there, compiling a float16 state update with a dynamic row count for the Neural Engine
+    can crash or hang the process (#719). The bundled runtime still runs the test."""
+    if uses_os_coreai():
+        pytest.xfail("the macOS Core AI framework can crash compiling this graph (#719)")
 
 
 def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no-untyped-def]

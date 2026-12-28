@@ -39,6 +39,7 @@ try:
         run_schedule_eager,
         swift_schedule,
         tiny_muse_glimmer_1_5_config,
+        xfail_on_os_coreai,
     )
 
     HAS_COREAI = True
@@ -58,6 +59,7 @@ def _input_ids(config, steps) -> torch.Tensor:  # type: ignore[no-untyped-def]
 
 def test_ring_decoder_converted_fp16_matches_eager_fp32_past_4096_positions() -> None:
     skip_os_coreai_below_macos((27, 2), MACOS_27_KNOWN_ISSUE)
+    xfail_on_os_coreai()
     config = tiny_muse_glimmer_1_5_config(max_position_embeddings=MAX_CTX)
     eager = random_tiny_muse_glimmer(config)
     fp16 = copy.deepcopy(eager).half().eval()
@@ -79,6 +81,7 @@ def test_embeddings_decoder_converted_fp16_matches_eager_fp32_past_4096_position
     """The VL text decoder (inputs_embeds, one linear cache, the window in SDPA) on the unaligned
     2048-token chunks Swift uses for a long VL prompt: one chunk spans 32 windows."""
     skip_os_coreai_below_macos((27, 2), MACOS_27_KNOWN_ISSUE)
+    xfail_on_os_coreai()
     config = tiny_muse_glimmer_1_5_config(max_position_embeddings=MAX_CTX)
     text = random_tiny_muse_glimmer(config)
     eager = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu").float().eval()

@@ -44,6 +44,7 @@ try:
         save_tiny_int4_checkpoint,
         swift_schedule,
         tiny_int4_config,
+        xfail_on_os_coreai,
     )
     from ._ir_digest import ir_digest, ir_text
 
@@ -115,6 +116,7 @@ def test_int4_export_stays_4_bit_in_the_ir(int4_export):
 def test_int4_export_matches_float32_eager_past_the_window(int4_export):
     """Converted float16 against float32 eager on the trained (bfloat16) weights: a prompt of
     2 * window + 1 tokens, so the ring wraps twice, then three decode steps."""
+    xfail_on_os_coreai()
     config = int4_export.config
     steps = swift_schedule([(2 * config.sliding_window + 1, 3)], ring=config.sliding_window)
     context = config.max_position_embeddings
