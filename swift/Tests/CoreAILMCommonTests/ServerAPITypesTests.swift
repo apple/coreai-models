@@ -335,6 +335,11 @@ struct ServerAPITypesTests {
         #expect(empty.includeUsage == false)
         let absent = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(#"{"messages":[]}"#.utf8))
         #expect(absent.includeUsage == nil)
+        // OpenAI's schema allows null, and clients such as the openai Python SDK can send it.
+        let null = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"messages":[],"stream":false,"stream_options":null}"#.utf8))
+        #expect(null.includeUsage == nil)
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(
                 ChatCompletionRequest.self, from: Data(#"{"messages":[],"stream_options":true}"#.utf8))
