@@ -616,6 +616,19 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             throw ValidationError("--draft-head-pack \(draftHeadPack) does not exist")
         }
         let speculating = draftModel != nil || promptLookup || speculative
+        if jsonSchema != nil {
+            // Each of these takes its own path and would ignore the schema. With speculative decoding,
+            // --image applies it.
+            let conflicting = [
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                continuation != nil ? "--continuation" : nil,
+                imagePath != nil && !speculating ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+            ].compactMap { $0 }
+            if !conflicting.isEmpty {
+                throw ValidationError("--json-schema cannot be used with \(conflicting.joined(separator: ", "))")
+            }
+        }
         if let problem = latentReasoningFlagProblem() {
             throw ValidationError(problem)
         }
