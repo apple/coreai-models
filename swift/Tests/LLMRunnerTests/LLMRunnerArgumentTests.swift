@@ -54,6 +54,33 @@ struct LLMRunnerArgumentTests {
         }
     }
 
+    @Test(
+        "--json-schema with an option whose path ignores the schema is refused, naming the option",
+        arguments: [
+            ["--image", "photo.jpg"], ["--video", "clip.mp4"], ["--batch-prototype", "2"],
+            ["--continuation", "a", "--save-logits", "out.json"],
+        ])
+    func refusesJSONSchemaConflicts(option: [String]) throws {
+        let constrained = ["--model", "bundle", "--prompt", "q", "--json-schema", "{}"]
+        #expect(try LLMRunner.parse(constrained).jsonSchema == "{}")
+        #expect {
+            try LLMRunner.parse(constrained + option)
+        } throws: { error in
+            LLMRunner.message(for: error).contains("--json-schema cannot be used with \(option[0])")
+        }
+    }
+
+    @Test(
+        "--json-schema is accepted on the paths that apply it",
+        arguments: [
+            ["--raw-tokens", "context.json", "--raw-continuation", "continuation.json", "--save-logits", "out.json"],
+            ["--prompt", "q", "--image", "photo.jpg", "--prompt-lookup", "--sampling-strategy", "greedy"],
+        ])
+    func acceptsJSONSchemaWhereApplied(options: [String]) throws {
+        let runner = try LLMRunner.parse(["--model", "bundle", "--json-schema", "{}"] + options)
+        #expect(runner.jsonSchema == "{}")
+    }
+
     private static let base = LatentReasoningConfig(
         latentOpenTokenId: 1, latentCloseTokenId: 2, thinkOpenTokenId: 3, thinkCloseTokenId: 4, eosTokenIds: [0])
 
