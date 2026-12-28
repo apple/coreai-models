@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 
+import huggingface_hub
 import pytest
 import torch
 from safetensors import SafetensorError, safe_open
@@ -56,8 +57,9 @@ class TestFromHfMemoryEfficient:
         """A local checkpoint directory is read in place, with no Hub download."""
         hf_model = _save_tiny_checkpoint(tmp_path)
         monkeypatch.setattr(
-            "coreai_models.models.base.get_backend",
-            lambda *args, **kwargs: pytest.fail("get_backend was called"),
+            huggingface_hub,
+            "snapshot_download",
+            lambda *args, **kwargs: pytest.fail("snapshot_download was called"),
         )
 
         model = Qwen3ForCausalLM.from_hf_memory_efficient(
