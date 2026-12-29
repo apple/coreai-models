@@ -178,6 +178,20 @@ struct StreamingTextDecoderTests {
         #expect(lengths.reduce(0, +) <= 10 * tokens.count)
     }
 
+    @Test("Out-of-vocabulary IDs after a partial character keep decode work bounded")
+    func unknownIdsAfterPartialCharacterStayBounded() {
+        let log = DecodeLog()
+        let tokenizer = MockTokenizer(decodeLog: log)
+        let emoji = Array("\u{1F600}".utf8).map(Int32.init)
+        let ids: [Int32] = Array(emoji.prefix(2)) + Array(repeating: 300, count: 1_000) + Array(emoji.dropFirst(2))
+
+        var decoder = StreamingTextDecoder(tokenizer: tokenizer)
+        let streamed = ids.compactMap { decoder.append($0) }.joined() + decoder.flush()
+        #expect(streamed == "\u{1F600}")
+        #expect(log.lengths.max()! <= StreamingTextDecoder.maxHeldTokens + 1)
+        #expect(log.lengths.reduce(0, +) <= 20)
+    }
+
     /// Byte streams that mix ASCII, invalid bytes, stray continuation bytes, cut-off sequences and
     /// whole characters, so the held window is trimmed in every state.
     @Test("Random byte streams concatenate to the decoded text", arguments: 1...20)

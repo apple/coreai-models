@@ -315,8 +315,11 @@ struct StreamingTokenizerFamilyTests {
     @Test(
         "Byte and special token sequences stream the full decode", arguments: FamilyFixture.allCases, ByteCase.allCases)
     func byteCase(_ fixture: FamilyFixture, _ byteCase: ByteCase) async throws {
-        let tokenizer = try await fixture.load()
-        expectStreamsFullDecode(byteCase.ids(tokenizer, try fixture.vocabulary()), tokenizer: tokenizer)
+        let tokenizer = CountingTokenizer(base: try await fixture.load())
+        let ids = byteCase.ids(tokenizer, try fixture.vocabulary())
+        expectStreamsFullDecode(ids, tokenizer: tokenizer)
+        let lengths = tokenizer.log.lengths.dropLast()  // the reference decode
+        #expect((lengths.max() ?? 0) <= StreamingTextDecoder.maxHeldTokens + 1)
     }
 
     /// Random sequences put tokens next to each other that no encode does: a special token inside a
@@ -381,6 +384,23 @@ struct StreamingTokenizerFamilyTests {
         expectStreamsFullDecode(ids, tokenizer: tokenizer)
         // At the start of a reply, the stripped `▁` and the mark are one Character, which `Strip` keeps.
         expectStreamsFullDecode([space] + vocabulary.bytes(mark) + vocabulary.bytes([0x61]), tokenizer: tokenizer)
+    }
+
+    @Test(
+        "A Strip decoder keeps the next word's leading space after a run of unknown IDs",
+        arguments: [FamilyFixture.mistralStrip, .phiLlamaStrip])
+    func stripDecoderAfterUnknownIds(_ fixture: FamilyFixture) async throws {
+        let tokenizer = try await fixture.load()
+        let vocabulary = try fixture.vocabulary()
+        let space = try #require(tokenizer.convertTokenToId("\u{2581}"))
+        let unknown = vocabulary.ids.max()! + 1_000
+        let ids =
+            vocabulary.bytes([0x61])
+            + Array(repeating: unknown, count: 12)
+            + [space] + vocabulary.bytes([0x74])
+            + [space] + vocabulary.bytes([0x73])
+        #expect(tokenizer.decode(tokens: ids) == "a t s")
+        expectStreamsFullDecode(ids, tokenizer: tokenizer)
     }
 }
 

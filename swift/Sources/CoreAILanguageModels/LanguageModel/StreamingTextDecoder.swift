@@ -26,10 +26,12 @@ package struct StreamingTextDecoder {
         self.tokenizer = tokenizer
     }
 
-    /// The text that `token` adds, or `nil` when it adds none. A decode that ends in U+FFFD, which
-    /// an incomplete UTF-8 sequence that a later token completes decodes to, adds only the text
-    /// before its last few U+FFFD (see `finalDelta(of:)`).
+    /// The text that `token` adds, or `nil` when it adds none. An ID with no token in `tokenizer` is
+    /// ignored, and a decode that ends in U+FFFD, which an incomplete UTF-8 sequence that a later
+    /// token completes decodes to, adds only the text before its last few U+FFFD (see
+    /// `finalDelta(of:)`).
     package mutating func append(_ token: Int32) -> String? {
+        guard tokenizer.convertIdToToken(Int(token)) != nil else { return nil }
         window.append(Int(token))
         let text = tokenizer.decode(tokens: window)
         // Check the end of the whole decode, not only the new text: some tokenizers emit one U+FFFD
@@ -44,9 +46,9 @@ package struct StreamingTextDecoder {
         // whole window just decoded to complete text, so the search always ends. A suffix that decodes
         // to nothing can still change: the `Strip` decoder of Mistral and Phi-3 drops the space a lone
         // `▁` decodes to, but not when a combining mark follows, because it strips whole Characters and
-        // the mark joins the space into one. The stream would then emit that space a second time. The
-        // window keeps an empty suffix only when no suffix of up to `keptHeldTokens` tokens has text
-        // (ids outside the vocabulary decode to nothing), so it stays bounded.
+        // the mark joins the space into one. The stream would then emit that space a second time. When
+        // the whole window decodes to nothing (a leading `▁`, or tokens `decode` skips), cap the kept
+        // suffix at `keptHeldTokens`.
         var shortest: (tokens: [Int], text: String)?
         for start in window.indices.reversed() {
             let suffix = Array(window[start...])
@@ -95,21 +97,12 @@ package struct StreamingTextDecoder {
     /// Bounds the window while decodes keep ending in U+FFFD (generated, or invalid bytes), which
     /// otherwise grows it by one token per step and makes each decode longer. Only the last
     /// `pending` U+FFFD are still unstreamed, and they come from the last few tokens, so past
-    /// `maxHeldTokens` the window keeps its last `keptHeldTokens` that decode to text. Their decode can start with
+    /// `maxHeldTokens` the window keeps its last `keptHeldTokens` tokens. Their decode can start with
     /// U+FFFD for a character cut in two, but that start is the same in every later decode of the
     /// window, so `windowText` becomes that decode without its pending U+FFFD.
     private mutating func trimHeldWindow(pending: Int) {
         guard window.count > Self.maxHeldTokens else { return }
-        // Count only tokens that decode to text on their own. One that decodes to nothing (an id past the
-        // vocabulary) carries no bytes, so a run of them could otherwise push a pending sequence's first bytes out.
-        var start = window.endIndex
-        var withText = 0
-        while start > window.startIndex, withText < Self.keptHeldTokens {
-            start -= 1
-            if !tokenizer.decode(tokens: [window[start]]).isEmpty { withText += 1 }
-        }
-        guard start > window.startIndex else { return }
-        let kept = Array(window[start...])
+        let kept = Array(window.suffix(Self.keptHeldTokens))
         let keptScalars = tokenizer.decode(tokens: kept).unicodeScalars
         guard keptScalars.count >= pending, keptScalars.suffix(pending).allSatisfy({ $0 == "\u{FFFD}" }) else {
             return

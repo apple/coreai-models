@@ -1703,6 +1703,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         extendSpan?.end()
         print()
 
+        if let reporting = constrainedStream as? any DecodeOutcomeReporting {
+            generatedTokenCount = reporting.tokensGenerated
+        }
         await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
         InstrumentsProfiler.endInference(generatedTokens: generatedTokenCount, signpostID: inferenceID)
         await PerformanceMetrics.shared.endOverallTiming()

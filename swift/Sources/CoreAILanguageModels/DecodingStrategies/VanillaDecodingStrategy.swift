@@ -236,21 +236,6 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                 tokenCount.set(generatedTokenCount)
                 tokenIds?.append(output.tokenId)
 
-                // An id with no token adds no text, but still counts and can still end a stop sequence.
-                // BPE and WordPiece tokenizers return nil for an id past their vocabulary. Unigram
-                // tokenizers index an array and trap on such an id, as `decode` already does.
-                let known = tokenizer.convertIdToToken(Int(output.tokenId)) != nil
-                consecutiveUnknownIds = known ? 0 : consecutiveUnknownIds + 1
-                if consecutiveUnknownIds >= Self.maxConsecutiveUnknownIds {
-                    decodingSpan.end()
-                    outcome.setIfUnset(.error)
-                    throw InferenceRuntimeError.invalidState(
-                        "the sampler returned \(consecutiveUnknownIds) ids in a row that are no token in this "
-                            + "tokenizer (last \(output.tokenId)), after \(generatedTokenCount) token(s)")
-                }
-
-                let newText = known ? textDecoder.append(output.tokenId) ?? "" : ""
-
                 recentTokens.append(output.tokenId)
                 if recentTokens.count > stopSequences.maxLength {
                     recentTokens.removeFirst()
@@ -282,6 +267,21 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                     // sets `flushed`, so subsequent next() calls return nil.
                     return try await flushTrailingText()
                 }
+
+                // An id with no token adds no text, though it still counts and can end a stop sequence.
+                // BPE and WordPiece tokenizers return nil for an id past their vocabulary. Unigram
+                // tokenizers index an array and trap on such an id, as `decode` already does.
+                let known = tokenizer.convertIdToToken(Int(output.tokenId)) != nil
+                consecutiveUnknownIds = known ? 0 : consecutiveUnknownIds + 1
+                if consecutiveUnknownIds >= Self.maxConsecutiveUnknownIds {
+                    decodingSpan.end()
+                    outcome.setIfUnset(.error)
+                    throw InferenceRuntimeError.invalidState(
+                        "the sampler returned \(consecutiveUnknownIds) ids in a row that are no token in this "
+                            + "tokenizer (last \(output.tokenId)), after \(generatedTokenCount) token(s)")
+                }
+
+                let newText = textDecoder.append(output.tokenId) ?? ""
 
                 decodingSpan.end()
                 InstrumentsProfiler.logTokenGeneration(tokenIndex: step, token: newText)

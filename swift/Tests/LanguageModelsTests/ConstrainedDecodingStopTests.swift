@@ -79,4 +79,39 @@ struct ConstrainedDecodingStopTests {
             return true
         }
     }
+
+    @Test("Flushing held bytes at maxTokens does not add to tokensGenerated")
+    func flushResultNotCountedAsGeneratedToken() async throws {
+        // "\"" (34) opens a JSON string, then 0xF0 0x9F cuts off inside an emoji at maxTokens = 3.
+        let scripted: [Int32] = [34, 0xF0, 0x9F]
+        let tokenizer = MockTokenizer()
+        let expected = tokenizer.decode(tokens: scripted.map(Int.init))
+        let options = InferenceOptions(maxTokens: scripted.count)
+        let decoderOptions = DecoderOptions(stopSequences: StopSequences(sequences: []))
+
+        let constrained = try await ConstrainedDecodingStrategy(jsonSchema: #"{"type": "string"}"#, vocabSize: 256)
+            .decode(
+                from: .tokens([1]), tokenizer: tokenizer,
+                inferenceEngine: MockEngine(tokens: scripted, vocabSize: 256),
+                samplingConfiguration: .greedy, options: options, decoderOptions: decoderOptions)
+        var constrainedResults: [GenerationResult] = []
+        for try await result in constrained { constrainedResults.append(result) }
+        #expect(constrainedResults.count == scripted.count + 1)
+        #expect(constrainedResults.last?.tokenId == 0)
+        #expect(constrainedResults.map(\.text).joined() == expected)
+        #expect(constrained.tokensGenerated == scripted.count)
+
+        let pipelined = try await PipelinedConstrainedDecodingStrategy(
+            jsonSchema: #"{"type": "string"}"#, vocabSize: 256
+        )
+        .decode(
+            from: .tokens([1]), tokenizer: tokenizer,
+            inferenceEngine: MockConstrainedEngine(scriptedTokens: scripted),
+            samplingConfiguration: .greedy, options: options, decoderOptions: decoderOptions)
+        var pipelinedResults: [GenerationResult] = []
+        for try await result in pipelined { pipelinedResults.append(result) }
+        #expect(pipelinedResults.last?.tokenId == 0)
+        #expect(pipelinedResults.map(\.text).joined() == expected)
+        #expect(pipelined.tokensGenerated == scripted.count)
+    }
 }
