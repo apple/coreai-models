@@ -22,28 +22,38 @@ public enum ReasoningEffortError: Error, CustomStringConvertible {
 /// `applyChatTemplate(additionalContext:)`.
 ///
 /// Reasoning models expose their thinking budget through different chat-template variables (for
-/// example `reasoning_effort` or a boolean `enable_thinking`). Binding the canonical value to each
+/// example `reasoning_effort`, Muse Glimmer's `reasoning_strength`, or a boolean `enable_thinking`). Binding the canonical value to each
 /// known variable lets one request field drive them all: a chat template reads only the variables
 /// it references, so setting the others alongside is safe.
 public enum ReasoningEffort {
     /// Canonical value that requests no reasoning.
     public static let none = "none"
 
+    /// The `reasoning_strength` that `none` maps to. Muse Glimmer's template has no level that turns
+    /// reasoning off, so `none` asks for its lowest level instead of failing for clients that send
+    /// `none` to every model.
+    static let lowestReasoningStrength = "low"
+
     /// Maps a canonical effort value to chat-template keyword arguments.
     ///
     /// - `nil` or empty returns an empty dictionary, so the template keeps its own default.
-    /// - `"none"` sets `enable_thinking` to `false` for templates that support disabling reasoning.
+    /// - `"none"` sets `enable_thinking` to `false` for templates that support disabling reasoning, and
+    ///   `reasoning_strength` to the lowest level for templates that cannot turn it off.
     /// - any level (for example `low`, `medium`, `high`) binds the level to `reasoning_effort` and
-    ///   sets `enable_thinking` to `true`.
+    ///   `reasoning_strength`, and sets `enable_thinking` to `true`.
     public static func templateContext(_ effort: String?) -> [String: any Sendable] {
         guard let value = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
             return [:]
         }
         if value.lowercased() == none {
-            return ["enable_thinking": false]
+            return [
+                "enable_thinking": false,
+                "reasoning_strength": lowestReasoningStrength,
+            ]
         }
         return [
             "reasoning_effort": value,
+            "reasoning_strength": value,
             "enable_thinking": true,
         ]
     }
