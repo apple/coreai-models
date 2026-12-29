@@ -270,8 +270,12 @@ public struct ChatMessage: Decodable, Sendable {
             content = .text("")
         } else if let text = try? container.decode(String.self, forKey: .content) {
             content = .text(text)
-        } else {
+        } else if (try? container.nestedUnkeyedContainer(forKey: .content)) != nil {
             content = .parts(try container.decode([ContentPart].self, forKey: .content))
+        } else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .content, in: container,
+                debugDescription: "content must be a string, an array of content parts, or null")
         }
     }
 }

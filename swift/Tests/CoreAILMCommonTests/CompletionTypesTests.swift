@@ -267,13 +267,28 @@ struct CompletionTypesTests {
         arguments: [
             // An image part with no url; before, the whole message, text part included, became "".
             #"[{"type":"text","text":"Summarize"},{"type":"image_url","image_url":{}}]"#,
+            // A valid part and an unsupported one do not hide the malformed image part.
+            #"[{"type":"text","text":"Hi"},{"type":"input_audio"},{"type":"image_url","image_url":{}}]"#,
             #"[{"type":"text"}]"#,
             "42",
+            "true",
         ])
     func malformedContentThrows(content: String) {
         let json = #"{"messages":[{"role":"user","content":\#(content)}]}"#
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
+        }
+    }
+
+    @Test("Content that is neither a string, an array nor null is refused with a message that says so")
+    func scalarContentErrorNamesTheShapes() {
+        for content in ["42", "true", #"{"type":"text","text":"Hi"}"#] {
+            let json = #"{"messages":[{"role":"user","content":\#(content)}]}"#
+            #expect {
+                try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
+            } throws: { error in
+                "\(error)".contains("content must be a string, an array of content parts, or null")
+            }
         }
     }
 
