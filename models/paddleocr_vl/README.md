@@ -33,7 +33,7 @@ The export writes a `kind: vlm` bundle to `<output-dir>/macos/<name>/` or `<outp
 
 The vision asset has one `encode_image_<size>` function per square canvas in `vision.image_sizes` (448, 672 and 896 px), the layout of the [Gemma 4 vision encoder](../gemma4/README.md). The caller draws the image at the top left of the smallest canvas that holds it, in whole 28 px blocks, and passes `attn_mask` to mask the padding patches. The function returns one token per 2×2 patch block of the canvas; the caller keeps the top-left blocks covered by the image. Normalization, the position table resized to the image's patch grid, 2D RoPE, the 2×2 merge and the projector run in the graph, in the channels-first layout with 1×1 convolutions that the Neural Engine runs.
 
-The decoders take PaddleOCR's multimodal RoPE as `rope_cos`/`rope_sin` inputs, from the (time, row, column) position of each token; `language.mrope` in `metadata.json` holds the frequencies. The Swift runner does not compute these positions yet, so it cannot drive this decoder; [`read_image.py`](read_image.py) shows the host side.
+The decoders take PaddleOCR's multimodal RoPE as `rope_cos`/`rope_sin` inputs, from the (time, row, column) position of each token; `language.overrides.mrope` in `metadata.json` holds the frequencies (`rotary_dim` is the head dim, and `mrope_interleaved` is false: each axis takes a contiguous chunk of `mrope_section`). The Swift runner does not compute these positions yet, so it cannot drive this decoder; [`read_image.py`](read_image.py) shows the host side.
 
 ## Recognize text in an image on macOS
 

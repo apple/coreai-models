@@ -238,6 +238,48 @@ struct MRoPEValidationTests {
         #expect(decoded.rope?.slidingHeadDim == 256)
     }
 
+    @Test("A PaddleOCR-VL `language` block yields the same chunked M-RoPE in either shape")
+    func decodesPaddleOCRShapes() throws {
+        let paddle = MRoPEConfig(
+            rotaryDim: 128, ropeTheta: 500_000, mropeSection: [16, 24, 24], mropeInterleaved: false)
+        func decode(_ fields: String) throws -> LanguageConfig {
+            let json = """
+                {"tokenizer": "PaddlePaddle/PaddleOCR-VL-1.6", "vocab_size": 103424,
+                 "max_context_length": 2048, \(fields)}
+                """
+            return try JSONDecoder().decode(LanguageConfig.self, from: Data(json.utf8))
+        }
+
+        let current = try decode(
+            """
+            "overrides": {"mrope": {"rotary_dim": 128, "rope_theta": 500000.0,
+                                    "mrope_section": [16, 24, 24], "mrope_interleaved": false}}
+            """)
+        #expect(current.overrides?.mrope == paddle)
+
+        // Bundles exported before the `overrides` block carry `language.mrope` with `head_dim`.
+        let legacy = try decode(
+            #""mrope": {"rope_theta": 500000.0, "mrope_section": [16, 24, 24], "head_dim": 128}"#)
+        #expect(legacy.overrides?.mrope == paddle)
+
+        // The legacy block joins the other overrides rather than replacing them.
+        let merged = try decode(
+            """
+            "overrides": {"sliding_window": 512, "final_logit_softcapping": 30.0},
+            "mrope": {"rope_theta": 500000.0, "mrope_section": [16, 24, 24], "head_dim": 128}
+            """)
+        #expect(merged.overrides == LanguageOverrides(slidingWindow: 512, mrope: paddle, finalLogitSoftcapping: 30))
+
+        // `overrides.mrope` wins when a bundle carries both.
+        let both = try decode(
+            """
+            "overrides": {"mrope": {"rotary_dim": 128, "rope_theta": 500000.0,
+                                    "mrope_section": [16, 24, 24], "mrope_interleaved": false}},
+            "mrope": {"rope_theta": 10000.0, "mrope_section": [8, 12, 12], "head_dim": 64}
+            """)
+        #expect(both.overrides?.mrope == paddle)
+    }
+
     @Test("ModelConfig carries `mrope` through encode and decode")
     func roundTrips() throws {
         let config = ModelConfig(

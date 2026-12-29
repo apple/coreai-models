@@ -20,7 +20,7 @@
 
 The bundle follows the Core AI VLM layout: ``vision.aimodel`` has one
 ``encode_image_<size>`` function per square canvas in ``vision.image_sizes``, ``embed.aimodel``
-looks up tokens, and the decoder takes M-RoPE cos/sin (``language.mrope``).
+looks up tokens, and the decoder takes M-RoPE cos/sin (``language.overrides.mrope``).
 """
 
 import argparse
@@ -106,10 +106,20 @@ async def image_embeddings(models, vision, image):
     return real.reshape(rows * cols, -1), rows, cols
 
 
+def language_mrope(language):
+    """The bundle's M-RoPE block. Older exports wrote ``language.mrope`` with ``head_dim``."""
+    if "mrope" in language.get("overrides", {}):
+        return language["overrides"]["mrope"]
+    legacy = language["mrope"]
+    return {**legacy, "rotary_dim": legacy["head_dim"], "mrope_interleaved": False}
+
+
 def mrope_angles(positions, mrope):
-    """``[L, 3]`` (time, row, column) positions -> ``[1, L, head_dim]`` angles."""
-    head_dim = mrope["head_dim"]
-    freq = mrope["rope_theta"] ** (-np.arange(0, head_dim, 2) / head_dim)
+    """``[L, 3]`` (time, row, column) positions -> ``[1, L, rotary_dim]`` angles."""
+    if mrope["mrope_interleaved"]:
+        raise ValueError("PaddleOCR-VL M-RoPE takes contiguous mrope_section chunks")
+    rotary_dim = mrope["rotary_dim"]
+    freq = mrope["rope_theta"] ** (-np.arange(0, rotary_dim, 2) / rotary_dim)
     axes = np.repeat(np.arange(3), mrope["mrope_section"])
     angles = positions[:, axes] * freq
     return np.concatenate([angles, angles], axis=-1)[None]
@@ -142,7 +152,7 @@ async def recognize(models, metadata, image, tokenizer):
             start + max(rows, cols) + np.repeat(np.arange(after)[:, None], 3, axis=1),
         ]
     )
-    mrope = language["mrope"]
+    mrope = language_mrope(language)
     decoder = models["decoder"].load_function("main")
     # The KV cache shapes come from the decoder's state descriptors.
     state = {

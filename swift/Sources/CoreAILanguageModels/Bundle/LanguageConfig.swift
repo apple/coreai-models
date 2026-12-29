@@ -42,7 +42,7 @@ public struct RoPEConfig: Codable, Sendable, Equatable {
 }
 
 /// Multimodal RoPE (M-RoPE) parameters for models that precompute cos/sin in the runner
-/// (Qwen3.5 exported with `--host-rope`). Each token carries a (time, height, width)
+/// (Qwen3.5 exported with `--host-rope`, PaddleOCR-VL). Each token carries a (time, height, width)
 /// position, and each rotary frequency rotates by one of the three; the graph takes the
 /// resulting `rope_cos`/`rope_sin` rows instead of `position_ids`. For text tokens the three
 /// positions are equal and the rows reduce to ordinary 1-D RoPE.
@@ -87,10 +87,11 @@ public struct LanguageOverrides: Codable, Sendable, Equatable {
     /// nil for models that gather RoPE in-graph from `position_ids`.
     public let rope: RoPEConfig?
 
-    /// Multimodal RoPE parameters (Qwen3.5 `--host-rope`). When present, the graph takes
-    /// precomputed `rope_cos`/`rope_sin` M-RoPE rows and the runner builds them from these;
-    /// nil otherwise. A bundle declares at most one of `rope` and `mrope`.
-    public let mrope: MRoPEConfig?
+    /// Multimodal RoPE parameters (Qwen3.5 `--host-rope`, PaddleOCR-VL). When present, the
+    /// graph takes precomputed `rope_cos`/`rope_sin` M-RoPE rows and the runner builds them from
+    /// these; nil otherwise. A bundle declares at most one of `rope` and `mrope`.
+    /// `LanguageConfig` also fills it from the legacy `language.mrope` block.
+    public fileprivate(set) var mrope: MRoPEConfig?
 
     /// Final-logit soft cap `c` for `c · tanh(logits / c)` (Gemma family). Present when
     /// the export left the cap out of the graph — `tanh` is best run on the CPU rather
@@ -249,11 +250,47 @@ public struct LanguageConfig: Codable, Sendable, Equatable {
         self.states = try c.decodeIfPresent([String: StateKind].self, forKey: .states)
         self.prefillChunkSize = try c.decodeIfPresent(Int.self, forKey: .prefillChunkSize)
         self.prefillChunkThreshold = try c.decodeIfPresent(Int.self, forKey: .prefillChunkThreshold)
-        self.overrides = try c.decodeIfPresent(LanguageOverrides.self, forKey: .overrides)
+        self.overrides = try Self.withLegacyMRoPE(
+            c.decodeIfPresent(LanguageOverrides.self, forKey: .overrides), from: decoder)
         self.maxBatchSize = try c.decodeIfPresent(Int.self, forKey: .maxBatchSize) ?? 1
         self.eosTokenIds = try c.decodeIfPresent([Int32].self, forKey: .eosTokenIds) ?? []
         self.latentReasoning = try c.decodeIfPresent(LatentReasoningConfig.self, forKey: .latentReasoning)
         self.ngramHash = try c.decodeIfPresent(NgramHashConfig.self, forKey: .ngramHash)
+    }
+
+    /// `language.mrope`, the M-RoPE block of PaddleOCR-VL bundles exported before it moved to
+    /// `overrides.mrope`. It names the full head dim, which PaddleOCR-VL rotates whole, and its
+    /// `mrope_section` is chunked (time, then height, then width).
+    private struct LegacyMRoPE: Decodable {
+        let headDim: Int
+        let ropeTheta: Double
+        let mropeSection: [Int]
+
+        enum CodingKeys: String, CodingKey {
+            case headDim = "head_dim"
+            case ropeTheta = "rope_theta"
+            case mropeSection = "mrope_section"
+        }
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case mrope
+    }
+
+    /// `overrides` with `mrope` read from a legacy `language.mrope` block when the bundle has one
+    /// and no `overrides.mrope`; the other overrides are kept.
+    private static func withLegacyMRoPE(
+        _ overrides: LanguageOverrides?, from decoder: Swift.Decoder
+    ) throws -> LanguageOverrides? {
+        guard overrides?.mrope == nil,
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+                .decodeIfPresent(LegacyMRoPE.self, forKey: .mrope)
+        else { return overrides }
+        var merged = overrides ?? LanguageOverrides()
+        merged.mrope = MRoPEConfig(
+            rotaryDim: legacy.headDim, ropeTheta: legacy.ropeTheta, mropeSection: legacy.mropeSection,
+            mropeInterleaved: false)
+        return merged
     }
 
     // MARK: - Additional Stop Tokens
