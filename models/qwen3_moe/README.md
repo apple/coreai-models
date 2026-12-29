@@ -42,12 +42,15 @@ uv run coreai.llm.export Qwen/Qwen3-Coder-30B-A3B-Instruct --dry-run
 ## iOS: streaming experts (experimental)
 
 The routed experts of a mixture-of-experts model can be larger than the memory an app may use.
-The iOS export keeps them out of the program: `export_ios.py` writes one `.aimodel` with
-`load_embeddings`, `gather_embeddings_1`, one `moe_block_<L>` function per layer and `moe_head`, plus
-an expert sidecar (`experts.safetensors`, `experts.json`) with every expert quantized to 4 bits
-(a float16 scale and bias per group of 64 inputs). The app routes each token on the CPU and passes
-the selected experts of a layer to the next block as inputs. See
-`python/src/coreai_models/models/ios/qwen3_moe.py` for the function contract.
+The iOS export keeps them out of the program: `export_ios.py` writes the functions
+`load_embeddings`, `gather_embeddings_1`, one `moe_block_<L>` per layer and `moe_head` into
+`model.aimodel`, or into several `model_<i>.aimodel` programs listed in `programs.json` when they do
+not fit one Neural Engine program, plus an expert sidecar (`experts.safetensors`, `experts.json`)
+with every expert quantized to 4 bits (a float16 scale and bias per group of 64 inputs). A
+program's Neural Engine functions share a limited number of inputs, outputs and states, so a model
+with many layers, such as Qwen3-30B-A3B, gets several programs that a runner loads together. The
+app routes each token on the CPU and passes the selected experts of a layer to the next block as
+inputs. See `python/src/coreai_models/models/ios/qwen3_moe.py` for the function contract.
 
 ```bash
 uv run models/qwen3_moe/export_ios.py --model yujiepan/qwen3-moe-tiny-random \
@@ -65,9 +68,7 @@ per-row look-up tables (the LM head in blocks of rows, so every block stays on t
 (tool calling in particular) against the MLX 4-bit checkpoint, while 8 bits matches it. Pass
 `--palettize-dense 8` together with `--rescale-attention-inputs`, which scales each attention input
 by a power of two (an exact change) so that checkpoints with tiny `input_layernorm` weights do not
-produce float16 subnormals, which the Neural Engine flushes to zero. A program's Neural Engine functions share a
-limited number of inputs and outputs, so a model with many layers is written as several programs
-(`model_<i>.aimodel`, listed in `programs.json`) that are loaded together.
+produce float16 subnormals, which the Neural Engine flushes to zero.
 
 On the Neural Engine the experts are passed as 4-bit codes, one per byte, centered on the host
 (`q - 8`, `int4_affine_centered`): each projection is a matmul of the codes with a block-diagonal

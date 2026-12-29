@@ -276,3 +276,15 @@ class TestSinglePositionKVCache:
         handler.set_write_position(mask)
         onehot = handler._write_onehot.reshape(-1)
         assert onehot.tolist() == [1.0 if i == 3 else 0.0 for i in range(_CTX)]
+
+    def test_refuses_more_than_one_position(self):
+        """A multi-token chunk would blend every token into the one position of the one-hot."""
+        shape = (2, 1, 16, 1, _CTX)
+        handler = SinglePositionKVCacheHandler(2, 16)
+        cache_k, cache_v = torch.zeros(shape), torch.zeros(shape)
+        handler.register_kv_cache(cache_k, cache_v)
+        handler.set_write_position(causal_mask(_CTX, 1, 4, dtype=torch.float32))
+        k2, v2 = torch.randn(1, 16, 1, 2), torch.randn(1, 16, 1, 2)
+        with pytest.raises(ValueError, match="one position per call"):
+            handler.update_and_fetch(0, torch.tensor([4], dtype=torch.int32), k2, v2, 2)
+        assert not cache_k.any() and not cache_v.any()

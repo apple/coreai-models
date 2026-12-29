@@ -329,3 +329,26 @@ class TestBatchedSDPA:
         actual = BatchedSDPA(head_dim)(query, key, value, mask)
         assert actual.dtype == torch.float16
         torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-3)
+
+    @pytest.mark.parametrize("precision", [torch.float32, torch.float16])
+    @pytest.mark.parametrize("seq_len", [1, 3])
+    def test_coreai(self, precision: torch.dtype, seq_len: int) -> None:
+        """The 5-D reshapes, the transposed mask and the batched matmuls convert and give the
+        eager numbers in Core AI (grouped-query attention, 8 query heads over 2 key/value heads).
+        The mask uses -40000, the finite value of ``TestSDPA.test_coreai``."""
+        torch.manual_seed(2)
+        head_dim, n_heads, n_kv_heads, max_seq_len, offset = 16, 8, 2, 12, 5
+        query = torch.randn(1, n_heads * head_dim, 1, seq_len, dtype=precision)
+        key = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len, dtype=precision)
+        value = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len, dtype=precision)
+        keys = torch.arange(max_seq_len).view(1, -1, 1, 1)
+        queries = torch.arange(seq_len).view(1, 1, 1, -1)
+        mask = torch.zeros(1, max_seq_len, 1, seq_len, dtype=precision).masked_fill(
+            keys > offset + queries, -40000.0
+        )
+        model = BatchedSDPA(head_dim).to(precision).eval()
+        run_compare_coreai(
+            model=model,
+            inputs=(query, key, value, mask),
+            atol=5e-3 if precision == torch.float16 else 1e-5,
+        )

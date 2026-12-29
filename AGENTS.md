@@ -54,7 +54,7 @@ existing one, or say in the PR why it cannot be reused.
 | Attention, masks               | `primitives/{macos,ios}/sdpa.py`, `primitives/ios/bidirectional_sdpa.py`; masks in `primitives/{macos,ios}/cache.py` |
 | KV and SSM caches              | `primitives/{macos,ios}/cache.py`, `primitives/ios/ssm_cache.py`                                                     |
 | Mixture-of-experts layers      | `primitives/macos/switch.py`, `primitives/ios/moe.py`                                                                |
-| MoE routing, token grouping    | `primitives/moe_routing.py`                                                                                          |
+| MoE routing                    | `primitives/moe_routing.py`                                                                                          |
 | Causal-LM base, loading        | `models/base.py`                                                                                                     |
 | A decoder layer to start from  | `models/macos/mistral.py`, `models/ios/mistral.py`; each family keeps its own `Attention` and `TransformerBlock`     |
 | Hugging Face download, weights | `hub.py` (download), `_hf.py` (weight files, RoPE config)                                                            |
@@ -85,9 +85,10 @@ Dependency direction in the Python package: the task front ends â†’ `export/` â†
 A fix that lands in one of several parallel paths and not the others is the most common bug here.
 When you change one, check and change its siblings in the same PR, or say why not:
 
-- the three LLM engines in `swift/Sources/CoreAILanguageModels/InferenceEngines/`
-  (`CoreAISequentialEngine`, `StaticShapeEngine`, `CoreAIPipelinedEngine`) and the batched lane that
-  `llm-server` uses (`SchedulerSession`, `BatchSessionAdapter`);
+- the four LLM engines in `swift/Sources/CoreAILanguageModels/InferenceEngines/`
+  (`CoreAISequentialEngine`, `StaticShapeEngine`, `CoreAIPipelinedEngine`, and `MoEStreamingEngine`,
+  the `ExpertStreamingEngine` that `EngineFactory` picks for a bundle with an expert sidecar) and the
+  batched lane that `llm-server` uses (`SchedulerSession`, `BatchSessionAdapter`);
 - the decoding strategies (vanilla, constrained, pipelined constrained, `ConstrainedGenerator`) and
   the speculative decoder, each of which runs its own stop check;
 - `llm-server` and `llm-runner` (`swift/Sources/Tools/`) for anything both do with a request:

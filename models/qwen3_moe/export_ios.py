@@ -29,10 +29,12 @@ import asyncio
 import logging
 import time
 from pathlib import Path
+from typing import Any
 
 import torch
 
 from coreai_models.export.ios_streaming_moe import PROGRAMS_FILE, save_streaming_programs
+from coreai_models.hub import SNAPSHOT_PATTERNS, resolve_checkpoint_dir
 from coreai_models.models.ios.qwen3_moe import (
     ComputeTarget,
     ExpertFormat,
@@ -43,19 +45,31 @@ from coreai_models.models.ios.qwen3_moe import (
 logger = logging.getLogger("qwen3_moe.export_ios")
 
 
-def _save_tokenizer(model_id: str, output_dir: Path) -> None:
+#: Files of which a checkpoint has at least one when it ships a tokenizer.
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json")
+
+
+def load_tokenizer(model_id: str) -> Any | None:
+    """The checkpoint's tokenizer, or ``None`` when the checkpoint has no tokenizer files.
+
+    Any other failure (a download, an authorization, a broken tokenizer file) raises. Called
+    before the export, so such a failure stops the run before the sidecar and programs are
+    written.
+    """
+    snapshot = Path(resolve_checkpoint_dir(model_id, allow_patterns=SNAPSHOT_PATTERNS))
+    if not any((snapshot / name).is_file() for name in TOKENIZER_FILES):
+        logger.warning(f"{model_id} has no tokenizer files; the export has no tokenizer")
+        return None
     from transformers import AutoTokenizer
 
-    try:
-        AutoTokenizer.from_pretrained(model_id).save_pretrained(output_dir)
-    except (OSError, ValueError) as exc:
-        logger.warning(f"No tokenizer saved ({exc.__class__.__name__}: {exc})")
+    return AutoTokenizer.from_pretrained(snapshot)
 
 
 async def export(args: argparse.Namespace) -> Path:
     output_dir = Path(args.output_dir)
     if (output_dir / PROGRAMS_FILE).exists() and not args.overwrite:
         raise SystemExit(f"{output_dir} holds an export; pass --overwrite to replace it")
+    tokenizer = load_tokenizer(args.model)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     model = Qwen3MoeStreamingForCausalLMForiOS.from_hf(
@@ -92,7 +106,8 @@ async def export(args: argparse.Namespace) -> Path:
         include_debug_info=args.include_debug_info,
     )
     logger.info(f"Wrote {len(paths)} program(s) in {time.time() - start:.1f} s")
-    _save_tokenizer(args.model, output_dir)
+    if tokenizer is not None:
+        tokenizer.save_pretrained(output_dir)
     return output_dir
 
 

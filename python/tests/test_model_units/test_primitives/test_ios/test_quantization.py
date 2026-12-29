@@ -5,6 +5,7 @@
 
 """Tests for per-row palettization (one look-up table per weight row)."""
 
+import pytest
 import torch
 
 from coreai_models.primitives.ios.quantization import (
@@ -50,3 +51,35 @@ class TestRowPalettization:
         w = torch.full((4, 32), 0.25)
         indices, lut = kmeans_palettize_rows(w, nbits=2)
         assert torch.equal(lut.float().gather(1, indices.long()), w)
+
+    def test_chunked_clustering_matches_one_chunk(self):
+        """Rows are clustered ``chunk_rows`` at a time; 20 rows in chunks of 8 leave a partial
+        last chunk, and every chunk lands at its own rows."""
+        torch.manual_seed(2)
+        w = torch.randn(20, 48) * torch.linspace(0.1, 2.0, 20).unsqueeze(1)
+        indices, lut = kmeans_palettize_rows(w, nbits=4, chunk_rows=8)
+        whole_indices, whole_lut = kmeans_palettize_rows(w, nbits=4, chunk_rows=w.shape[0])
+        assert torch.equal(indices, whole_indices)
+        assert torch.equal(lut, whole_lut)
+
+    @pytest.mark.parametrize("layer", [PalettizedLinear, PalettizedConv1x1])
+    def test_eager_weight_follows_in_place_buffer_writes(self, layer):
+        """The eager dense-weight cache is recomputed after ``load_state_dict`` or ``copy_``
+        write new values into the same buffers."""
+        torch.manual_seed(3)
+        w1, w2 = torch.randn(16, 32), torch.randn(16, 32)
+        shape = (16, 32) if layer is PalettizedLinear else (16, 32, 1, 1)
+        module = layer.from_weight(w1.reshape(shape))
+        other = layer.from_weight(w2.reshape(shape))
+        x = (torch.randn(1, 32, 1, 2) if layer is PalettizedConv1x1 else torch.randn(2, 32)).half()
+        before = module(x)
+        assert torch.equal(module.weight(), layer.from_weight(w1.reshape(shape)).weight())
+        lut_ptr = module.lut.data_ptr()
+        module.load_state_dict(other.state_dict())
+        assert module.lut.data_ptr() == lut_ptr  # the same storage, new values
+        assert torch.equal(module.weight(), other.weight())
+        torch.testing.assert_close(module(x), other(x), rtol=0, atol=0)
+        assert not torch.equal(module(x), before)
+        with torch.no_grad():
+            module.lut.mul_(2)
+        assert torch.equal(module.weight(), other.weight() * 2)

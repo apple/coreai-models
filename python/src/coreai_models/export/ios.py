@@ -38,6 +38,15 @@ from coreai_models.models.base import BaseForCausalLMForiOS, TraceSpec
 logger = logging.getLogger(__name__)
 
 
+def ios_decomposition_table() -> dict:
+    """The decomposition table of the iOS exports: the defaults, with ``silu`` kept whole (it
+    lowers to one fused op)."""
+    table = torch.export.default_decompositions()
+    table.pop(torch.ops.aten.silu.default)
+    table.pop(torch.ops.aten.silu.out)
+    return table
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -59,10 +68,7 @@ def _export_programs(
         GATHER_EMBEDDINGS_FUNCTION_NAME: model.gather_embeddings,
         EXTEND_FUNCTION_NAME: model.extend,
     }
-    # iOS decomp table: keep silu as-is, it lowers to a single fused op.
-    decomp_table = torch.export.default_decompositions()
-    decomp_table.pop(torch.ops.aten.silu.default)
-    decomp_table.pop(torch.ops.aten.silu.out)
+    decomp_table = ios_decomposition_table()
 
     def trace(graph: str, module: Any) -> torch.export.ExportedProgram:
         logger.info(f"Exporting {graph} module...")

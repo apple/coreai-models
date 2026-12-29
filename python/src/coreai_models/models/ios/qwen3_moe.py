@@ -615,8 +615,10 @@ class SidecarConfig:
     hidden: int
     expert_intermediate: int
     group: int
-    #: Model layer of each sidecar layer (sidecar layers are numbered ``0 .. len - 1``).
+    #: Model layer of each sidecar layer (sidecar layers are numbered ``0 .. len - 1``). A file
+    #: without ``moe_layers`` maps sidecar layer ``L`` to model layer ``L``.
     moe_layers: tuple[int, ...]
+    #: Only affine quantization (unsigned codes, ``w = q * scale + bias``) is read here.
     quant: str = "int4g64_affine"
     #: ``layers.<i>.<part>`` -> where its bytes are. Always written; a reader needs no other
     #: knowledge of the files.
@@ -630,12 +632,52 @@ class SidecarConfig:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "SidecarConfig":
-        fields = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
-        fields["moe_layers"] = tuple(fields["moe_layers"])
+        """Read ``experts.json``.
+
+        Raises:
+            ValueError: if the file sets something this reader would otherwise ignore and so
+                compute different weights or routing from: a ``quant`` other than affine, an
+                ``int4_encoding`` other than ``unsigned``, a ``scoring`` other than ``softmax``,
+                a ``route_scale`` other than 1, a ``selection_bias`` or a separate ``routers``
+                file; or if ``moe_layers`` does not list ``num_layers`` increasing layers.
+        """
+        _check_supported_sidecar(data)
+        fields = {k: data[k] for k in cls.__dataclass_fields__ if data.get(k) is not None}
+        num_layers = data["num_layers"]
+        layers = tuple(fields.get("moe_layers", range(num_layers)))
+        if (
+            len(layers) != num_layers
+            or list(layers) != sorted(set(layers))
+            or min(layers, default=0) < 0
+        ):
+            msg = f"moe_layers must list {num_layers} increasing model layers, got {list(layers)}"
+            raise ValueError(msg)
+        fields["moe_layers"] = layers
         fields["tensors"] = {
-            name: TensorRef.from_json(ref) for name, ref in data.get("tensors", {}).items()
+            name: TensorRef.from_json(ref) for name, ref in fields.get("tensors", {}).items()
         }
         return cls(**fields)
+
+
+def _check_supported_sidecar(data: dict[str, Any]) -> None:
+    """Refuse the ``experts.json`` settings that ``ExpertSidecar`` does not implement. A key set
+    to ``null`` counts as absent, as in the Swift reader."""
+    quant = data.get("quant") or SidecarConfig.quant
+    if not quant.endswith("affine"):
+        raise ValueError(f"experts.json quant {quant!r}: only affine quantization is supported")
+    encoding = data.get("int4_encoding") or "unsigned"
+    if encoding != "unsigned":
+        msg = f"experts.json int4_encoding {encoding!r}: only 'unsigned' codes are supported"
+        raise ValueError(msg)
+    scoring = data.get("scoring") or "softmax"
+    if scoring != "softmax":
+        raise ValueError(f"experts.json scoring {scoring!r}: only softmax is supported")
+    route_scale = data.get("route_scale")
+    if route_scale is not None and route_scale != 1.0:
+        raise ValueError(f"experts.json route_scale {route_scale}: only 1 is supported")
+    for key in ("selection_bias", "routers"):
+        if data.get(key) is not None:
+            raise ValueError(f"experts.json {key!r} is not supported")
 
 
 def quantize_expert_layer(

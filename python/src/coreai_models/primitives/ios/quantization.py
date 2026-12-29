@@ -278,13 +278,24 @@ def _nearest_center(w: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
 
 
 def _palettized_weight(module: nn.Module) -> torch.Tensor:
-    """``lut_to_dense`` of ``module``'s buffers; cached in eager mode, recomputed when traced."""
-    if torch.compiler.is_compiling() or torch.compiler.is_exporting():
-        return torch.ops.coreai.lut_to_dense(module.indices, module.lut, 0)
-    key = (module.lut.dtype, module.lut.data_ptr(), module.indices.data_ptr())
+    """``lut_to_dense`` of ``module``'s buffers; cached in eager mode, recomputed when traced.
+
+    The cache key holds the buffers' version counters, so an in-place write (``load_state_dict``,
+    ``copy_``) recomputes the weight. Inference-mode buffers have no version counter and are not
+    cached.
+    """
+    lut, indices = module.lut, module.indices
+    if (
+        torch.compiler.is_compiling()
+        or torch.compiler.is_exporting()
+        or torch.is_inference(lut)
+        or torch.is_inference(indices)
+    ):
+        return torch.ops.coreai.lut_to_dense(indices, lut, 0)
+    key = (lut.dtype, lut.data_ptr(), indices.data_ptr(), lut._version, indices._version)
     cached = getattr(module, "_dense_cache", None)
     if cached is None or cached[0] != key:
-        cached = (key, torch.ops.coreai.lut_to_dense(module.indices, module.lut, 0))
+        cached = (key, torch.ops.coreai.lut_to_dense(indices, lut, 0))
         module._dense_cache = cached
     return cached[1]
 

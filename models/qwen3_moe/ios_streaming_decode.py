@@ -16,9 +16,10 @@ dtype).
         --export-dir outputs/qwen3_moe_streaming --compute neural-engine \\
         --prompt-ids 9707,11,1879 --new-tokens 32 --reference float16 float32
 
-The programs listed in ``<export-dir>/programs.json`` are specialized at load for ``--compute``.
-Prompt tokens are fed one at a time through the decode functions, in both the program and the
-reference.
+The programs listed in ``<export-dir>/programs.json`` are specialized at load for ``--compute``,
+and the expert inputs are written in the ``expert_format`` it names, the only one the exported
+blocks take. Prompt tokens are fed one at a time through the decode functions, in both the program
+and the reference.
 """
 
 import argparse
@@ -340,9 +341,9 @@ def float32_copy(
 
 async def run(args: argparse.Namespace) -> dict:
     export_dir = Path(args.export_dir)
+    expert_format = export_expert_format(export_dir)
     sidecar = ExpertSidecar(export_dir)
     model16 = load_reference_model(args.model, args.max_context_length, sidecar)
-    expert_format = ExpertFormat(args.expert_format or export_expert_format(export_dir))
     model16.set_expert_format(ExpertFormat.INT4_AFFINE)
     prompt = [int(t) for t in args.prompt_ids.split(",")]
 
@@ -387,11 +388,15 @@ async def run(args: argparse.Namespace) -> dict:
 
 
 def export_expert_format(export_dir: Path) -> ExpertFormat:
-    """The expert format ``programs.json`` names (``INT4_AFFINE`` for an export without one)."""
-    manifest = export_dir / "programs.json"
-    if manifest.exists():
-        return ExpertFormat(json.loads(manifest.read_text()).get("expert_format", "int4_affine"))
-    return ExpertFormat.INT4_AFFINE
+    """The expert format that ``programs.json`` names: the only one the exported blocks take.
+
+    Raises:
+        ValueError: if the manifest does not name one.
+    """
+    manifest = json.loads((export_dir / PROGRAMS_FILE).read_text())
+    if "expert_format" not in manifest:
+        raise ValueError(f"{export_dir / PROGRAMS_FILE} names no expert_format; re-export")
+    return ExpertFormat(manifest["expert_format"])
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -402,12 +407,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--compute", choices=sorted(COMPUTE_KINDS), default="neural-engine")
     parser.add_argument("--max-context-length", type=int, default=512)
-    parser.add_argument(
-        "--expert-format",
-        choices=[f.value for f in ExpertFormat],
-        default=None,
-        help="How the blocks take expert weights (default: the export's, from programs.json)",
-    )
     parser.add_argument("--prompt-ids", required=True, help="Comma-separated token ids")
     parser.add_argument("--new-tokens", type=int, default=32)
     parser.add_argument(

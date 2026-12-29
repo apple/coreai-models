@@ -222,14 +222,71 @@ class TestSidecar:
         # Model layer 3's experts are sidecar layer 1; values dequantize close to the originals.
         source = model.routed_experts[3]
         ex = sidecar.expert_inputs(3, [6, 2], ExpertFormat.INT4_AFFINE)
-        assert [t.dtype for t in ex] == [torch.int8] * 3 + [torch.float32] * 6 or [
-            t.dtype for t in ex
-        ] == [torch.int8] * 3 + [torch.float16] * 6
+        assert [t.dtype for t in ex] == [torch.int8] * 3 + [torch.float16] * 6
         gate = dequantize_affine_groups(ex[0], ex[3], ex[6], torch.float32)
         assert (gate - source["gate"][[6, 2]].float()).abs().max() < 0.05
         f16 = sidecar.expert_inputs(3, [6, 2], ExpertFormat.FLOAT16)
         assert torch.equal(f16[0], dequantize_affine_groups(ex[0], ex[3], ex[6], torch.float16))
         torch.testing.assert_close(sidecar.router(3), source["router"].float())
+
+    def test_missing_moe_layers_maps_sidecar_layers_to_model_layers(self, tmp_path):
+        """As the Swift reader: without ``moe_layers``, sidecar layer ``L`` is model layer ``L``."""
+        _, sidecar = streaming_model(hf_model(tiny_config()), tmp_path)
+        want = sidecar.expert_inputs(1, [4, 0], ExpertFormat.INT4_AFFINE)
+        path = tmp_path / SIDECAR_CONFIG_FILE
+        meta = json.loads(path.read_text())
+        assert meta.pop("moe_layers") == [0, 1, 2]
+        path.write_text(json.dumps(meta))
+        reread = ExpertSidecar(tmp_path)
+        assert reread.config.moe_layers == (0, 1, 2)
+        for a, b in zip(
+            reread.expert_inputs(1, [4, 0], ExpertFormat.INT4_AFFINE), want, strict=True
+        ):
+            assert torch.equal(a, b)
+
+    @pytest.mark.parametrize(
+        ("change", "message"),
+        [
+            ({"quant": "int4g64"}, "only affine"),
+            ({"int4_encoding": "offset8"}, "int4_encoding"),
+            ({"int4_encoding": "twos_complement"}, "int4_encoding"),
+            ({"scoring": "sigmoid"}, "scoring"),
+            ({"route_scale": 2.5}, "route_scale"),
+            ({"selection_bias": "bias"}, "selection_bias"),
+            ({"routers": "routers.safetensors"}, "routers"),
+            ({"moe_layers": [0, 2]}, "moe_layers"),
+            ({"moe_layers": [2, 1, 0]}, "moe_layers"),
+        ],
+    )
+    def test_refuses_what_it_does_not_implement(self, tmp_path, change, message):
+        """Settings the Swift reader honors but this reader would ignore raise instead of
+        decoding other weights or routing than the runtime."""
+        streaming_model(hf_model(tiny_config()), tmp_path)
+        path = tmp_path / SIDECAR_CONFIG_FILE
+        meta = json.loads(path.read_text())
+        meta.update(change)
+        path.write_text(json.dumps(meta))
+        with pytest.raises(ValueError, match=message):
+            ExpertSidecar(tmp_path)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"int4_encoding": "unsigned", "scoring": "softmax", "route_scale": 1.0},
+            # null reads as absent, as in the Swift reader; no tensors: experts.safetensors.
+            {"int4_encoding": None, "scoring": None, "route_scale": None, "tensors": None},
+        ],
+    )
+    def test_accepts_the_defaults_spelled_out(self, tmp_path, change):
+        _, sidecar = streaming_model(hf_model(tiny_config()), tmp_path)
+        want = sidecar.expert_inputs(2, [1, 7], ExpertFormat.INT4_AFFINE)
+        path = tmp_path / SIDECAR_CONFIG_FILE
+        meta = json.loads(path.read_text())
+        meta.update(change)
+        path.write_text(json.dumps(meta))
+        got = ExpertSidecar(tmp_path).expert_inputs(2, [1, 7], ExpertFormat.INT4_AFFINE)
+        for a, b in zip(got, want, strict=True):
+            assert torch.equal(a, b)
 
 
 class TestRouting:
@@ -321,7 +378,8 @@ def test_greedy_matches_reference_on_runtime(tmp_path):
     model, sidecar = streaming_model(hf, tmp_path, dtype=torch.float16)
     program = asyncio.run(export_streaming_moe(model, CTX))
     program.save_asset(tmp_path / "m.aimodel")
-    ref_tokens, _ = decode_script.greedy_reference(model, TOKENS[:4], 8, CTX)
+    ref_tokens, ref_logits = decode_script.greedy_reference(model, TOKENS[:4], 8, CTX)
+    assert np.isfinite(np.stack(ref_logits)).all()
 
     async def run():
         options = rt.SpecializationOptions.from_preferred_compute_unit_kind(
@@ -335,7 +393,6 @@ def test_greedy_matches_reference_on_runtime(tmp_path):
             return tokens
 
     assert asyncio.run(run()) == ref_tokens
-    assert np.isfinite(ref_tokens).all()
 
 
 def test_registry_points_ios_export_at_the_script():
@@ -576,3 +633,126 @@ def test_gpu_target_greedy_matches_reference_on_runtime(tmp_path):
             return tokens
 
     assert asyncio.run(run()) == ref_tokens
+
+
+def _script(name: str):
+    """Import one of the ``models/qwen3_moe`` scripts."""
+    import importlib
+    import sys
+    from pathlib import Path
+
+    directory = str(Path(__file__).resolve().parents[5] / "models" / "qwen3_moe")
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    return importlib.import_module(name)
+
+
+class TestScripts:
+    def test_decode_reads_the_expert_format_from_the_manifest(self, tmp_path):
+        pytest.importorskip("coreai.runtime")
+        decode_script = _script("ios_streaming_decode")
+        from coreai_models.export.ios_streaming_moe import PROGRAMS_FILE
+
+        manifest = tmp_path / PROGRAMS_FILE
+        manifest.write_text(json.dumps({"programs": [], "expert_format": "int4_affine_centered"}))
+        assert decode_script.export_expert_format(tmp_path) is ExpertFormat.INT4_AFFINE_CENTERED
+        manifest.write_text(json.dumps({"programs": []}))
+        with pytest.raises(ValueError, match="expert_format"):
+            decode_script.export_expert_format(tmp_path)
+        # The blocks take only the exported format, so there is no flag to override it.
+        args = ["--model", "m", "--export-dir", str(tmp_path), "--prompt-ids", "1"]
+        with pytest.raises(SystemExit):
+            decode_script.parse_args([*args, "--expert-format", "int4_affine"])
+
+    def test_export_without_tokenizer_files_saves_none(self, tmp_path):
+        export_script = _script("export_ios")
+        (tmp_path / "config.json").write_text("{}")
+        assert export_script.load_tokenizer(str(tmp_path)) is None
+
+    def test_export_raises_on_a_broken_tokenizer(self, tmp_path):
+        export_script = _script("export_ios")
+        (tmp_path / "config.json").write_text("{}")
+        (tmp_path / "tokenizer_config.json").write_text("{ not json")
+        # A ValueError, which the export used to turn into a warning and a bundle with no
+        # tokenizer.
+        with pytest.raises(json.JSONDecodeError):
+            export_script.load_tokenizer(str(tmp_path))
+
+    def test_export_loads_the_tokenizer_before_any_export_work(self, tmp_path, monkeypatch):
+        export_script = _script("export_ios")
+        calls = []
+
+        def failing_tokenizer(model_id):
+            calls.append("tokenizer")
+            raise OSError("network down")
+
+        def from_hf(*args, **kwargs):
+            calls.append("from_hf")
+            raise AssertionError("the export started")
+
+        monkeypatch.setattr(export_script, "load_tokenizer", failing_tokenizer)
+        monkeypatch.setattr(
+            export_script.Qwen3MoeStreamingForCausalLMForiOS, "from_hf", staticmethod(from_hf)
+        )
+        args = export_script.parse_args(["--model", "m", "--output-dir", str(tmp_path / "out")])
+        with pytest.raises(OSError, match="network down"):
+            asyncio.run(export_script.export(args))
+        assert calls == ["tokenizer"]
+        assert not (tmp_path / "out").exists()
+
+
+def test_export_uses_the_dense_ios_hardware_constraints(tmp_path, monkeypatch):
+    """The embedding table and KV cache constraints come from
+    ``BaseForCausalLMForiOS.export_hardware_constraints``, so a runner shares one allocation of
+    each with the dense iOS export."""
+    from coreai.authoring import AIProgram
+    from coreai.authoring.types import AllocationType, HardwareConstraints
+
+    from coreai_models._constants import (
+        EMBEDDING_TABLE_INPUT_NAME,
+        EXTEND_FUNCTION_NAME,
+        GATHER_EMBEDDINGS_FUNCTION_NAME,
+        KEY_CACHE_INPUT_NAME,
+        KEY_CACHE_OUTPUT_NAME,
+        LOAD_EMBEDDINGS_FUNCTION_NAME,
+        VALUE_CACHE_INPUT_NAME,
+        VALUE_CACHE_OUTPUT_NAME,
+    )
+    from coreai_models.export.ios_streaming_moe import export_streaming_moe
+    from coreai_models.models.base import BaseForCausalLMForiOS
+
+    # A layout no copy of the dense constants would produce.
+    table = HardwareConstraints(AllocationType.IOSurface, interleave=[4, 1, 1], alignments=[1] * 4)
+    cache = HardwareConstraints(
+        AllocationType.IOSurface, interleave=[1, 1, 4, 1, 1], alignments=[1, 1, 1, 1, 4 * CTX, 1]
+    )
+
+    def dense(cls, max_context_length):
+        assert max_context_length == CTX
+        return {
+            GATHER_EMBEDDINGS_FUNCTION_NAME: {EMBEDDING_TABLE_INPUT_NAME: table},
+            EXTEND_FUNCTION_NAME: {KEY_CACHE_INPUT_NAME: cache},
+        }
+
+    monkeypatch.setattr(BaseForCausalLMForiOS, "export_hardware_constraints", classmethod(dense))
+    constrained: dict[str, dict] = {}
+    monkeypatch.setattr(
+        AIProgram,
+        "set_hardware_constraints",
+        lambda program, function, constraints: constrained.setdefault(function, {}).update(
+            constraints
+        ),
+    )
+    config = tiny_config(sparse_step=1, layers=2)
+    model = Qwen3MoeStreamingForCausalLMForiOS(config, model_device="cpu").half().eval()
+    asyncio.run(export_streaming_moe(model, CTX))
+    for name in (LOAD_EMBEDDINGS_FUNCTION_NAME, GATHER_EMBEDDINGS_FUNCTION_NAME, "moe_head"):
+        assert constrained.get(name, {}).get(EMBEDDING_TABLE_INPUT_NAME, table) is table
+    assert constrained[LOAD_EMBEDDINGS_FUNCTION_NAME][EMBEDDING_TABLE_INPUT_NAME] is table
+    for state in (
+        KEY_CACHE_INPUT_NAME,
+        VALUE_CACHE_INPUT_NAME,
+        KEY_CACHE_OUTPUT_NAME,
+        VALUE_CACHE_OUTPUT_NAME,
+    ):
+        assert constrained["moe_block_1"][state] is cache

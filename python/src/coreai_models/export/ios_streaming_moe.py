@@ -30,13 +30,14 @@ from typing import Any
 
 import torch
 from coreai.authoring import AIModelAsset, AIProgram
-from coreai.authoring.types import AllocationType, HardwareConstraints
+from coreai.authoring.types import HardwareConstraints
 from coreai_torch import TorchConverter
 
 from coreai_models._constants import (
     CAUSAL_MASK_INPUT_NAME,
     DEFAULT_INCLUDE_DEBUG_INFO,
     EMBEDDING_TABLE_INPUT_NAME,
+    EXTEND_FUNCTION_NAME,
     GATHER_EMBEDDINGS_FUNCTION_NAME,
     GATHERED_EMBEDDINGS_OUTPUT_NAME,
     IN_STEP_INPUT_NAME,
@@ -49,6 +50,7 @@ from coreai_models._constants import (
     VALUE_CACHE_INPUT_NAME,
     VALUE_CACHE_OUTPUT_NAME,
 )
+from coreai_models.export.ios import ios_decomposition_table
 from coreai_models.export.mlir_ops import (
     place_state_reads_first,
     register_custom_torch_lowering,
@@ -73,28 +75,16 @@ from coreai_models.models.ios.qwen3_moe import (
 
 logger = logging.getLogger(__name__)
 
-KV_CACHE_INTERLEAVE_FACTOR = BaseForCausalLMForiOS.KV_CACHE_INTERLEAVE_FACTOR
 
-EMBEDDING_TABLE_CONSTRAINT = HardwareConstraints(
-    AllocationType.IOSurface, interleave=[8, 1, 1], alignments=[1, 1, 1, 1]
-)
-
-
-def kv_cache_constraint(max_context_length: int) -> HardwareConstraints:
-    """The dense iOS export's KV cache layout, so a runner can share one allocation."""
-    return HardwareConstraints(
-        AllocationType.IOSurface,
-        interleave=[1, 1, KV_CACHE_INTERLEAVE_FACTOR, 1, 1],
-        alignments=[1, 1, 1, 1, KV_CACHE_INTERLEAVE_FACTOR * max_context_length, 1],
-    )
-
-
-def _ios_decomp_table() -> dict:
-    """iOS decomposition table: keep ``silu`` undecomposed (it lowers to one fused op)."""
-    table = torch.export.default_decompositions()
-    table.pop(torch.ops.aten.silu.default)
-    table.pop(torch.ops.aten.silu.out)
-    return table
+def _dense_hardware_constraints(
+    max_context_length: int,
+) -> tuple[HardwareConstraints, HardwareConstraints]:
+    """``(embedding table, KV cache)`` constraints of the dense iOS export
+    (``BaseForCausalLMForiOS.export_hardware_constraints``), so that a runner shares one
+    allocation of each between the two program families."""
+    dense = BaseForCausalLMForiOS.export_hardware_constraints(max_context_length)
+    embedding_table = dense[GATHER_EMBEDDINGS_FUNCTION_NAME][EMBEDDING_TABLE_INPUT_NAME]
+    return embedding_table, dense[EXTEND_FUNCTION_NAME][KEY_CACHE_INPUT_NAME]
 
 
 def _expert_reference_inputs(
@@ -219,7 +209,8 @@ async def export_streaming_moe(
     names = function_names(model)
     selected = names if functions is None else [n for n in names if n in set(functions)]
     embedding_table = model.load_embeddings.embedding_table
-    decomp_table = _ios_decomp_table()
+    decomp_table = ios_decomposition_table()
+    embedding_constraint, cache = _dense_hardware_constraints(max_context_length)
 
     mode = TorchConverter.Mode.DEBUG if include_debug_info else TorchConverter.Mode.RELEASE
     converter = TorchConverter(mode=mode)
@@ -257,19 +248,18 @@ async def export_streaming_moe(
     if include_embeddings:
         for name in (LOAD_EMBEDDINGS_FUNCTION_NAME, GATHER_EMBEDDINGS_FUNCTION_NAME):
             coreai_program.set_hardware_constraints(
-                name, {EMBEDDING_TABLE_INPUT_NAME: EMBEDDING_TABLE_CONSTRAINT}
+                name, {EMBEDDING_TABLE_INPUT_NAME: embedding_constraint}
             )
         coreai_program.set_static_shape_config(
             GATHER_EMBEDDINGS_FUNCTION_NAME, {'"1"': {TOKEN_IDS_INPUT_NAME: (1, 1)}}
         )
-    cache = kv_cache_constraint(max_context_length)
     # A GPU program converts an interleaved state in full on every call, so the GPU target keeps
     # the caches plain; the Neural Engine needs the interleave.
     interleave_cache = model.compute_target is ComputeTarget.NEURAL_ENGINE
     for name, io in signatures.items():
         constraints: dict[str, HardwareConstraints] = {}
         if EMBEDDING_TABLE_INPUT_NAME in io:
-            constraints[EMBEDDING_TABLE_INPUT_NAME] = EMBEDDING_TABLE_CONSTRAINT
+            constraints[EMBEDDING_TABLE_INPUT_NAME] = embedding_constraint
         if interleave_cache and KEY_CACHE_INPUT_NAME in io:
             for state in (
                 KEY_CACHE_INPUT_NAME,
