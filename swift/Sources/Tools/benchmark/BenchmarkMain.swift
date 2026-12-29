@@ -105,6 +105,8 @@ struct LLMBenchmark: AsyncParsableCommand {
 
     @OptionGroup var memoryOptions: MemoryOptions
 
+    @OptionGroup var expertStreaming: ExpertStreamingArguments
+
     func validate() throws {
         if promptTokens < 1 { throw ValidationError("--prompt-tokens must be >= 1") }
         if generationTokens < 1 { throw ValidationError("--generation-tokens must be >= 1") }
@@ -157,7 +159,7 @@ struct LLMBenchmark: AsyncParsableCommand {
         // A nil result preserves the lower layers (deprecated env var, memory-based default).
         let resolvedChunkSize = chunkSize ?? bundle.language.prefillChunkSize
         let resolvedChunkThreshold = chunkThreshold ?? bundle.language.prefillChunkThreshold
-        let engineOptions = EngineOptions(
+        var engineOptions = EngineOptions(
             variant: inferenceEngineVariant,
             kvCacheSize: kvCacheInitialCapacity,
             prefillChunkSize: resolvedChunkSize,
@@ -167,6 +169,15 @@ struct LLMBenchmark: AsyncParsableCommand {
             // Every trial prefills the same prompt; a cache would time the restore, not the prefill.
             prefixCacheBytes: 0
         )
+        let expertValues = expertStreaming.values
+        if let experts = ExpertStreamingOptions(
+            computeUnit: expertValues.computeUnit, cacheMegabytes: expertValues.cacheMegabytes,
+            policy: expertValues.policy, prefetch: expertValues.prefetch, slotOrder: expertValues.slotOrder,
+            bypassPageCache: !expertValues.pageCache, inputSets: expertValues.inputSets,
+            fillAhead: expertValues.fillAhead)
+        {
+            engineOptions.experts = experts
+        }
 
         if let reasoning = bundle.language.latentReasoning {
             try await runLatentReasoning(
@@ -231,6 +242,11 @@ struct LLMBenchmark: AsyncParsableCommand {
             measurement: measurement, oneTrial: oneTrial
         ) {
             _ = try await runTrial(engine: engine, prompt: prompt, sampling: sampling, maxTokens: 16)
+        }
+        if let streaming = engine as? any ExpertStreamingEngine {
+            // Counts over the warmup and every trial.
+            print("\n🧩 Expert streaming:")
+            for line in streaming.expertStreamingReport { print("   " + line) }
         }
     }
 

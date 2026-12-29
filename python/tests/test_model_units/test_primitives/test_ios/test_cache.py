@@ -8,13 +8,18 @@
 import pytest
 import torch
 
-from coreai_models.primitives.ios.cache import KVCacheHandler
+from coreai_models.primitives.ios.cache import (
+    KVCacheHandler,
+    SinglePositionKVCacheHandler,
+    causal_mask,
+)
 from coreai_models.primitives.ios.cache import (
     KVCacheHandler as iOSKVCache,
 )
-from tests._runner_infra.testing_utils import (
-    assert_close,
-)
+from tests._runner_infra.testing_utils import assert_close
+
+#: Context length of the single-position tests.
+_CTX = 32
 
 
 class TestiOSKVCacheHandlerBasic:
@@ -238,3 +243,36 @@ class TestiOSKVCache:
         # Verify both updates are in the cache for v_cache
         assert_close(ios_kv_cache.v_cache[layer_idx, :, :, :, :num_tokens1], v1)
         assert_close(ios_kv_cache.v_cache[layer_idx, :, :, :, 10:15], v2)
+
+
+class TestSinglePositionKVCache:
+    """SinglePositionKVCacheHandler writes one position as a whole-row rewrite."""
+
+    @pytest.mark.parametrize("position", [0, 5, _CTX - 1])
+    def test_matches_slice_update(self, position):
+        torch.manual_seed(0)
+        shape = (3, 1, 16, 1, _CTX)
+        base_k, base_v = torch.randn(shape), torch.randn(shape)
+        k, v = torch.randn(1, 16, 1, 1), torch.randn(1, 16, 1, 1)
+        offset = torch.tensor([position], dtype=torch.int32)
+
+        expected = KVCacheHandler(3, 16)
+        ek, ev = base_k.clone(), base_v.clone()
+        expected.register_kv_cache(ek, ev)
+        want = expected.update_and_fetch(1, offset, k, v, 1)
+
+        handler = SinglePositionKVCacheHandler(3, 16)
+        gk, gv = base_k.clone(), base_v.clone()
+        handler.register_kv_cache(gk, gv)
+        handler.set_write_position(causal_mask(_CTX, 1, position, dtype=torch.float32))
+        got = handler.update_and_fetch(1, offset, k, v, 1)
+
+        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+        assert torch.equal(gk, ek) and torch.equal(gv, ev)
+
+    def test_finite_mask_value(self):
+        mask = causal_mask(_CTX, 1, 3, dtype=torch.float16).clamp(min=-65504)
+        handler = SinglePositionKVCacheHandler(1, 4)
+        handler.set_write_position(mask)
+        onehot = handler._write_onehot.reshape(-1)
+        assert onehot.tolist() == [1.0 if i == 3 else 0.0 for i in range(_CTX)]

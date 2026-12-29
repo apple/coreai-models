@@ -39,6 +39,12 @@ public struct EngineFactory: Sendable {
         let parsedConfig = try parseUnifiedConfig(from: config)
 
         CLILogger.log("EngineFactory: Creating engine for \(parsedConfig.name)")
+
+        // A streaming mixture-of-experts program with its expert sidecar compiles for its own compute
+        // unit and runs on the streaming engine.
+        if let engine = try await makeExpertStreamingEngine(config: config, modelURL: modelURL, options: options) {
+            return engine
+        }
         CLILogger.log("  - variant: \(options.variant ?? "auto")")
         CLILogger.log("  - kvCacheStrategy: \(options.kvCacheStrategy.rawValue)")
         CLILogger.log("  - prefillGraphPolicy: \(options.prefillGraphPolicy.rawValue)")
@@ -589,7 +595,13 @@ public struct EngineOptions: Sendable {
     public enum TensorDataKey {
         /// INT8 per-layer embeddings table (`*_ple.safetensors`).
         public static let perLayerEmbeddings = "per_layer_embeddings"
+        /// The expert sidecar of a streaming mixture-of-experts program (`experts.safetensors`, with
+        /// `experts.json` next to it).
+        public static let experts = "experts"
     }
+
+    /// How a streaming mixture-of-experts program keeps and reads its experts.
+    public var experts = ExpertStreamingOptions()
 
     /// Creates an options value with the variant and KV cache settings you specify.
     ///
@@ -669,5 +681,103 @@ extension EngineFactory {
 
         /// Static-shape engine (chunked static, Neural Engine)
         case staticShape = "static-shape"
+    }
+}
+
+/// Settings of ``MoEStreamingEngine``: the compute unit its program is compiled for, and how it keeps
+/// and reads the experts.
+public struct ExpertStreamingOptions: Sendable, Equatable {
+    /// The compute unit the program is compiled for.
+    public enum ComputeUnit: String, Sendable, CaseIterable {
+        case neuralEngine = "neural-engine"
+        case gpu
+        case cpu
+    }
+
+    /// Which expert a full host cache evicts.
+    public enum Policy: String, Sendable, CaseIterable {
+        /// The least recently used.
+        case lru
+        /// The one with the lowest decaying use count.
+        case lfu
+    }
+
+    /// How a layer's selected experts map to the block's expert inputs.
+    public enum SlotOrder: String, Sendable, CaseIterable {
+        /// Input `k` holds the `k`-th ranked expert.
+        case routed
+        /// An expert selected again keeps its input position; its route weight moves with it.
+        case stable
+    }
+
+    public var computeUnit: ComputeUnit
+    /// Bytes of the host expert cache; nil or 0 for none (experts outside the block inputs are read
+    /// from storage each time).
+    public var cacheBytes: Int?
+    public var policy: Policy
+    /// Read the experts the next layer's router predicts while the current block runs (needs a host
+    /// cache).
+    public var prefetch: Bool
+    public var slotOrder: SlotOrder
+    /// Read experts without caching the sidecar's pages, so that the host cache is the only copy
+    /// in memory and reads come from storage.
+    public var bypassPageCache: Bool
+    /// Sets of expert input buffers the layers take turns with (layer `i` uses set `i % inputSets`);
+    /// 0 for one set per layer. Each set holds `top_k` experts of every part, so fewer sets free
+    /// memory for the host cache, at the cost of the experts a layer's last call left in its inputs.
+    public var inputSets: Int
+    /// Write the experts the next layer's router predicts to that layer's inputs while the current
+    /// block runs, so that between two calls only the mispredicted experts are copied. Needs
+    /// ``prefetch`` and a host cache, and works for layers whose input set differs from the running
+    /// block's (two or more sets); experts are then placed as ``SlotOrder/stable`` places them.
+    public var fillAhead: Bool
+
+    public init(
+        computeUnit: ComputeUnit = .neuralEngine, cacheBytes: Int? = nil, policy: Policy = .lru, prefetch: Bool = true,
+        slotOrder: SlotOrder = .routed, bypassPageCache: Bool = true, inputSets: Int = 2, fillAhead: Bool = true
+    ) {
+        self.computeUnit = computeUnit
+        self.cacheBytes = cacheBytes
+        self.policy = policy
+        self.prefetch = prefetch
+        self.slotOrder = slotOrder
+        self.bypassPageCache = bypassPageCache
+        self.inputSets = inputSets
+        self.fillAhead = fillAhead
+    }
+}
+
+extension ExpertStreamingOptions {
+    /// Options from their command-line spellings, the raw values of ``ComputeUnit``, ``Policy`` and
+    /// ``SlotOrder``; nil when one is not a valid value.
+    package init?(
+        computeUnit: String, cacheMegabytes: Int, policy: String, prefetch: Bool, slotOrder: String,
+        bypassPageCache: Bool, inputSets: Int = 2, fillAhead: Bool = true
+    ) {
+        guard let unit = ComputeUnit(rawValue: computeUnit), let policy = Policy(rawValue: policy),
+            let order = SlotOrder(rawValue: slotOrder), cacheMegabytes >= 0, inputSets >= 0
+        else { return nil }
+        self.init(
+            computeUnit: unit, cacheBytes: cacheMegabytes << 20, policy: policy, prefetch: prefetch, slotOrder: order,
+            bypassPageCache: bypassPageCache, inputSets: inputSets, fillAhead: fillAhead)
+    }
+}
+
+extension EngineFactory {
+    /// A ``MoEStreamingEngine`` when `modelURL` is a streaming mixture-of-experts program with an expert
+    /// sidecar and no other variant was asked for; nil otherwise.
+    static func makeExpertStreamingEngine(
+        config: Data, modelURL: URL, options: EngineOptions
+    ) async throws -> (any InferenceEngine)? {
+        if let variant = options.variant, !["auto", "default"].contains(variant) { return nil }
+        guard let sidecar = MoEStreamingEngine.expertSidecarURL(modelURL: modelURL, tensorData: options.tensorData),
+            MoEStreamingEngine.isStreamingProgram(at: modelURL)
+        else { return nil }
+        var modelConfig = try ModelConfig(parsing: config)
+        modelConfig.applyChunkingOverrides(
+            prefillChunkSize: options.prefillChunkSize, prefillChunkThreshold: options.prefillChunkThreshold)
+        CLILogger.log("EngineFactory: streaming MoE program with sidecar \(sidecar.path)")
+        return try await MoEStreamingEngine(
+            configuration: modelConfig, modelURL: modelURL, sidecarURL: sidecar, options: options)
     }
 }

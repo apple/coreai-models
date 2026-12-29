@@ -145,6 +145,51 @@ class SDPA(nn.Module):
         return final_score
 
 
+class BatchedSDPA(nn.Module):
+    """:class:`SDPA` with every head in one pair of batched matmuls, for GPU programs.
+
+    Same inputs, output and math as :class:`SDPA` (keys scaled before ``Q @ K^T``, additive
+    mask, softmax over the keys), in the iOS layout. :class:`SDPA` splits the heads into
+    separate matmuls for the Neural Engine; a GPU program encodes each of those ops on the CPU
+    on every call, which costs more than the attention itself at one query position. Here the
+    query heads of each key/value head form one batch entry (grouped-query attention), so a
+    call runs two matmuls whatever the head count.
+    """
+
+    def __init__(self, head_dim: int, scale: float | None = None) -> None:
+        super().__init__()
+        self.head_dim = head_dim
+        with torch.device("cpu"):
+            self._scale_factor = nn.Buffer(
+                torch.tensor(head_dim**-0.5 if scale is None else scale), persistent=False
+            )
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        causal_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Shapes as :meth:`SDPA.forward`: query ``(B, H * hd, 1, T)``, key and value
+        ``(B, KV * hd, 1, S)``, mask ``(1, S, 1, T)`` -> ``(B, H * hd, 1, T)``.
+        """
+        batch, _, _, query_len = query.shape
+        hd = self.head_dim
+        n_heads, n_kv_heads, keys = query.shape[1] // hd, key.shape[1] // hd, key.shape[-1]
+        group = n_heads // n_kv_heads
+        # (B, KV, G * T, hd): the query heads that share a key/value head, by position.
+        q = query.reshape(batch, n_kv_heads, group, hd, query_len).transpose(-1, -2)
+        q = q.reshape(batch, n_kv_heads, group * query_len, hd)
+        k = key.reshape(batch, n_kv_heads, hd, keys) * self._scale_factor.to(key.dtype)
+        scores = (q @ k).reshape(batch, n_kv_heads, group, query_len, keys)
+        mask = causal_mask.reshape(1, 1, 1, keys, query_len).transpose(-1, -2)
+        probs = (scores + mask).softmax(-1).reshape(batch, n_kv_heads, group * query_len, keys)
+        out = probs @ value.reshape(batch, n_kv_heads, hd, keys).transpose(-1, -2)
+        out = out.reshape(batch, n_kv_heads, group, query_len, hd).transpose(-1, -2)
+        return out.reshape(batch, n_heads * hd, 1, query_len)
+
+
 #: Largest dimension the accelerator's transposes handle; BlockedSDPA keeps every
 #: transposed key axis within it.
 _MAX_TRANSPOSE_DIM = 65536

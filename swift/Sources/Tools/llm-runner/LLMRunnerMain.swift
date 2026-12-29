@@ -432,6 +432,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @OptionGroup var memoryOptions: MemoryOptions
 
+    @OptionGroup var expertStreaming: ExpertStreamingArguments
+
     @Option(
         name: .customLong("trace-json-output"),
         help: "Latent reasoning: write the trajectory result (output, end_reason, counters, timing) as JSON here.")
@@ -1240,7 +1242,16 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Create inference engine
         CLILogger.log("Creating inference engine...", component: "Main")
 
-        let engineOptions = plainEngineOptions(bundle: bundle)
+        var engineOptions = plainEngineOptions(bundle: bundle)
+        let expertValues = expertStreaming.values
+        if let experts = ExpertStreamingOptions(
+            computeUnit: expertValues.computeUnit, cacheMegabytes: expertValues.cacheMegabytes,
+            policy: expertValues.policy, prefetch: expertValues.prefetch, slotOrder: expertValues.slotOrder,
+            bypassPageCache: !expertValues.pageCache, inputSets: expertValues.inputSets,
+            fillAhead: expertValues.fillAhead)
+        {
+            engineOptions.experts = experts
+        }
 
         measurement?.begin("prepare")
         // Parallel loading: engine compilation + tokenizer are independent.
@@ -1581,6 +1592,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         // Print performance summary
         await PerformanceMetrics.shared.printSummary(verbose: CLILogger.isVerbose)
+        if let streaming = inferenceEngine as? any ExpertStreamingEngine {
+            print("\n🧩 Expert streaming:")
+            for line in streaming.expertStreamingReport { print("   " + line) }
+        }
         // Which CPU sampler implementation sampled the tokens (a backend can hand rows to another).
         if sampler != .default || verbose {
             print(SamplerUsage.snapshot().summary)

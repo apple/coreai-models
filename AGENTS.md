@@ -53,7 +53,8 @@ existing one, or say in the PR why it cannot be reused.
 | RMSNorm, gated MLP             | `primitives/{macos,ios}/rms_norm.py`, `primitives/{macos,ios}/mlp.py`                                                |
 | Attention, masks               | `primitives/{macos,ios}/sdpa.py`, `primitives/ios/bidirectional_sdpa.py`; masks in `primitives/{macos,ios}/cache.py` |
 | KV and SSM caches              | `primitives/{macos,ios}/cache.py`, `primitives/ios/ssm_cache.py`                                                     |
-| Mixture-of-experts layers      | `primitives/macos/switch.py`                                                                                         |
+| Mixture-of-experts layers      | `primitives/macos/switch.py`, `primitives/ios/moe.py`                                                                |
+| MoE routing, token grouping    | `primitives/moe_routing.py`                                                                                          |
 | Causal-LM base, loading        | `models/base.py`                                                                                                     |
 | A decoder layer to start from  | `models/macos/mistral.py`, `models/ios/mistral.py`; each family keeps its own `Attention` and `TransformerBlock`     |
 | Hugging Face download, weights | `hub.py` (download), `_hf.py` (weight files, RoPE config)                                                            |
@@ -66,6 +67,7 @@ existing one, or say in the PR why it cannot be reused.
 | Seeded RNG that matches NumPy or Torch | `CoreAIShared/RNG/`                                                                              |
 | Image preprocessing, `.npy` files      | `CoreAIShared/Image/ImagePreprocessor.swift`, `CoreAIShared/Runtime/NpyArray.swift`              |
 | Sampling, stop sequences               | `CoreAILanguageModels/Samplers/`, `StopSequences` in `DecodingStrategies/DecodingStrategy.swift` |
+| MoE expert cache, prefetch             | `CoreAILanguageModels/Experts/`                                                                  |
 | CLI logging                            | `CoreAIShared/Logger/Logger.swift` (`CLILogger`)                                                 |
 
 The tables name today's files. If one has moved, search the same folders before writing a new
