@@ -824,15 +824,14 @@ def _mutate_diffusion_gemma_state_dict(
 def _load_state_dict_from_hub(
     hf_model_id: str, target_dtype: torch.dtype, num_layers: int | None
 ) -> dict[str, torch.Tensor]:
-    from huggingface_hub import snapshot_download
-
+    from coreai_models.hub import resolve_checkpoint_dir
     from coreai_models.models.base import (
         _build_safetensors_key_index,
         load_tensors_for_keys,
         resolve_safetensors_files,
     )
 
-    model_dir = snapshot_download(
+    model_dir = resolve_checkpoint_dir(
         hf_model_id, allow_patterns=["*.safetensors", "*.safetensors.index.json"]
     )
     sf_files = resolve_safetensors_files(model_dir)

@@ -228,6 +228,93 @@ struct ChatTemplateRenderingTests {
         #expect(try await handleChatCompletion(valid, state: state).status == .tooManyRequests)
     }
 
+    private func errorDetail(_ error: ServerError) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(chatErrorBody(error))
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try #require(object["error"] as? [String: Any])
+    }
+
+    @Test("input_audio content part is rejected with HTTP 400 before queueing, naming type and message index")
+    func inputAudioContentPartRefused() async throws {
+        let body = #"""
+            {"messages":[
+              {"role":"user","content":[{"type":"text","text":"first"}]},
+              {"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}
+            ]}
+            """#
+        let state = try await Self.makeState(maxQueueDepth: 0)
+        let held = try await state.acquireAccess(lane: .batched)
+        defer { held.release() }
+
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+        #expect(try await handleChatCompletion(request, state: state).status == .badRequest)
+
+        let error = await #expect(throws: ServerError.self) {
+            _ = try await prepareStreaming(chatRequest: request, state: state)
+        }
+        let thrown = try #require(error)
+        #expect(thrown.isBadRequest)
+        let detail = try errorDetail(thrown)
+        #expect(detail["type"] as? String == "invalid_request_error")
+        let message = try #require(detail["message"] as? String)
+        #expect(message.contains("messages[1]"))
+        #expect(message.contains("'input_audio'"))
+    }
+
+    @Test(
+        "Unsupported and misspelled content part types are rejected with type and zero-based message index",
+        arguments: ["file", "video_url", "textt", "image"])
+    func unsupportedContentPartTypesRefused(partType: String) async throws {
+        let body = #"{"messages":[{"role":"user","content":[{"type":"\#(partType)"}]}]}"#
+        let state = try await Self.makeState(maxQueueDepth: 1)
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+
+        #expect(try await handleChatCompletion(request, state: state).status == .badRequest)
+
+        let error = await #expect(throws: ServerError.self) {
+            _ = try await prepareStreaming(chatRequest: request, state: state)
+        }
+        let thrown = try #require(error)
+        #expect(thrown.isBadRequest)
+        let detail = try errorDetail(thrown)
+        #expect(detail["type"] as? String == "invalid_request_error")
+        let message = try #require(detail["message"] as? String)
+        #expect(message.contains("messages[0]"))
+        #expect(message.contains("'\(partType)'"))
+    }
+
+    @Test("Valid text and image_url content parts pass validation and render unchanged")
+    func validContentPartsAccepted() async throws {
+        let objectURL = try ImageInputTests.pngURL(width: 1)
+        let stringURL = try ImageInputTests.pngURL(width: 2)
+        let body = #"""
+            {"messages":[
+              {"role":"user","content":[{"type":"text","text":"hello"}]},
+              {"role":"user","content":[
+                {"type":"text","text":"look"},
+                {"type":"image_url","image_url":{"url":"\#(objectURL)"}},
+                {"type":"text","text":"and"},
+                {"type":"image_url","image_url":"\#(stringURL)"}
+              ]}
+            ]}
+            """#
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+        try checkContentParts(request)
+        #expect(request.messages[0].content.textContent == "hello")
+        #expect(request.messages[1].content.imageDataURLs == [objectURL, stringURL])
+
+        let textOnly = #"{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#
+        #expect(try await render(textOnly) == "[user]hello\n")
+
+        let state = try await ImageInputTests.makeState(
+            engine: StubImageEngine(), template: ImageInputTests.partsTemplate)
+        let prompt = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: "s")
+        let image = Int(ImageInputTests.imageTokenId)
+        #expect(prompt.tokens.split { $0 != image }.map(\.count) == [2, 3])
+        #expect(state.tokenizer.decode(tokens: prompt.tokens.filter { $0 != image }) == "[user]hello[user]lookand")
+        #expect(try #require(prompt.images).joined.tokenCount == 5)
+    }
+
     @Test("A request the chat template refuses with raise_exception is a 400 with its message, not a plain-text prompt")
     func templateFailureIsBadRequest() async throws {
         // As Qwen4's template does for a reasoning_effort it does not know.

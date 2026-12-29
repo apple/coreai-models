@@ -262,6 +262,27 @@ class TestBlockedSDPA:
         monkeypatch.setattr(sdpa, "_MAX_TRANSPOSE_DIM", 2 * 32)
         self._check(3 * 32, 3 * 32 - 8, precision)
 
+    @pytest.mark.parametrize("mask_value", [-40000.0, -65504.0])
+    @pytest.mark.parametrize("precision", [torch.float32, torch.float16])
+    def test_masked_first_block(self, precision: torch.dtype, mask_value: float) -> None:
+        """A fully masked first block gives a row no weight to divide by. A padded query column
+        (every block masked) must stay finite, and a later live block must merge as usual."""
+        torch.manual_seed(0)
+        head_dim, n_heads, n_kv, block, ctx = 16, 4, 2, 32, 3 * 32
+        # Every raw score is -128, so exp underflows on a masked key with either mask value.
+        query = torch.ones(1, n_heads * head_dim, 1, 2, dtype=precision)
+        key = torch.full((1, n_kv * head_dim, 1, ctx), -32.0, dtype=precision)
+        value = torch.randn(1, n_kv * head_dim, 1, ctx, dtype=precision)
+        causal_mask = torch.zeros(1, ctx, 1, 2, dtype=precision)
+        causal_mask[:, :, :, 0] = mask_value
+        causal_mask[:, :block, :, 1] = mask_value
+
+        got = BlockedSDPA(head_dim=head_dim, block_size=block)(query, key, value, causal_mask)
+        expected = self.reference(query, key, value, causal_mask, head_dim)
+        assert_close(got[..., 0], torch.zeros_like(got[..., 0]))
+        atol = 2e-3 if precision == torch.float16 else 1e-5
+        assert_close(got[..., 1].float(), expected[..., 1], atol=atol, rtol=0)
+
     def test_fp16_merge_does_not_overflow(self) -> None:
         """With uniform scores the block-scaled denominator grows by sqrt(block) per block, so
         across many blocks the old (o * prev + pv) / den form passes the fp16 max; the scaled

@@ -239,12 +239,13 @@ def test_export_save_tokenizer_fallback_copies_files() -> None:
 
         fake_transformers.AutoTokenizer = _AutoTok
         fake_hub = types.ModuleType("huggingface_hub")
-        fake_hub.snapshot_download = lambda *a, **k: src
+        fake_hub.snapshot_download = lambda repo_id, **k: {"some/model": src}[repo_id]
         with mock.patch.dict(
             sys.modules, {"transformers": fake_transformers, "huggingface_hub": fake_hub}
         ):
-            export_dg._save_tokenizer("some/model", Path(dst))
-        assert (Path(dst) / "tokenizer.json").exists()
+            for name, model in {"from_hub": "some/model", "from_directory": src}.items():
+                export_dg._save_tokenizer(model, Path(dst, name))
+                assert Path(dst, name, "tokenizer.json").exists()
 
 
 def test_export_main_mocked() -> None:

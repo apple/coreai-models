@@ -54,6 +54,33 @@ struct LLMRunnerArgumentTests {
         }
     }
 
+    @Test(
+        "--json-schema with an option whose path ignores the schema is refused, naming the option",
+        arguments: [
+            ["--image", "photo.jpg"], ["--video", "clip.mp4"], ["--batch-prototype", "2"],
+            ["--continuation", "a", "--save-logits", "out.json"],
+        ])
+    func refusesJSONSchemaConflicts(option: [String]) throws {
+        let constrained = ["--model", "bundle", "--prompt", "q", "--json-schema", "{}"]
+        #expect(try LLMRunner.parse(constrained).jsonSchema == "{}")
+        #expect {
+            try LLMRunner.parse(constrained + option)
+        } throws: { error in
+            LLMRunner.message(for: error).contains("--json-schema cannot be used with \(option[0])")
+        }
+    }
+
+    @Test(
+        "--json-schema is accepted on the paths that apply it",
+        arguments: [
+            ["--raw-tokens", "context.json", "--raw-continuation", "continuation.json", "--save-logits", "out.json"],
+            ["--prompt", "q", "--image", "photo.jpg", "--prompt-lookup", "--sampling-strategy", "greedy"],
+        ])
+    func acceptsJSONSchemaWhereApplied(options: [String]) throws {
+        let runner = try LLMRunner.parse(["--model", "bundle", "--json-schema", "{}"] + options)
+        #expect(runner.jsonSchema == "{}")
+    }
+
     private static let base = LatentReasoningConfig(
         latentOpenTokenId: 1, latentCloseTokenId: 2, thinkOpenTokenId: 3, thinkCloseTokenId: 4, eosTokenIds: [0])
 
@@ -316,6 +343,37 @@ struct LLMRunnerArgumentTests {
 
         let unset = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"])
         #expect(unset.imageStrategyIgnoredWarning(tokenMerge: .decoderGather) == nil)
+    }
+
+    @Test("speculative decoding refuses each sampling flag it cannot apply, naming it")
+    func speculativeRefusesSamplingFlags() throws {
+        for mode in [["--speculative"], ["--prompt-lookup"], ["--draft-model", "draft"]] {
+            let speculating = ["--model", "bundle", "--prompt", "q"] + mode
+            for (flag, value) in [
+                ("--top-k", "40"), ("--top-p", "0.9"), ("--min-p", "0.05"), ("--repetition-penalty", "1.3"),
+            ] {
+                do {
+                    _ = try LLMRunner.parse(speculating + [flag, value])
+                    Issue.record("\(mode) should refuse \(flag)")
+                } catch {
+                    #expect("\(error)".contains("\(flag) cannot be used with speculative decoding"), "\(error)")
+                }
+            }
+            #expect(throws: Never.self) {
+                try LLMRunner.parse(speculating + ["--temperature", "0.7", "--seed", "7"])
+            }
+        }
+    }
+
+    @Test("--seed reaches the sampling configuration of a speculative run only")
+    func onlySpeculativeSamplingTakesSeed() throws {
+        let seeded = ["--model", "bundle", "--prompt", "q", "--temperature", "0.7", "--seed", "7"]
+        // The pipelined engine and the bnns sampler refuse a seeded configuration.
+        for flags in [["--inference-engine-variant", "coreai-pipelined"], ["--sampler", "bnns"]] {
+            #expect(try LLMRunner.parse(seeded + flags).parseSamplingStrategy().seed == nil)
+        }
+        let speculative = try LLMRunner.parse(seeded + ["--prompt-lookup"])
+        #expect(try speculative.parseSamplingStrategy(seed: speculative.seed).seed == 7)
     }
 
     @Test("speculative decoding refuses a target or draft bundle that declares language.ngram_hash")
