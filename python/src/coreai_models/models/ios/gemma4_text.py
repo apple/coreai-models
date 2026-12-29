@@ -153,16 +153,21 @@ class RMSNormNoScale(nn.Module):
 
 def _rms_norm(config, dim: int, eps: float) -> nn.Module:
     """RMSNorm over the last axis. Native-quantized (QAT) checkpoints use the float16-overflow-safe
-    max-abs form: their activations exceed the ~256 magnitude past which squaring overflows."""
+    max-abs form: their activations exceed the ~256 magnitude past which squaring overflows.
+
+    The max-abs form keeps its folded ``eps`` constant a normal float16 value (``scaled_eps``).
+    ``per_layer_projection_norm`` sees activations with an RMS near 1e-3, where ``eps = 1e-6``
+    is a large part of the denominator, so an ``eps`` that is not applied exactly normalizes
+    them far off."""
     if _uses_native_quantization(config):
-        return MaxAbsRMSNorm(dim, eps=eps)
+        return MaxAbsRMSNorm(dim, eps=eps, scaled_eps=True)
     return RMSNorm(dim, eps=eps)
 
 
 def _rms_norm_no_scale(config, eps: float) -> nn.Module:
     """``_rms_norm`` without a learnable scale."""
     if _uses_native_quantization(config):
-        return MaxAbsRMSNormNoScale(eps=eps)
+        return MaxAbsRMSNormNoScale(eps=eps, scaled_eps=True)
     return RMSNormNoScale(eps=eps)
 
 

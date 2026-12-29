@@ -47,6 +47,7 @@ from coreai_models.models.ios.gemma4_text import (  # noqa: E402
     _native_mlp_nbits,
     _native_module_name,
     _native_ple_table,
+    _rms_norm,
     sliding_ring_size,
 )
 from coreai_models.primitives.ios.quantization import (  # noqa: E402
@@ -55,8 +56,10 @@ from coreai_models.primitives.ios.quantization import (  # noqa: E402
     unpack_signed_subbyte,
     unpack_unsigned_subbyte,
 )
+from coreai_models.primitives.ios.rms_norm import MaxAbsRMSNormNoScale, RMSNorm  # noqa: E402
 from coreai_models.primitives.ios.rope import RoPECache  # noqa: E402
 from tests._runner_infra._deps import _hf_hub_reachable  # noqa: E402
+from tests._runner_infra.testing_utils import run_compare_coreai  # noqa: E402
 
 DTYPE = torch.float32
 NEG = float("-inf")
@@ -657,6 +660,44 @@ def test_untied_lm_head_needs_a_native_quantized_checkpoint():
     cfg.tie_word_embeddings = False
     with pytest.raises(NotImplementedError, match="untied lm_head"):
         Gemma4Extend(cfg)
+
+
+def test_native_quantized_norms_fold_eps_to_a_normal_float16():
+    """Every max-abs RMSNorm of a native-quantized decoder folds its ``eps`` into a constant that
+    is a normal float16 value; ``eps = 1e-6`` itself is a float16 subnormal."""
+    cfg = _make_config()
+    cfg.native_quantized = True
+    model = Gemma4ForCausalLMForiOS(cfg, model_device="meta").half()
+    norms = [m for m in model.modules() if isinstance(m, MaxAbsRMSNormNoScale)]
+    assert model.extend.model.per_layer_projection_norm in norms
+    tiny = torch.finfo(torch.float16).tiny
+    for norm in norms:
+        assert norm.eps == cfg.rms_norm_eps
+        assert float(norm._eps_sqrt * norm._eps_sqrt) >= tiny
+    assert cfg.rms_norm_eps < tiny
+
+    cfg.native_quantized = False
+    assert isinstance(_rms_norm(cfg, 16, cfg.rms_norm_eps), RMSNorm)
+
+
+def test_native_quantized_ple_projection_norm_matches_float32_in_core_ai():
+    """The PLE projection norm normalizes activations with an RMS near 1.5e-3 (the scaled
+    per-layer projection of the token embeddings), where ``eps`` is a large part of the
+    denominator."""
+    cfg = _make_config()
+    cfg.native_quantized = True
+    torch.manual_seed(0)
+    norm = _rms_norm(cfg, 256, cfg.rms_norm_eps).eval()
+    with torch.no_grad():
+        norm.weight.uniform_(0.5, 1.5)
+    x = torch.randn(1, 8, 35, 256) * 1.5e-3
+    x[0, :, ::5] *= 0.2  # rows with an RMS of 3e-4
+    with torch.no_grad():
+        want = x.double() * torch.rsqrt(x.double().pow(2).mean(-1, keepdim=True) + 1e-6)
+        torch.testing.assert_close(
+            norm.half()(x.half()).double(), want * norm.weight.double(), atol=1e-2, rtol=1e-2
+        )
+    run_compare_coreai(model=norm, inputs=x, use_fp16_precision=True, atol=2e-2, rtol=2e-2)
 
 
 def test_native_widths_must_cover_the_checkpoint():
