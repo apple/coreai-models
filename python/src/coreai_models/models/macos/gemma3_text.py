@@ -13,7 +13,7 @@ from coreai_models._hf import resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.rms_norm import RMSNormPlusOne as Gemma3RMSNorm
-from coreai_models.primitives.macos.rope import RoPE
+from coreai_models.primitives.macos.rope import initialize_rope
 from coreai_models.primitives.macos.sdpa import SDPA
 
 USE_FUSED_KV = True
@@ -59,7 +59,12 @@ class Attention(nn.Module):
         self.n_kv_heads = n_kv_heads = config.num_key_value_heads
         self.head_dim = head_dim = getattr(config, "head_dim", dim // n_heads)
 
-        is_local = (layer_idx + 1) % config._sliding_window_pattern != 0
+        # Hugging Face picks the mask and the RoPE of a layer from `layer_types`. It can differ
+        # from `_sliding_window_pattern`, which falls back to 6 when the config leaves it out.
+        layer_type = config.layer_types[layer_idx]
+        if layer_type not in ("sliding_attention", "full_attention"):
+            raise ValueError(f"unsupported layer type: {layer_type}")
+        is_local = layer_type == "sliding_attention"
         self.sdpa = SDPA(
             scale=config.query_pre_attn_scalar**-0.5,
             window_size=config.sliding_window if is_local else 0,
@@ -71,25 +76,22 @@ class Attention(nn.Module):
         # dicts under `config.rope_parameters` (keyed by `sliding_attention`
         # and `full_attention`). Read from the nested layout first, fall back
         # to the legacy flat attributes.
-        attn_key = "sliding_attention" if is_local else "full_attention"
         nested = getattr(config, "rope_parameters", None) or {}
-        nested_attn = nested.get(attn_key) if isinstance(nested, dict) else None
+        nested_attn = nested.get(layer_type) if isinstance(nested, dict) else None
         if isinstance(nested_attn, dict):
             base = nested_attn.get("rope_theta")
-            rope_type = nested_attn.get("rope_type", "default")
-            rope_factor = nested_attn.get("factor", 1.0) if rope_type == "linear" else 1.0
+            scaling = nested_attn
         else:
             legacy_attr = "rope_local_base_freq" if is_local else "rope_theta"
             base = getattr(config, legacy_attr, None) or resolve_rope_theta(config)
-            scaling = getattr(config, "rope_scaling", None)
-            if isinstance(scaling, dict) and scaling.get("rope_type") == "linear":
-                rope_factor = scaling.get("factor", 1.0)
-            else:
-                rope_factor = 1.0
+            # The flat `rope_scaling` applies to the global layers only.
+            scaling = None if is_local else getattr(config, "rope_scaling", None)
 
-        self.rope = RoPE(
-            base=base,
-            scale=1.0 if is_local else float(1 / rope_factor),
+        # Only YaRN needs `dims`. The other types leave it out, so their exported RoPE op does not
+        # change.
+        is_yarn = scaling is not None and scaling.get("rope_type") == "yarn"
+        self.rope = initialize_rope(
+            dims=head_dim if is_yarn else None, base=base, scaling_config=scaling
         )
 
         self.qkv_proj = nn.Linear(
@@ -244,7 +246,10 @@ class Gemma3ForCausalLM(BaseForCausalLM):
             # `None` rather than having no leaf nodes whatsoever. Remedied with
             # empty tuple.
             return ()
-        return self.lm_head(out)
+        logits = self.lm_head(out)
+        if (cap := self.config.final_logit_softcapping) is not None:
+            logits = torch.tanh(logits / cap) * cap
+        return logits
 
     @override
     def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:

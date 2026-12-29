@@ -168,6 +168,7 @@ class YarnRoPE(torch.nn.Module):
         mscale=1,
         mscale_all_dim=0,
         truncate: bool = True,
+        attention_factor: float | None = None,
     ) -> None:
         super().__init__()
 
@@ -201,9 +202,13 @@ class YarnRoPE(torch.nn.Module):
         # model structure.
         with torch.device("cpu"):
             self.dims = dims
-            self.mscale = yarn_get_mscale(scaling_factor, mscale) / yarn_get_mscale(
-                scaling_factor, mscale_all_dim
-            )
+            # An explicit attention_factor replaces the one derived from the scaling factor.
+            if attention_factor is not None:
+                self.mscale = attention_factor
+            else:
+                self.mscale = yarn_get_mscale(scaling_factor, mscale) / yarn_get_mscale(
+                    scaling_factor, mscale_all_dim
+                )
             freq_extra = base ** (torch.arange(0, dims, 2, dtype=torch.float32) / dims)
             freq_inter = scaling_factor * freq_extra
             low, high = yarn_find_correction_range()
@@ -364,6 +369,7 @@ def initialize_rope(
                     "beta_slow",
                     "mscale",
                     "mscale_all_dim",
+                    "attention_factor",
                 ]
                 if key in scaling_config
             }
