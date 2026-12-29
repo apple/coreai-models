@@ -39,7 +39,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// default, and then the response has neither and generation records nothing.
     public let returnTokenIds: Bool?
     /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
-    /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
+    /// usage. Nil when the request has no `stream_options` or sends it as `null`; an object is only
+    /// allowed with `stream: true`.
     public let includeUsage: Bool?
 
     enum CodingKeys: String, CodingKey {
