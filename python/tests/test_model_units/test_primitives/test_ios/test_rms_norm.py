@@ -11,13 +11,19 @@ import torch
 from coreai_models.primitives.ios.rms_norm import MaxAbsRMSNorm, MaxAbsRMSNormNoScale
 
 
-@pytest.mark.parametrize("scaled_eps", [False, True])
 @pytest.mark.parametrize("floor", ["clamp", "add"])
-@pytest.mark.parametrize("peak", [0.0, 1e-7, 1e-5, 1e-3, 3.9e-3, 4e-3, 1.0, 1e2, 1e4, 6e4])
+# Without ``scaled_eps`` the floor stays 1e-4, so the eps term of an ``eps`` above
+# ``(256 * 1e-4)^2`` can overflow below the floor; only ``scaled_eps`` raises the floor for it.
+@pytest.mark.parametrize(
+    ("eps", "scaled_eps"),
+    [(eps, False) for eps in (1e-8, 1e-7, 1e-6, 1e-5)]
+    + [(eps, True) for eps in (1e-8, 1e-7, 1e-6, 1e-5, 1e-3, 0.1)],
+)
+# 0 to 5e-5 are below the 1e-4 floor of max|x|.
+@pytest.mark.parametrize("peak", [0.0, 1e-7, 1e-5, 5e-5, 1e-3, 3.9e-3, 4e-3, 1.0, 1e2, 1e4, 6e4])
 def test_float16_max_abs_rms_norm_matches_float32_across_magnitudes(
-    peak: float, floor: str, scaled_eps: bool
+    peak: float, eps: float, floor: str, scaled_eps: bool
 ) -> None:
-    eps = 1e-6
     x = torch.randn(8, 256, generator=torch.Generator().manual_seed(0))
     x = x / x.abs().amax(1, keepdim=True) * peak
     x16 = x.half()
@@ -58,14 +64,34 @@ def test_unknown_floor_is_rejected() -> None:
         MaxAbsRMSNormNoScale(floor="max")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("eps", [1e-8, 1e-6, 1e-5, 1e-3, 0.1])
-def test_scaled_eps_keeps_its_folded_constant_a_float16_normal(eps: float) -> None:
+#: ``eps`` from 1e-12 to 0.1.
+_EPS_SWEEP = [10.0**e for e in range(-12, 0)] + [3e-9, 3e-7, 3e-5, 3e-3]
+#: Edges of the ``scaled_eps`` regimes: below ``2**-28`` no shift makes the folded constant a
+#: normal float16; from ``2**-14`` on no shift is needed; above ``0.0128**2`` the floor rises.
+_EPS_EDGES = [2.0**-28, 2.0**-14, 0.0128**2]
+
+
+@pytest.mark.parametrize("eps", _EPS_SWEEP + _EPS_EDGES)
+def test_scaled_eps_keeps_its_constants_normal_and_its_eps_term_finite(eps: float) -> None:
     norm = MaxAbsRMSNormNoScale(eps, scaled_eps=True).half()
-    scaled = float(norm._eps_sqrt)
-    # Compilers fold the squared buffer into a constant; it must not be a float16 subnormal.
-    assert scaled * scaled >= torch.finfo(torch.float16).tiny
-    assert scaled == pytest.approx(eps**0.5 * 2.0**norm._eps_shift, rel=1e-3)
-    assert norm._eps_shift == 0 or scaled < 2.0**-5
+    c = float(norm._eps_sqrt)  # the float16 value of s * sqrt(eps)
+    s = 2.0**norm._eps_shift
+    floor = norm._floor.half()
+    assert c == pytest.approx(eps**0.5 * s, rel=1e-3)
+    assert 0 <= norm._eps_shift <= 7
+    # Compilers fold ``(c / m)^2`` into ``c^2 * (1 / m)^2``: ``c^2`` must not be a float16
+    # subnormal. No shift with a finite ``s^2`` reaches that below ``eps = 2**-28``.
+    tiny = torch.finfo(torch.float16).tiny
+    if eps >= 2.0**-28:
+        assert c * c >= tiny
+    else:
+        assert norm._eps_shift == 7
+    assert norm._eps_shift == 0 or eps**0.5 * s < 2.0**-6
+    # Both terms under the rsqrt stay at most 2**14 for every ``m >= floor``, ``|xn| <= 1``.
+    assert float(floor) >= 1e-4
+    eps_term = (norm._eps_sqrt.half() / floor) * (norm._eps_sqrt.half() / floor)
+    assert float(eps_term) <= 2.0**14
+    assert s * s <= 2.0**14
 
 
 @pytest.mark.parametrize("axis", [-1, -3])
@@ -83,14 +109,20 @@ def test_scaled_eps_matches_the_plain_form(axis: int) -> None:
         torch.testing.assert_close(scaled(x), want, rtol=1e-6, atol=0)
 
 
-def test_set_eps_updates_the_scaled_buffer() -> None:
+def test_set_eps_updates_the_scaled_buffers() -> None:
     norm = MaxAbsRMSNormNoScale(1e-6, scaled_eps=True)
-    assert norm._eps_shift == 4
+    assert norm._eps_shift == 3
+    assert float(norm._eps_sqrt) == pytest.approx(8e-3)
+    assert float(norm._floor) == pytest.approx(1e-4)
     norm.set_eps(1e-6 * 256**2)  # a power-of-two input rescale of 256
     assert norm.eps == pytest.approx(0.065536)
     assert norm._eps_shift == 0
     assert float(norm._eps_sqrt) == pytest.approx(0.256)
+    assert float(norm._floor) == pytest.approx(0.256 / 2**7)
     plain = MaxAbsRMSNormNoScale(1e-6)
     plain.set_eps(4e-6)
     assert plain._eps_shift == 0
     assert float(plain._eps_sqrt) == pytest.approx(2e-3)
+    assert float(plain._floor) == pytest.approx(1e-4)
+    plain.set_eps(0.1)  # the floor rises only with scaled_eps
+    assert float(plain._floor) == pytest.approx(1e-4)
