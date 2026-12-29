@@ -511,3 +511,16 @@ def test_example_reads_mrope_from_either_metadata_shape(language):
         positions, head_dim=16, rope_theta=500000.0, mrope_section=[2, 3, 3], dtype=torch.float64
     )
     np.testing.assert_allclose(np.cos(angles), expected.numpy(), rtol=0, atol=1e-6)
+
+
+def test_example_refuses_interleaved_mrope():
+    example = runpy.run_path(str(READ_IMAGE))
+    positions = mrope_position_ids([5, 6, *[IMAGE_TOKEN] * 6, 7, 8], IMAGE_TOKEN, (2, 3))
+    mrope = {
+        "rotary_dim": 16,
+        "rope_theta": 500000.0,
+        "mrope_section": [2, 3, 3],
+        "mrope_interleaved": True,
+    }
+    with pytest.raises(ValueError, match="contiguous"):
+        example["mrope_angles"](positions.numpy(), mrope)
