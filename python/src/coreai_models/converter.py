@@ -60,6 +60,7 @@ def export_stateless(
     Raises:
         ValueError: If ``input_names`` or ``dynamic_shapes`` disagrees in length with
             ``dummy_inputs``.
+        ValueError: If one tensor is passed for two of ``dummy_inputs``.
     """
     # This path traces positionally (args=), so all three tuples are bound by order
     # and a length mismatch misbinds silently. A dynamic spec would land on the
@@ -107,15 +108,19 @@ def make_converter(
 
 
 def _check_distinct_args(args: tuple[torch.Tensor, ...], input_names: Sequence[str]) -> None:
+    # torch.export de-duplicates sample inputs by tensor identity: one tensor object passed for
+    # two inputs gets every use bound to one placeholder, and the other input is ignored. Distinct
+    # tensors that share storage (views, overlapping or disjoint slices) keep separate placeholders
+    # and convert correctly, so only identity is checked.
     seen: dict[int, int] = {}
     for i, arg in enumerate(args):
-        if not isinstance(arg, torch.Tensor) or arg.numel() == 0:
+        if not isinstance(arg, torch.Tensor):
             continue
-        key = arg.untyped_storage().data_ptr()
+        key = id(arg)
         if key in seen:
             names = [input_names[j] if j < len(input_names) else str(j) for j in (seen[key], i)]
             raise ValueError(
-                f"sample inputs {names[0]!r} and {names[1]!r} share memory; pass separate "
+                f"sample inputs {names[0]!r} and {names[1]!r} are the same tensor; pass separate "
                 "tensors (torch.export would bind both names to one input)"
             )
         seen[key] = i
@@ -139,8 +144,8 @@ def add_function(
     defaults to Core AI's table.
 
     Raises:
-        ValueError: If two of ``args`` share memory. ``torch.export`` then binds every use of
-            them to one of the inputs, and the other input is ignored by the program.
+        ValueError: If one tensor is passed for two of ``args``. ``torch.export`` then binds every
+            use of them to one of the inputs, and the other input is ignored by the program.
     """
     _check_distinct_args(args, input_names)
     module.eval()
