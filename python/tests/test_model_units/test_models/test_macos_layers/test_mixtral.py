@@ -1074,6 +1074,7 @@ class TestMixtralLayers:
             assert proj.weight.dtype == mx.bfloat16
 
     @staticmethod
+    @pytest.mark.flaky(reruns=0)
     def test_bf16_expert_cancellation() -> None:
         """Reproduce the stable-route mismatch at token 0, channel 9 (#662)."""
         with torch.random.fork_rng(devices=[]):

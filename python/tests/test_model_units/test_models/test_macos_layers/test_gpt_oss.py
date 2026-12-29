@@ -1027,6 +1027,7 @@ class TestGptOssLayers:
         TestGptOssLayers._check_layer(model_class, precision)
 
     @staticmethod
+    @pytest.mark.flaky(reruns=0)
     @pytest.mark.parametrize("seed", [1290, 4216])
     def test_bf16_transformer_rounding(seed: int) -> None:
         """Reproduce near-zero residuals on rows where the experts agree."""
