@@ -31,7 +31,12 @@ final class ScriptedEngine: InferenceEngine, @unchecked Sendable {
     }
 
     let config = Config(maxContextLength: 4096)
+    let supportsLogits: Bool
     var script: [Int32] = []
+
+    init(supportsLogits: Bool = false) {
+        self.supportsLogits = supportsLogits
+    }
 
     func generate(
         with input: [TokenId], samplingConfiguration: SamplingConfiguration, inferenceOptions: InferenceOptions

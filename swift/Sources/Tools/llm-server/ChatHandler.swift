@@ -589,8 +589,11 @@ func prepareStreaming(
     }
     let chatTemplateKwargs: [String: JSONValue]?
     if outputSchema != nil, let kwargs = chatRequest.chatTemplateKwargs {
+        // Strip canonical thinking overrides so `promptReasoningEffort` can keep `enable_thinking: false`
+        // without triggering a validation conflict, while preserving disabling values and custom kwargs.
         let filtered = kwargs.filter { key, value in
-            !(key == "enable_thinking" && value != .bool(false)) && key != "reasoning_effort"
+            !(key == "enable_thinking" && value != .bool(false))
+                && !(key == "reasoning_effort" && !isDisablingReasoningEffort(value))
         }
         if filtered.count != kwargs.count {
             CLILogger.log(
@@ -611,6 +614,21 @@ func prepareStreaming(
         additionalEosTokenIds: state.config.additionalEosTokenIds
     )
     try requireSchemaSupport(outputSchema, forTools: toolCallMode.forcedSchema != nil, state: state)
+    let promptOpensReasoning = ThinkTagParser.promptOpensReasoning(
+        promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat)
+    // Constrained replies must emit JSON from token 0. If user-supplied `chat_template_kwargs`
+    // (such as template-specific switches like `thinking: true`) caused the prompt to open a
+    // reasoning block that would not open without those kwargs, refuse the request rather than
+    // silently dropping arbitrary kwargs or priming the model to reason before a constrained token.
+    // Templates that independently open reasoning by default stay accepted (relying on
+    // `hasOutputSchema` / `isRaw` reply handling) so unrelated custom kwargs are not rejected.
+    if outputSchema != nil, promptOpensReasoning, let kwargs = chatTemplateKwargs, !kwargs.isEmpty,
+        try !promptOpensReasoningWithoutTemplateKwargs(chatRequest, reasoningEffort: reasoningEffort, state: state)
+    {
+        throw ServerError.badRequest(
+            "chat_template_kwargs left the prompt inside a reasoning block, which is incompatible with "
+                + "schema-constrained output; disable thinking in chat_template_kwargs")
+    }
     let input: Input = .tokens(promptTokens)
 
     guard promptTokens.count < state.config.maxContextLength else {
@@ -634,8 +652,7 @@ func prepareStreaming(
         decoderOptions: DecoderOptions(
             stopSequences: stopSequences, recordTokenIds: chatRequest.returnTokenIds == true),
         requestMaxTokens: requestMaxTokens, prefixReuseTokens: prefixReused,
-        promptOpensReasoning: ThinkTagParser.promptOpensReasoning(
-            promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat),
+        promptOpensReasoning: promptOpensReasoning,
         toolCallMode: toolCallMode, outputSchema: outputSchema)
 }
 
@@ -644,6 +661,37 @@ func prepareStreaming(
 /// opening a reasoning block the reply never closes.
 func promptReasoningEffort(_ requested: String?, hasOutputSchema: Bool) -> String? {
     hasOutputSchema && !ReasoningEffort.disablesThinking(requested) ? ReasoningEffort.none : requested
+}
+
+private func isDisablingReasoningEffort(_ value: JSONValue) -> Bool {
+    guard case .string(let effort) = value else { return false }
+    return ReasoningEffort.disablesThinking(effort)
+}
+
+/// Whether rendering `chatRequest` without `chat_template_kwargs` already opens a reasoning block.
+///
+/// Used for schema-constrained replies so unrelated custom `chat_template_kwargs` are not blamed
+/// when the template itself opens reasoning by default. Avoids re-encoding images on multimodal inputs.
+private func promptOpensReasoningWithoutTemplateKwargs(
+    _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState
+) throws -> Bool {
+    func opens(_ images: ImagePartRendering) throws -> Bool? {
+        let tokens = try tokenizeMessages(
+            chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
+            chatTemplateKwargs: nil, tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection,
+            images: images, templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
+        if case .parts = images, tokens.isEmpty { return nil }
+        return ThinkTagParser.promptOpensReasoning(
+            tokens, tokenizer: state.tokenizer, format: state.thinkingFormat)
+    }
+    guard chatRequest.hasImageInput else {
+        return try opens(.omitted) ?? false
+    }
+    if let opensForParts = try opens(.parts(infos: [])) {
+        return opensForParts
+    }
+    let imageCount = chatRequest.messages.reduce(0) { $0 + $1.content.imageDataURLs.count }
+    return try opens(.text(Array(repeating: "", count: imageCount))) ?? false
 }
 
 /// Token stream and start time of a streaming decode. On the batched lane the request is already in

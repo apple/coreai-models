@@ -150,10 +150,37 @@ struct ReasoningEffortTests {
 
     @Test("mergedTemplateContext merges matching kwargs and rejects conflicts")
     func mergedContext() throws {
+        let noneOnly = try ReasoningEffort.mergedTemplateContext(reasoningEffort: "none", chatTemplateKwargs: nil)
+        #expect((noneOnly["enable_thinking"] as? Bool) == false)
+        #expect(noneOnly["reasoning_effort"] == nil)
+
         let agreed = try ReasoningEffort.mergedTemplateContext(
-            reasoningEffort: "none", chatTemplateKwargs: ["enable_thinking": .bool(false), "custom": .string("v")])
+            reasoningEffort: "none",
+            chatTemplateKwargs: [
+                "enable_thinking": .bool(false),
+                "thinking": .bool(false),
+                "custom": .string("v"),
+            ])
         #expect((agreed["enable_thinking"] as? Bool) == false)
+        #expect((agreed["thinking"] as? Bool) == false)
         #expect((agreed["custom"] as? String) == "v")
+        #expect(agreed["reasoning_effort"] == nil)
+
+        let explicitNoneKwarg = try ReasoningEffort.mergedTemplateContext(
+            reasoningEffort: " none ",
+            chatTemplateKwargs: [
+                "enable_thinking": .bool(false),
+                "reasoning_effort": .string(" None "),
+                "custom": .string("v"),
+            ])
+        #expect((explicitNoneKwarg["enable_thinking"] as? Bool) == false)
+        #expect((explicitNoneKwarg["reasoning_effort"] as? String) == " None ")
+        #expect((explicitNoneKwarg["custom"] as? String) == "v")
+
+        let customThinking = try ReasoningEffort.mergedTemplateContext(
+            reasoningEffort: nil, chatTemplateKwargs: ["thinking": .bool(true), "custom": .string("v")])
+        #expect((customThinking["thinking"] as? Bool) == true)
+        #expect((customThinking["custom"] as? String) == "v")
 
         let highAgreed = try ReasoningEffort.mergedTemplateContext(
             reasoningEffort: "high",
