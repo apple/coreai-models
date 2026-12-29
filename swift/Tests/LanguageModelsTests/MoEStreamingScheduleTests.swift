@@ -10,32 +10,7 @@ import Testing
 
 @Suite("Streaming MoE schedule")
 struct MoEStreamingScheduleTests {
-    @Test("programs.json carries the decode schedule with its state slots and expert layers")
-    func scheduleDecodes() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("schedule-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let json = """
-            {"programs": [{"asset": "model_0.aimodel"}], "schedule": [
-              {"function": "moe_block_0", "kv_slot": 0, "conv_slot": 0, "loop_pass": 0, "layer": 0, "expert_layer": null},
-              {"function": "moe_loop_block_6", "kv_slot": 18, "conv_slot": 18, "loop_pass": 2, "layer": 6,
-               "expert_layer": 17},
-              {"function": "moe_head", "kv_slot": null, "conv_slot": 48, "loop_pass": 0, "layer": null,
-               "expert_layer": 23}]}
-            """
-        try Data(json.utf8).write(to: directory.appendingPathComponent("programs.json"))
-        let manifest = try #require(
-            try MoEStreamingEngine.manifest(besides: directory.appendingPathComponent("m.aimodel")))
-        let schedule = try #require(manifest.schedule)
-        #expect(
-            schedule == [
-                .init(function: "moe_block_0", kvSlot: 0, convSlot: 0, expertLayer: nil),
-                .init(function: "moe_loop_block_6", kvSlot: 18, convSlot: 18, expertLayer: 17),
-                .init(function: "moe_head", kvSlot: nil, convSlot: 48, expertLayer: 23),
-            ])
-    }
-
-    @Test("Without a schedule, block L takes layer L - 1's experts and every block shares the caches")
+    @Test("Block L takes layer L - 1's experts, and the head takes the last layer's")
     func defaultSchedule() throws {
         let sidecar = ExpertSidecarConfig(
             numLayers: 2, numExperts: 8, topK: 2, normTopKProb: true, hidden: 64, expertIntermediate: 64, group: 64,
@@ -45,9 +20,29 @@ struct MoEStreamingScheduleTests {
         #expect(schedule.map(\.function) == ["moe_block_0", "moe_block_1", "moe_block_2", "moe_head"])
         // Layer 0 is dense (no experts in the sidecar); the head takes the last layer's.
         #expect(schedule.map(\.expertLayer) == [nil, nil, 1, 2])
-        #expect(schedule.allSatisfy { $0.kvSlot == nil && $0.convSlot == nil })
         #expect(throws: InferenceRuntimeError.self) {
             try MoEStreamingEngine.defaultSchedule(functionNames: ["moe_head"], sidecar: sidecar)
+        }
+    }
+
+    @Test("experts.json that lists a layer the program has no block for, or no layer, is refused")
+    func defaultScheduleRefusesMissingLayers() throws {
+        let names: Set<String> = ["moe_block_0", "moe_block_1", "moe_block_2", "moe_head"]
+        // Model layer 3 would need moe_block_3 (or the head after it): the program has three blocks.
+        let beyond = ExpertSidecarConfig(
+            numLayers: 2, numExperts: 8, topK: 2, normTopKProb: true, hidden: 64, expertIntermediate: 64, group: 64,
+            quant: "int4g64_affine", moeLayers: [1, 3])
+        #expect(throws: InferenceRuntimeError.self) {
+            try MoEStreamingEngine.defaultSchedule(functionNames: names, sidecar: beyond)
+        }
+        var within = beyond
+        within.moeLayers = [1, 2]
+        #expect(try MoEStreamingEngine.defaultSchedule(functionNames: names, sidecar: within).count == 4)
+        var none = beyond
+        none.numLayers = 0
+        none.moeLayers = []
+        #expect(throws: InferenceRuntimeError.self) {
+            try MoEStreamingEngine.defaultSchedule(functionNames: names, sidecar: none)
         }
     }
 

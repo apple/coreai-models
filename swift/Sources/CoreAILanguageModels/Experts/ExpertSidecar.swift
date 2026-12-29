@@ -110,9 +110,17 @@ struct ExpertSidecarConfig: Codable, Equatable, Sendable {
 
     /// Maps the sidecar's tensors of `parts`; relative paths resolve against `directory`, the
     /// directory of `experts.json`.
+    ///
+    /// With a separate ``routers`` file, the router part is served from that file alone: a set that
+    /// mixes it with other parts is refused rather than looked up in the wrong file.
     func openStore(directory: URL, parts: Set<String>) throws -> ExpertStore {
         precondition(!parts.isEmpty, "open at least one part")
-        if parts == [ExpertSidecarNames.routerPart], let routers {
+        if let routers, parts.contains(ExpertSidecarNames.routerPart) {
+            guard parts.count == 1 else {
+                throw ExpertStore.StoreError.invalid(
+                    "the router is in \(routers), apart from the other parts; open it on its own, not with "
+                        + "\(parts.subtracting([ExpertSidecarNames.routerPart]).sorted())")
+            }
             return try ExpertStore(contentsOf: directory.appending(path: routers), parts: parts)
         }
         if let tensors {

@@ -214,6 +214,7 @@ let package = Package(
         .target(
             name: "CoreAIMemoryMeasurement",
             dependencies: [
+                "CoreAILanguageModels",
                 "CoreAIShared",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],

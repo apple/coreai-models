@@ -5,6 +5,7 @@
 
 import Dispatch
 import Foundation
+import Synchronization
 
 /// Where one layer's selected experts go: the `K` positions of each expert input of the block that
 /// computes the layer's experts, and its route weights.
@@ -47,7 +48,7 @@ struct ExpertInputBuffers {
 ///
 /// Two levels hold experts in memory:
 /// - The block inputs themselves (``ExpertInputBuffers``; layers may share a set, see
-///   ``init(sidecar:config:parts:inputs:cacheSlotsPerLayer:policy:prefetch:slotOrder:fill:)``). With
+///   ``init(sidecar:config:parts:inputs:cacheSlotsPerLayer:policy:prefetch:slotOrder:fill:fillAhead:)``). With
 ///   ``SlotOrder/stable`` an expert selected again stays at its position and costs nothing; with
 ///   ``SlotOrder/routed`` position `k` holds the `k`-th selected expert, so only an expert selected
 ///   at the same rank again is free.
@@ -209,7 +210,7 @@ final class ExpertStreamer {
         self.routeScale = Float(config.routeScale ?? 1)
         self.predictor = ExpertRouterPredictor(
             routers: try Self.loadRouters(directory: directory, config: config), numExperts: config.numExperts,
-            hiddenSize: config.hidden, count: config.topK, scoring: scoring,
+            hiddenSize: config.hidden, count: config.topK, scoring: scoring, normalize: config.normTopKProb,
             selectionBias: try Self.loadSelectionBias(directory: directory, config: config))
         self.inputExpert = Array(
             repeating: Array(repeating: -1, count: config.topK), count: config.numLayers)
@@ -233,7 +234,7 @@ final class ExpertStreamer {
         let loader: ExpertSlotLoader
         let layer: Int
         let loads: [ExpertSlotLoader.Load]
-        /// Fill-ahead copies, after the loads; nil without fill-ahead.
+        /// Fill-ahead copies, after the loads; empty without fill-ahead.
         let copies: [Copy]
         let buffers: ExpertInputBuffers?
         let storePart: [Int]
@@ -483,7 +484,7 @@ final class ExpertStreamer {
         let fill = self.fill
         let codecs = self.codecs
         let storePart = self.storePart
-        let errors = ErrorBox()
+        let firstError = Mutex<(any Error)?>(nil)
         concurrentForEach(toFill.count * parts) { task in
             let item = task / parts
             let part = task % parts
@@ -506,10 +507,10 @@ final class ExpertStreamer {
                     destination.write(scratch.baseAddress!, position: toFill[item].position)
                 }
             } catch {
-                errors.record(error)
+                firstError.withLock { if $0 == nil { $0 = error } }
             }
         }
-        return errors.first
+        return firstError.withLock { $0 }
     }
 
     // MARK: - Setup
@@ -602,23 +603,5 @@ func concurrentForEach(_ count: Int, _ body: (Int) -> Void) {
             nonisolated(unsafe) let body = body
             DispatchQueue.concurrentPerform(iterations: count) { body($0) }
         }
-    }
-}
-
-/// Keeps the first error thrown by any of several threads.
-private final class ErrorBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var error: (any Error)?
-
-    func record(_ error: any Error) {
-        lock.lock()
-        if self.error == nil { self.error = error }
-        lock.unlock()
-    }
-
-    var first: (any Error)? {
-        lock.lock()
-        defer { lock.unlock() }
-        return error
     }
 }

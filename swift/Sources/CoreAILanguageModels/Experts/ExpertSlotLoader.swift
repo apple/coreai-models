@@ -156,12 +156,6 @@ final class ExpertSlotLoader {
         for load in failed { cache.invalidate(layer: layer, slot: load.slot) }
     }
 
-    /// Copies `slot` of `layer` for `part` into `destination` (``slotRecordBytes`` bytes).
-    func copySlot(_ slot: Int, layer: Int, part: Int, into destination: UnsafeMutableRawPointer) {
-        let source = self.slot(slot, layer: layer, part: part)
-        destination.copyMemory(from: source.baseAddress!, byteCount: source.count)
-    }
-
     func resetStatistics() {
         cache.resetStatistics()
         bytesRead = 0

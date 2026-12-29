@@ -9,14 +9,14 @@ import Foundation
 /// layer.
 ///
 /// A model whose experts do not all fit in memory keeps `slotsPerLayer` of each layer's experts in
-/// slot buffers that the model's graph reads by slot index. Before a layer runs, ``acquire(layer:experts:canEvict:)``
+/// slot buffers that the model's graph reads by slot index. Before a layer runs, ``acquire(layer:experts:)``
 /// maps the layer's selected experts to slots and reports which slots must be filled from storage.
 /// Experts acquired together are never evicted by each other. Eviction follows a ``ReplacementPolicy``:
 /// least recently used, or a decaying use count.
 ///
-/// ``prefetch(layer:experts:keepingAcquired:canEvict:)`` places experts a later layer is predicted to need. It only takes
-/// slots that hold no expert or have the lowest priority, never a slot acquired by the current step of
-/// the same layer.
+/// ``prefetch(layer:experts:)`` places experts a later layer is predicted to need. It only takes slots
+/// that hold no expert or have the lowest priority, never a slot acquired by the latest acquire of the
+/// same layer.
 ///
 /// The cache only does bookkeeping: callers copy the bytes (see ``ExpertStore``). It is not
 /// thread-safe; one decode loop owns it.
@@ -30,16 +30,6 @@ final class ExpertCache {
         /// loaded by a miss starts at 1 and one loaded by a prefetch at `prefetchScore`, so an
         /// unconfirmed prediction is the first to go.
         case decayingFrequency(decay: Double = 0.99, prefetchScore: Double = 0.2)
-    }
-
-    /// What advances a layer's clock, the time unit of ``ReplacementPolicy/decayingFrequency(decay:prefetchScore:)``
-    /// decay and of least-recently-used order.
-    enum Clock: Equatable, Sendable {
-        /// One tick per ``acquire(layer:experts:canEvict:)`` of the layer.
-        case acquire
-        /// One tick per expert an acquire places, taken just before that expert is placed, so each
-        /// expert of an acquire is a later use than the one before it.
-        case expert
     }
 
     /// What a caller must do to make one expert resident.
@@ -56,7 +46,7 @@ final class ExpertCache {
         var hits = 0
         /// Acquired experts that had to be loaded.
         var misses = 0
-        /// Experts loaded by ``prefetch(layer:experts:keepingAcquired:canEvict:)``.
+        /// Experts loaded by ``prefetch(layer:experts:)``.
         var prefetchLoads = 0
         /// Hits on an expert that a prefetch loaded and no acquire had used yet.
         var prefetchHits = 0
@@ -72,14 +62,14 @@ final class ExpertCache {
     let numExperts: Int
     let slotsPerLayer: Int
     let policy: ReplacementPolicy
-    let clock: Clock
     private(set) var statistics = Statistics()
 
     /// Expert in each slot (`-1` for empty): `slotExpert[layer][slot]`.
     private var slotExpert: [[Int]]
     /// Slot of each resident expert (`-1` if not resident): `expertSlot[layer][expert]`.
     private var expertSlot: [[Int]]
-    /// Acquires of each layer so far; the layer's logical time.
+    /// Acquires of each layer so far; the layer's logical time, the unit of decay and of
+    /// least-recently-used order.
     private var step: [UInt64]
     /// The layer step at which each slot's ``score`` was last set.
     private var stamp: [[UInt64]]
@@ -87,13 +77,10 @@ final class ExpertCache {
     private var score: [[Double]]
     /// Slots filled by a prefetch and not yet acquired.
     private var prefetched: [[Bool]]
-    /// Slots acquired by the latest ``acquire(layer:experts:canEvict:)`` of each layer.
+    /// Slots acquired by the latest ``acquire(layer:experts:)`` of each layer.
     private var pinned: [Set<Int>]
 
-    init(
-        numLayers: Int, numExperts: Int, slotsPerLayer: Int, policy: ReplacementPolicy = .leastRecentlyUsed,
-        clock: Clock = .acquire
-    ) {
+    init(numLayers: Int, numExperts: Int, slotsPerLayer: Int, policy: ReplacementPolicy = .leastRecentlyUsed) {
         precondition(numLayers > 0 && numExperts > 0, "the cache needs at least one layer and one expert")
         precondition(slotsPerLayer > 0 && slotsPerLayer <= numExperts, "slotsPerLayer must be in 1...numExperts")
         self.numLayers = numLayers
@@ -104,7 +91,6 @@ final class ExpertCache {
             precondition(prefetchScore >= 0, "prefetchScore must not be negative")
         }
         self.policy = policy
-        self.clock = clock
         slotExpert = Array(repeating: Array(repeating: -1, count: slotsPerLayer), count: numLayers)
         expertSlot = Array(repeating: Array(repeating: -1, count: numExperts), count: numLayers)
         step = Array(repeating: 0, count: numLayers)
@@ -123,13 +109,11 @@ final class ExpertCache {
     /// Places every expert in `experts` (distinct, at most `slotsPerLayer`) in a slot of `layer`
     /// and pins them until the next acquire of the same layer.
     ///
-    /// - Parameter canEvict: Whether a resident expert's slot may be taken now; a caller whose slot
-    ///   is still being filled returns false for it, and the next candidate is evicted instead.
     /// - Returns: One placement per expert, in the order given.
-    func acquire(layer: Int, experts: [Int], canEvict: (Int) -> Bool = { _ in true }) -> [Placement] {
+    func acquire(layer: Int, experts: [Int]) -> [Placement] {
         precondition(experts.count <= slotsPerLayer, "\(experts.count) experts do not fit in \(slotsPerLayer) slots")
         precondition(Set(experts).count == experts.count, "experts must be distinct")
-        if clock == .acquire { step[layer] += 1 }
+        step[layer] += 1
         pinned[layer] = []
         // Pin the resident experts first so that loading a miss cannot evict one of them.
         for expert in experts {
@@ -138,7 +122,6 @@ final class ExpertCache {
         var placements: [Placement] = []
         placements.reserveCapacity(experts.count)
         for expert in experts {
-            if clock == .expert { step[layer] += 1 }
             if let slot = slot(layer: layer, expert: expert) {
                 statistics.hits += 1
                 if prefetched[layer][slot] { statistics.prefetchHits += 1 }
@@ -147,7 +130,7 @@ final class ExpertCache {
                 placements.append(Placement(slot: slot, needsLoad: false))
             } else {
                 statistics.misses += 1
-                let slot = place(layer: layer, expert: expert, avoiding: pinned[layer], canEvict: canEvict, score: 1)
+                let slot = place(layer: layer, expert: expert, avoiding: pinned[layer], score: 1)
                 pinned[layer].insert(slot)
                 placements.append(Placement(slot: slot, needsLoad: true))
             }
@@ -158,22 +141,16 @@ final class ExpertCache {
     /// Places the experts in `experts` that are not yet resident in `layer`, in order, while a slot
     /// that is neither pinned nor holding another expert of `experts` remains.
     ///
-    /// - Parameters:
-    ///   - keepingAcquired: Whether the experts of the layer's latest acquire stay. Pass false when
-    ///     that acquire's call has finished, so they compete on priority like any other expert.
-    ///   - canEvict: As for ``acquire(layer:experts:canEvict:)``.
     /// - Returns: The `(expert, slot)` pairs the caller must fill from storage.
-    func prefetch(
-        layer: Int, experts: [Int], keepingAcquired: Bool = true, canEvict: (Int) -> Bool = { _ in true }
-    ) -> [(expert: Int, slot: Int)] {
-        var keep = keepingAcquired ? pinned[layer] : []
+    func prefetch(layer: Int, experts: [Int]) -> [(expert: Int, slot: Int)] {
+        var keep = pinned[layer]
         for expert in experts {
             if let slot = slot(layer: layer, expert: expert) { keep.insert(slot) }
         }
         var loads: [(expert: Int, slot: Int)] = []
         for expert in experts where slot(layer: layer, expert: expert) == nil {
             guard keep.count < slotsPerLayer else { break }
-            let slot = place(layer: layer, expert: expert, avoiding: keep, canEvict: canEvict, score: prefetchScore)
+            let slot = place(layer: layer, expert: expert, avoiding: keep, score: prefetchScore)
             keep.insert(slot)
             prefetched[layer][slot] = true
             statistics.prefetchLoads += 1
@@ -217,16 +194,14 @@ final class ExpertCache {
         self.score[layer][slot] = score
     }
 
-    /// Puts `expert` in the empty or lowest-priority slot of `layer` outside `avoiding` (and that
-    /// `canEvict` allows), starting it at `score`. Among equal priorities the lowest slot index goes
-    /// first.
-    private func place(
-        layer: Int, expert: Int, avoiding: Set<Int>, canEvict: (Int) -> Bool = { _ in true }, score: Double
-    ) -> Int {
+    /// Puts `expert` in the empty or lowest-priority slot of `layer` outside `avoiding`, starting it
+    /// at `score`. Among equal priorities the lowest slot index goes first. The callers leave at least
+    /// one slot outside `avoiding`: an acquire avoids at most `slotsPerLayer - 1` slots, and a
+    /// prefetch stops when every slot is kept.
+    private func place(layer: Int, expert: Int, avoiding: Set<Int>, score: Double) -> Int {
         var victim = -1
         var victimPriority = 0.0
         for slot in 0..<slotsPerLayer where !avoiding.contains(slot) {
-            if slotExpert[layer][slot] >= 0 && !canEvict(slot) { continue }
             if slotExpert[layer][slot] < 0 {
                 victim = slot
                 break

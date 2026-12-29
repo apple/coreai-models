@@ -169,15 +169,7 @@ struct LLMBenchmark: AsyncParsableCommand {
             // Every trial prefills the same prompt; a cache would time the restore, not the prefill.
             prefixCacheBytes: 0
         )
-        let expertValues = expertStreaming.values
-        if let experts = ExpertStreamingOptions(
-            computeUnit: expertValues.computeUnit, cacheMegabytes: expertValues.cacheMegabytes,
-            policy: expertValues.policy, prefetch: expertValues.prefetch, slotOrder: expertValues.slotOrder,
-            bypassPageCache: !expertValues.pageCache, inputSets: expertValues.inputSets,
-            fillAhead: expertValues.fillAhead)
-        {
-            engineOptions.experts = experts
-        }
+        engineOptions.experts = expertStreaming.options
 
         if let reasoning = bundle.language.latentReasoning {
             try await runLatentReasoning(
@@ -237,16 +229,20 @@ struct LLMBenchmark: AsyncParsableCommand {
             return try await runTrial(engine: engine, prompt: prompt, sampling: sampling)
         }
 
+        let streaming = engine as? any ExpertStreamingEngine
+        // Counts over the warmup and every trial. The memory check's revisit run comes after them, so
+        // the report is taken before it starts.
+        var expertReport: [String]?
         try await measure(
             bundle: bundle, prepareSeconds: prepareSeconds, cacheHit: cacheHit, batchSize: effectiveBatch,
             measurement: measurement, oneTrial: oneTrial
         ) {
+            expertReport = streaming?.expertStreamingReport
             _ = try await runTrial(engine: engine, prompt: prompt, sampling: sampling, maxTokens: 16)
         }
-        if let streaming = engine as? any ExpertStreamingEngine {
-            // Counts over the warmup and every trial.
+        if let lines = expertReport ?? streaming?.expertStreamingReport {
             print("\n🧩 Expert streaming:")
-            for line in streaming.expertStreamingReport { print("   " + line) }
+            for line in lines { print("   " + line) }
         }
     }
 
@@ -262,6 +258,10 @@ struct LLMBenchmark: AsyncParsableCommand {
         }
         if concurrency > 1 {
             return "--concurrency above 1 is not supported for a latent-reasoning bundle"
+        }
+        if !expertStreaming.givenFlags.isEmpty {
+            return "\(expertStreaming.givenFlags.joined(separator: ", ")) apply to a streaming mixture-of-experts "
+                + "model, not to a latent-reasoning bundle"
         }
         return nil
     }

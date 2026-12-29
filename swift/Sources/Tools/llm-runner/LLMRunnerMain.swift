@@ -662,6 +662,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             if let problem = SpeculativeDecodingOptions.unsupportedProblem(used: unsupported) {
                 throw ValidationError(problem)
             }
+            // The speculative engines are not the streaming mixture-of-experts engine.
+            if !expertStreaming.givenFlags.isEmpty {
+                throw ValidationError(
+                    "\(expertStreaming.givenFlags.joined(separator: ", ")) apply to plain generation of a streaming "
+                        + "mixture-of-experts model, not to speculative decoding")
+            }
             let greedy = samplingStrategy.lowercased() == "greedy" || temperature == 0
             if let problem = SpeculativeDecodingOptions.grammarSamplingProblem(
                 greedy: greedy, hasSchema: jsonSchema != nil)
@@ -1243,15 +1249,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         CLILogger.log("Creating inference engine...", component: "Main")
 
         var engineOptions = plainEngineOptions(bundle: bundle)
-        let expertValues = expertStreaming.values
-        if let experts = ExpertStreamingOptions(
-            computeUnit: expertValues.computeUnit, cacheMegabytes: expertValues.cacheMegabytes,
-            policy: expertValues.policy, prefetch: expertValues.prefetch, slotOrder: expertValues.slotOrder,
-            bypassPageCache: !expertValues.pageCache, inputSets: expertValues.inputSets,
-            fillAhead: expertValues.fillAhead)
-        {
-            engineOptions.experts = experts
-        }
+        engineOptions.experts = expertStreaming.options
 
         measurement?.begin("prepare")
         // Parallel loading: engine compilation + tokenizer are independent.

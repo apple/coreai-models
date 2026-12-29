@@ -140,14 +140,11 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
     private let calls: [Call]
     private let embeddingTable: NDArray
     private let embeddingScale: NDArray?
-    private let states: SlottedStates
+    private let states: BlockStates
     private let stepInputs: StepInputs
     private let expertArrays: ExpertInputArrays
     private let streamer: ExpertStreamer
     private let contextLength: Int
-    /// Whether a state carries more than the keys and values (short-convolution inputs, for
-    /// example), so the engine cannot step back to an earlier position without a restart.
-    public let hasRecurrentState: Bool
 
     public private(set) var processedTokenCount = 0
     private var history = TokenHistory()
@@ -246,7 +243,7 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
         let manifest = try Self.manifest(besides: modelURL)
         try await self.init(
             configuration: configuration, models: models, sidecarURL: sidecarURL, options: options.experts,
-            schedule: manifest?.schedule, expertFormat: manifest?.expertFormat)
+            expertFormat: manifest?.expertFormat)
     }
 
     /// - Parameters:
@@ -255,8 +252,9 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
     ///     encoding the sidecar implies.
     init(
         configuration: ModelConfig, models: [AIModel], sidecarURL: URL, options: ExpertStreamingOptions,
-        schedule: [ScheduleEntry]? = nil, expertFormat: ExpertFormat? = nil
+        expertFormat: ExpertFormat? = nil
     ) async throws {
+        try options.validate()
         self.config = configuration
         // Relative sidecar paths resolve against the real directory of experts.json, not a link to it.
         let sidecarURL = sidecarURL.resolvingSymlinksInPath()
@@ -276,8 +274,7 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
             }
             return function
         }
-        let entries = try schedule ?? Self.defaultSchedule(functionNames: names, sidecar: sidecar)
-        guard !entries.isEmpty else { throw InferenceRuntimeError.invalidState("the decode schedule is empty") }
+        let entries = try Self.defaultSchedule(functionNames: names, sidecar: sidecar)
         var functions: [InferenceFunction] = []
         var functionIndex: [String: Int] = [:]
         for entry in entries where functionIndex[entry.function] == nil {
@@ -299,11 +296,11 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
                 }
                 expertLayer = index
             }
-            return Call(
-                index: index, function: functionIndex[entry.function]!, expertLayer: expertLayer, kvSlot: entry.kvSlot,
-                convSlot: entry.convSlot)
+            return Call(index: index, function: functionIndex[entry.function]!, expertLayer: expertLayer)
         }
         self.calls = calls
+        try Self.checkLogitsOutput(
+            of: functions[calls[calls.count - 1].function].descriptor, vocabSize: configuration.vocabSize)
 
         // The expert parts: every `expert_<part>` input other than `expert_in`, in descriptor order. Every
         // function that takes experts takes the same ones.
@@ -340,10 +337,9 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
             routeWeightsName: Self.routeWeightsInput, topK: sidecar.topK, sets: options.inputSets)
         self.expertArrays = arrays
 
-        // States: with a schedule, one set per slot; without, one key and value cache for all layers.
-        let states = try SlottedStates(calls: calls, functions: functions)
+        // One key and value cache, shared by every block.
+        let states = try BlockStates(calls: calls, functions: functions)
         self.states = states
-        self.hasRecurrentState = states.hasRecurrentState
         states.reset()
 
         guard let firstStep = functions.first(where: { $0.descriptor.inputNames.contains(Self.causalMaskInput) })
@@ -356,8 +352,7 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
 
         // The host cache: whole experts per layer, at least top_k when there is one.
         let slotBytes = arrays.expertBytes
-        let budget = options.cacheBytes ?? 0
-        var slots = budget / max(1, slotBytes * sidecar.numLayers)
+        var slots = options.cacheBytes / max(1, slotBytes * sidecar.numLayers)
         if slots > 0 { slots = min(max(slots, sidecar.topK), sidecar.numExperts) }
         self.streamer = try ExpertStreamer(
             sidecar: sidecarURL.deletingLastPathComponent(), config: sidecar, parts: parts, inputs: arrays.buffers,
@@ -378,9 +373,9 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
                 + "expert codes \(sidecar.resolvedInt4Encoding.rawValue)")
     }
 
-    /// The schedule of a program without one: `moe_block_0 ..< moe_block_<N>`, then `moe_head`; block
-    /// `L` takes layer `L - 1`'s experts when the sidecar has them, and every block binds the same
-    /// key and value caches.
+    /// The calls of one token: `moe_block_0 ..< moe_block_<N>`, then `moe_head`; block `L` takes layer
+    /// `L - 1`'s experts when the sidecar has them, and every block binds the same key and value
+    /// caches.
     static func defaultSchedule(functionNames names: Set<String>, sidecar: ExpertSidecarConfig) throws
         -> [ScheduleEntry]
     {
@@ -388,7 +383,7 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
         while names.contains(blockPrefix + "\(layerCount)") { layerCount += 1 }
         guard layerCount > 0, names.contains(headName) else {
             throw InferenceRuntimeError.invalidState(
-                "a streaming MoE program needs moe_block_0... and moe_head (or a schedule); it has \(names.sorted())")
+                "a streaming MoE program needs moe_block_0... and moe_head; it has \(names.sorted())")
         }
         guard let lastLayer = sidecar.modelLayers.last, lastLayer < layerCount else {
             throw InferenceRuntimeError.invalidState(
@@ -397,12 +392,11 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
         let moeLayers = Set(sidecar.modelLayers)
         let blocks = (0..<layerCount).map { layer in
             ScheduleEntry(
-                function: blockPrefix + "\(layer)", kvSlot: nil, convSlot: nil,
+                function: blockPrefix + "\(layer)",
                 expertLayer: layer > 0 && moeLayers.contains(layer - 1) ? layer - 1 : nil)
         }
         let head = ScheduleEntry(
-            function: headName, kvSlot: nil, convSlot: nil,
-            expertLayer: moeLayers.contains(layerCount - 1) ? layerCount - 1 : nil)
+            function: headName, expertLayer: moeLayers.contains(layerCount - 1) ? layerCount - 1 : nil)
         return blocks + [head]
     }
 
@@ -601,8 +595,7 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
                 "MoEStreamingEngine: \(function.descriptor.name) took \(String(format: "%.2f", t * 1000)) ms",
                 level: 3)
         }
-        return try await runWithStates(
-            function: function, inputs: inputs, states: states.storages(for: call))
+        return try await runWithStates(function: function, inputs: inputs, states: states.storage(for: call))
     }
 
     private static func seconds(since start: DispatchTime) -> Double {
@@ -621,14 +614,32 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
         return elements.withUnsafeBufferPointer { $0.map(Float.init) }
     }
 
-    private static func copyLogits(_ array: NDArray, into logits: inout [LogitsScalarType]) throws {
+    /// Copies the head's `logits` into `logits`, which holds one value per vocabulary entry. Throws when
+    /// the head returns fewer values, as a model whose LM head is narrower than its `vocab_size` does.
+    static func copyLogits(_ array: NDArray, into logits: inout [LogitsScalarType]) throws {
         let view = array.view(as: LogitsScalarType.self)
         guard let elements = view.contiguousElements else {
             throw InferenceRuntimeError.invalidState("logits have a non-contiguous layout")
         }
+        guard elements.count >= logits.count else {
+            throw InferenceRuntimeError.invalidState(
+                "the head returned \(elements.count) logits for a vocabulary of \(logits.count)")
+        }
         elements.withUnsafeBufferPointer { source in
-            precondition(source.count >= logits.count, "logits shorter than the vocabulary")
             logits.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: source.baseAddress!, count: $0.count) }
+        }
+    }
+
+    /// Throws unless `head` returns a `logits` array with at least `vocabSize` values, so that a
+    /// bundle whose LM head is narrower than `vocab_size` fails when it loads.
+    static func checkLogitsOutput(of head: InferenceFunctionDescriptor, vocabSize: Int) throws {
+        guard case .ndArray(let logits) = head.outputDescriptor(of: logitsOutput) else {
+            throw InferenceRuntimeError.invalidState("\(head.name) has no '\(logitsOutput)' output")
+        }
+        // A symbolic dimension (not positive) is checked on each call instead.
+        guard logits.shape.contains(where: { $0 <= 0 }) || logits.shape.reduce(1, *) >= vocabSize else {
+            throw InferenceRuntimeError.invalidState(
+                "\(head.name) returns \(logits.shape) logits, fewer than the vocabulary's \(vocabSize)")
         }
     }
 
@@ -640,12 +651,10 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
         tokenBox.cancelActive()
         if history.count > 0 {
             let (matchedPrefix, _) = history.resolve(input: input)
-            // Keys and values past the cursor are masked, but a recurrent state (short-convolution inputs)
-            // holds every processed token: such a model restarts instead of stepping back.
-            let canStepBack = !hasRecurrentState
+            // Keys and values past the cursor are masked, so any earlier position can be resumed.
             if let position = StaticShapeEngine.resumePosition(
                 commonPrefix: matchedPrefix, inputCount: input.count, historyCount: history.count,
-                processed: processedTokenCount, canRewind: { _ in canStepBack })
+                processed: processedTokenCount, canRewind: { _ in true })
             {
                 rewind(to: position)
             }
@@ -664,10 +673,6 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
 
     public func reset(to tokenIndex: Int) async throws {
         try StaticShapeEngine.validateResetTarget(tokenIndex, processed: processedTokenCount)
-        if hasRecurrentState && tokenIndex != 0 && tokenIndex != processedTokenCount {
-            throw InferenceRuntimeError.invalidState(
-                "this model's states hold every processed token: it can reset to 0 only, not to \(tokenIndex)")
-        }
         tokenBox.cancelActive()
         rewind(to: tokenIndex)
     }
@@ -691,60 +696,27 @@ package final class MoEStreamingEngine: ExpertStreamingEngine, @unchecked Sendab
 
 // MARK: - Schedule and states
 
-/// Runs `function` with each storage of `states` bound as its state views.
+/// Runs `function` with `states`, when it binds them, as its state views.
 private func runWithStates(
-    function: InferenceFunction, inputs: [String: NDArray], states: [StaticStateStorage]
+    function: InferenceFunction, inputs: [String: NDArray], states: StaticStateStorage?
 ) async throws -> InferenceFunction.Outputs {
-    switch states.count {
-    case 0:
+    guard let states else {
         return try await function.run(
             inputs: inputs, states: InferenceFunction.MutableViews(), outputViews: InferenceFunction.MutableViews())
-    case 1:
-        return try await runWithStates(function: function, inputs: inputs, states: states[0])
-    default:
-        return try await runWithStates(function: function, inputs: inputs, states: states[0], states[1])
     }
-}
-
-private func runWithStates(
-    function: InferenceFunction, inputs: [String: NDArray], states first: StaticStateStorage
-) async throws -> InferenceFunction.Outputs {
     var views = InferenceFunction.MutableViews()
-    first.bind(into: &views, for: function.descriptor)
-    return try await function.run(
-        inputs: inputs, states: _unsafeEscapeMutableViews(consume views), outputViews: InferenceFunction.MutableViews())
-}
-
-private func runWithStates(
-    function: InferenceFunction, inputs: [String: NDArray], states first: StaticStateStorage,
-    _ second: StaticStateStorage
-) async throws -> InferenceFunction.Outputs {
-    var views = InferenceFunction.MutableViews()
-    first.bind(into: &views, for: function.descriptor)
-    second.bind(into: &views, for: function.descriptor)
+    states.bind(into: &views, for: function.descriptor)
     return try await function.run(
         inputs: inputs, states: _unsafeEscapeMutableViews(consume views), outputViews: InferenceFunction.MutableViews())
 }
 
 extension MoEStreamingEngine {
-    /// One call of a decode step, as `programs.json`'s `schedule` lists it.
-    struct ScheduleEntry: Decodable, Equatable, Sendable {
+    /// One call of a decode step (``defaultSchedule(functionNames:sidecar:)``).
+    struct ScheduleEntry: Equatable, Sendable {
         /// The block function.
         let function: String
-        /// The slot of the call's key and value states (`key_cache`, `value_cache`, `kv_cache`); nil to
-        /// bind the one set every call shares.
-        let kvSlot: Int?
-        /// The slot of the call's other states (short-convolution inputs, for example); nil to share.
-        let convSlot: Int?
         /// The model layer whose selected experts the call adds, routed on the latest `expert_in_out`.
         let expertLayer: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case function
-            case kvSlot = "kv_slot"
-            case convSlot = "conv_slot"
-            case expertLayer = "expert_layer"
-        }
     }
 
     /// A schedule entry resolved against the loaded functions and the sidecar.
@@ -755,8 +727,6 @@ extension MoEStreamingEngine {
         let function: Int
         /// The sidecar layer whose experts the call takes.
         let expertLayer: Int?
-        let kvSlot: Int?
-        let convSlot: Int?
     }
 
     static let outputSuffix = "_out"
@@ -785,11 +755,9 @@ extension MoEStreamingEngine {
 
     /// What `programs.json` says about the decode beyond its programs.
     struct Manifest: Decodable {
-        let schedule: [ScheduleEntry]?
         let expertFormat: ExpertFormat?
 
         enum CodingKeys: String, CodingKey {
-            case schedule
             case expertFormat = "expert_format"
         }
     }
@@ -802,75 +770,56 @@ extension MoEStreamingEngine {
     }
 }
 
-/// The states of a streaming program: per call, the arrays of its key and value slot and of its other
-/// slot, allocated once from the first descriptor that declares them. Calls without a slot share one
-/// set.
-final class SlottedStates {
-    static let keyValueNames: Set<String> = ["key_cache", "value_cache", "kv_cache"]
+/// The key and value caches every block shares, allocated once from the first descriptor that
+/// declares them. A streaming program has no other state.
+final class BlockStates {
+    static let names: Set<String> = ["key_cache", "value_cache"]
 
-    private enum Group: Hashable {
-        case keyValue(Int?)
-        case other(Int?)
-    }
-
-    private var storages: [Group: StaticStateStorage] = [:]
-    /// The storages each call binds.
-    private let groups: [[Group]]
+    private let storage: StaticStateStorage?
+    /// Whether each call binds the states.
+    private let bindsStates: [Bool]
     let totalBytes: Int
-    /// Whether any state is not a key or value cache.
-    let hasRecurrentState: Bool
 
     init(calls: [MoEStreamingEngine.Call], functions: [InferenceFunction]) throws {
-        var arrays: [Group: [String: NDArray]] = [:]
-        var descriptors: [Group: [String: NDArrayDescriptor]] = [:]
-        var groups: [[Group]] = []
+        var arrays: [String: NDArray] = [:]
+        var descriptors: [String: NDArrayDescriptor] = [:]
         var total = 0
-        var recurrent = false
         for call in calls {
             let descriptor = functions[call.function].descriptor
-            var callGroups: Set<Group> = []
             for name in descriptor.stateNames {
+                guard Self.names.contains(name) else {
+                    throw InferenceRuntimeError.invalidState(
+                        "\(descriptor.name) declares state '\(name)'; a streaming MoE program has only "
+                            + "\(Self.names.sorted())")
+                }
                 guard case .ndArray(let d) = descriptor.stateDescriptor(of: name) else {
                     throw InferenceRuntimeError.invalidState("\(descriptor.name)'s state '\(name)' is not an array")
                 }
-                let isKeyValue = Self.keyValueNames.contains(name)
-                recurrent = recurrent || !isKeyValue
-                let group: Group = isKeyValue ? .keyValue(call.kvSlot) : .other(call.convSlot)
-                callGroups.insert(group)
-                if let existing = descriptors[group]?[name] {
+                if let existing = descriptors[name] {
                     guard existing == d else {
                         throw InferenceRuntimeError.invalidState(
-                            "\(descriptor.name) declares state '\(name)' as \(d.shape), another call of its slot as "
+                            "\(descriptor.name) declares state '\(name)' as \(d.shape), another block as "
                                 + "\(existing.shape)")
                     }
                     continue
                 }
-                descriptors[group, default: [:]][name] = d
-                let array = NDArray(descriptor: d)
+                descriptors[name] = d
+                arrays[name] = NDArray(descriptor: d)
                 total += d.shape.reduce(d.scalarType.byteSize, *)
-                arrays[group, default: [:]][name] = array
             }
-            groups.append(Array(callGroups))
         }
-        for (group, named) in arrays {
-            storages[group] = StaticStateStorage(stateNames: named.keys.sorted(), arrays: named)
-        }
-        self.groups = groups
+        self.storage = arrays.isEmpty ? nil : StaticStateStorage(stateNames: arrays.keys.sorted(), arrays: arrays)
+        self.bindsStates = calls.map { !functions[$0.function].descriptor.stateNames.isEmpty }
         self.totalBytes = total
-        self.hasRecurrentState = recurrent
     }
 
-    /// Whether `call` binds any state.
-    func binds(_ call: MoEStreamingEngine.Call) -> Bool { !groups[call.index].isEmpty }
+    /// Whether `call` binds the states.
+    func binds(_ call: MoEStreamingEngine.Call) -> Bool { bindsStates[call.index] }
 
-    /// The storages `call` binds (none, one or two).
-    func storages(for call: MoEStreamingEngine.Call) -> [StaticStateStorage] {
-        groups[call.index].map { storages[$0]! }
-    }
+    /// The states `call` binds, or nil for none.
+    func storage(for call: MoEStreamingEngine.Call) -> StaticStateStorage? { binds(call) ? storage : nil }
 
-    func reset() {
-        for storage in storages.values { storage.reset() }
-    }
+    func reset() { storage?.reset() }
 }
 
 /// A raw view of an array's storage that outlives the closure it was read in: the array is kept

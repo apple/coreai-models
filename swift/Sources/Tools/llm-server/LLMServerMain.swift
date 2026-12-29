@@ -245,15 +245,7 @@ struct LLMServer: AsyncParsableCommand {
             prefixCacheDirectory: prefixCache.diskBytes > 0
                 ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil
         )
-        let expertValues = expertStreaming.values
-        if let experts = ExpertStreamingOptions(
-            computeUnit: expertValues.computeUnit, cacheMegabytes: expertValues.cacheMegabytes,
-            policy: expertValues.policy, prefetch: expertValues.prefetch, slotOrder: expertValues.slotOrder,
-            bypassPageCache: !expertValues.pageCache, inputSets: expertValues.inputSets,
-            fillAhead: expertValues.fillAhead)
-        {
-            engineOptions.experts = experts
-        }
+        engineOptions.experts = expertStreaming.options
 
         let modelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
 

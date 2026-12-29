@@ -58,6 +58,24 @@ struct ExpertRoutingTests {
         #expect(predictor.predict(layer: 1, hidden: hidden) == [1, 3])
     }
 
+    @Test(
+        "With a selection bias, the predictor ranks the experts route selects, softmax renormalized or not",
+        arguments: [true, false])
+    func predictorRanksLikeRoute(normalize: Bool) {
+        // One layer, two experts, hidden size one: the logits are [0, 1]. Normalized softmax routing
+        // ranks logits + bias, [0.5, 1], and selects expert 1; softmax + bias, [0.77, 0.73], selects
+        // expert 0.
+        let bias: [Float] = [0.5, 0]
+        let predictor = ExpertRouterPredictor(
+            routers: [[0, 1]], numExperts: 2, hiddenSize: 1, count: 1, scoring: .softmax, normalize: normalize,
+            selectionBias: [bias])
+        let routed = ExpertRouting.route(
+            logits: predictor.logits(layer: 0, hidden: [1]), k: 1, scoring: .softmax, selectionBias: bias,
+            normalize: normalize)
+        #expect(routed.experts == (normalize ? [1] : [0]))
+        #expect(predictor.predict(layer: 0, hidden: [1]) == routed.experts)
+    }
+
     private func expectClose(_ actual: [Float], _ expected: [Float], tolerance: Float = 1e-6) {
         #expect(actual.count == expected.count)
         for (a, e) in zip(actual, expected) { #expect(abs(a - e) <= tolerance, "\(a) vs \(e)") }
@@ -251,18 +269,63 @@ struct ExpertSlotLoaderTests {
         #expect(Array(loader.slot(0, layer: 1, part: 0)) == [110, 111, 112, 113, 114, 115])
     }
 
-    @Test("A failed read leaves no slot reported as resident")
+    @Test("A failed read leaves no expert of the call reported as resident, not even one that was read")
     func failedReadInvalidates() throws {
         let url = try writeSidecar()
         defer { try? FileManager.default.removeItem(at: url) }
         let loader = ExpertSlotLoader(store: try ExpertStore(contentsOf: url), slotsPerLayer: 2, fill: .uncachedRead)
-        // Cut the file after the store has validated it, so every read comes up short.
+        // Cut the file after the store has validated it. `layers.1.b` is the last tensor, four bytes per
+        // expert: dropping 12 bytes keeps expert 0's record and cuts expert 3's, so only expert 3 fails.
+        let size = try #require(try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int)
         let handle = try FileHandle(forWritingTo: url)
-        try handle.truncate(atOffset: 16)
+        try handle.truncate(atOffset: UInt64(size - 12))
         try handle.close()
 
-        #expect(throws: ExpertStore.StoreError.self) { try loader.load(layer: 0, experts: [1, 2]) }
-        #expect(loader.cache.slot(layer: 0, expert: 1) == nil)
-        #expect(loader.cache.slot(layer: 0, expert: 2) == nil)
+        #expect(throws: ExpertStore.StoreError.self) { try loader.load(layer: 1, experts: [0, 3]) }
+        #expect(loader.cache.slot(layer: 1, expert: 0) == nil)
+        #expect(loader.cache.slot(layer: 1, expert: 3) == nil)
+    }
+
+    /// An index of `layers.<L>.<part>` entries over raw files, each record `nbytes` bytes.
+    private func indexEntry(
+        file: String, offset: Int = 0, nbytes: Int = 4, stride: Int? = nil, experts: Int = 4
+    ) -> ExpertStore.IndexEntry {
+        ExpertStore.IndexEntry(
+            file: file, offset: offset, nbytes: nbytes, stride: stride, shape: [experts, nbytes], dtype: "U8")
+    }
+
+    @Test("An indexed store opens only the files of the parts it serves")
+    func indexedStoreOpensSelectedFiles() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("index-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data((0..<16).map(UInt8.init)).write(to: directory.appendingPathComponent("router.bin"))
+        // The weights file is never written: a store of the router alone must not need it.
+        let index: ExpertStore.Index = [
+            "layers.0.router": indexEntry(file: "router.bin"),
+            "layers.0.gate_q": indexEntry(file: "weights.bin"),
+        ]
+        let store = try ExpertStore(index: index, relativeTo: directory, parts: ["router"])
+        #expect(store.parts == ["router"])
+        #expect(Array(store.record(layer: 0, expert: 2, part: 0)) == [8, 9, 10, 11])
+        #expect(throws: ExpertStore.StoreError.self) {
+            try ExpertStore(index: index, relativeTo: directory, parts: ["gate_q"])
+        }
+    }
+
+    @Test(
+        "Offsets, strides and sizes too large to add up are rejected, not trapped on",
+        arguments: [
+            (offset: 0, nbytes: 4, stride: Int.max / 2),
+            (offset: Int.max - 4, nbytes: 4, stride: 4),
+            (offset: 0, nbytes: Int.max / 2, stride: Int.max / 2),
+        ])
+    func storeRejectsOverflowingIndex(offset: Int, nbytes: Int, stride: Int) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("index-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(repeating: 0, count: 16).write(to: directory.appendingPathComponent("experts.bin"))
+        let index = ["layers.0.a": indexEntry(file: "experts.bin", offset: offset, nbytes: nbytes, stride: stride)]
+        #expect(throws: ExpertStore.StoreError.self) { try ExpertStore(index: index, relativeTo: directory) }
     }
 }

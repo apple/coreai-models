@@ -23,12 +23,18 @@ extension ExpertStreamingStatistics {
 extension ExpertStreamingEngine {
     /// Lines describing the expert cache and the prompt and decode statistics.
     package var expertStreamingReport: [String] {
-        let mb = { (bytes: Int) in String(format: "%.0f", Double(bytes) / 1e6) }
-        return [
-            "Expert memory: \(mb(expertInputBytes)) MB of block inputs + \(mb(expertCacheBytes)) MB host cache "
-                + "(\(expertCacheSlotsPerLayer) experts per layer)",
+        [
+            Self.expertMemorySummary(
+                inputBytes: expertInputBytes, cacheBytes: expertCacheBytes, slotsPerLayer: expertCacheSlotsPerLayer),
             promptExpertStatistics.summary(label: "Prompt"),
             decodeExpertStatistics.summary(label: "Decode"),
         ]
+    }
+
+    /// One line: the bytes of the block inputs and of the host cache, as people read sizes.
+    static func expertMemorySummary(inputBytes: Int, cacheBytes: Int, slotsPerLayer: Int) -> String {
+        let size = { (bytes: Int) in ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .decimal) }
+        return "Expert memory: \(size(inputBytes)) of block inputs + \(size(cacheBytes)) host cache "
+            + "(\(slotsPerLayer) experts per layer)"
     }
 }

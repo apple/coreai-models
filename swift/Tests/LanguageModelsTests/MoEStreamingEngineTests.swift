@@ -3,6 +3,8 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreAI
+import CoreAIShared
 import Foundation
 import Testing
 
@@ -51,7 +53,6 @@ struct MoEStreamingSetupTests {
         let centered = try #require(try MoEStreamingEngine.manifest(besides: model))
         #expect(centered.expertFormat == .int4AffineCentered)
         #expect(centered.expertFormat?.int4Encoding == .offset8)
-        #expect(centered.schedule == nil)
 
         try Data(#"{"programs": [{"asset": "model_0.aimodel"}]}"#.utf8).write(to: manifest)
         #expect(try MoEStreamingEngine.manifest(besides: model)?.expertFormat == nil)
@@ -61,34 +62,39 @@ struct MoEStreamingSetupTests {
         #expect(throws: DecodingError.self) { try MoEStreamingEngine.manifest(besides: model) }
     }
 
-    @Test("Options parse from their command-line spellings")
-    func optionsFromArguments() throws {
-        let options = try #require(
-            ExpertStreamingOptions(
-                computeUnit: "gpu", cacheMegabytes: 2048, policy: "lfu", prefetch: false, slotOrder: "stable",
-                bypassPageCache: true))
-        #expect(
-            options
-                == ExpertStreamingOptions(
-                    computeUnit: .gpu, cacheBytes: 2048 << 20, policy: .lfu, prefetch: false, slotOrder: .stable))
-        #expect(
-            ExpertStreamingOptions(
-                computeUnit: "ane", cacheMegabytes: 0, policy: "lru", prefetch: true, slotOrder: "routed",
-                bypassPageCache: true) == nil)
-        #expect(options.inputSets == 2)
-        #expect(options.fillAhead)
-        #expect(
-            ExpertStreamingOptions(
-                computeUnit: "gpu", cacheMegabytes: 0, policy: "lru", prefetch: true, slotOrder: "routed",
-                bypassPageCache: true, fillAhead: false)?.fillAhead == false)
-        #expect(
-            ExpertStreamingOptions(
-                computeUnit: "gpu", cacheMegabytes: 0, policy: "lru", prefetch: true, slotOrder: "routed",
-                bypassPageCache: true, inputSets: 0)?.inputSets == 0)
-        #expect(
-            ExpertStreamingOptions(
-                computeUnit: "gpu", cacheMegabytes: 0, policy: "lru", prefetch: true, slotOrder: "routed",
-                bypassPageCache: true, inputSets: -1) == nil)
+    @Test("The default options keep a host cache, so their prefetch and fill-ahead take effect")
+    func defaultOptionsAreCoherent() throws {
+        let options = ExpertStreamingOptions()
+        #expect(options.cacheBytes > 0)
+        #expect(options.prefetch && options.fillAhead && options.inputSets >= 2)
+        try options.validate()
+    }
+
+    @Test("Options that no engine can use are rejected, whichever initializer or field set them")
+    func optionsValidate() throws {
+        try ExpertStreamingOptions(cacheBytes: 0, inputSets: 0).validate()
+        #expect(throws: InferenceRuntimeError.self) { try ExpertStreamingOptions(cacheBytes: -1).validate() }
+        var options = ExpertStreamingOptions()
+        options.inputSets = -1
+        #expect(throws: InferenceRuntimeError.self) { try options.validate() }
+    }
+
+    @Test("Logits shorter than the vocabulary throw instead of trapping")
+    func shortLogitsThrow() throws {
+        var logits = [LogitsScalarType](repeating: 0, count: 4)
+        var array = NDArray(shape: [1, 4], scalarType: .float16)
+        fillNDArray(&array, as: LogitsScalarType.self, count: 4) { LogitsScalarType(Float($0)) }
+        try MoEStreamingEngine.copyLogits(array, into: &logits)
+        #expect(logits == [0, 1, 2, 3])
+        var wide = [LogitsScalarType](repeating: 0, count: 5)
+        #expect(throws: InferenceRuntimeError.self) { try MoEStreamingEngine.copyLogits(array, into: &wide) }
+    }
+
+    @Test("The expert memory line shows small sizes as they are, not rounded to 0 MB")
+    func memorySummary() {
+        let line = MoEStreamingEngine.expertMemorySummary(inputBytes: 300_000, cacheBytes: 0, slotsPerLayer: 0)
+        #expect(line.contains("300"))
+        #expect(!line.contains("0 MB"))
     }
 
     @Test("Statistics add up and report per-token reads")

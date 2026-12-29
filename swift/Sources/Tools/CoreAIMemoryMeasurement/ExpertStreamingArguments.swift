@@ -4,6 +4,12 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import ArgumentParser
+import CoreAILanguageModels
+import Foundation
+
+extension ExpertStreamingOptions.ComputeUnit: ExpressibleByArgument {}
+extension ExpertStreamingOptions.Policy: ExpressibleByArgument {}
+extension ExpertStreamingOptions.SlotOrder: ExpressibleByArgument {}
 
 /// Command-line options for a streaming mixture-of-experts program (one whose routed experts are
 /// read from an `experts.safetensors` sidecar), shared by the tools that run one. They have no effect
@@ -21,13 +27,13 @@ package struct ExpertStreamingArguments: ParsableArguments {
             "Streaming MoE: megabytes of host memory for experts beyond each layer's selected ones (0 reads "
                 + "every other expert from storage when selected; default: 1024)")
     )
-    package var cacheMB: Int = 1024
+    package var cacheMB: Int = ExpertStreamingOptions.defaultCacheBytes >> 20
 
     @Option(
         name: .customLong("expert-policy"),
-        help: ArgumentHelp("Streaming MoE: which expert a full cache evicts: lru or lfu (default: lru)")
+        help: ArgumentHelp("Streaming MoE: which expert a full cache evicts (default: lru)")
     )
-    package var policy: String = "lru"
+    package var policy: ExpertStreamingOptions.Policy = .lru
 
     @Option(
         name: .customLong("prefetch"),
@@ -43,15 +49,13 @@ package struct ExpertStreamingArguments: ParsableArguments {
             "Streaming MoE: 'routed' passes a layer's experts in routing order; 'stable' keeps an expert "
                 + "selected again at its input position, which saves its copy (default: routed)")
     )
-    package var slotOrder: String = "routed"
+    package var slotOrder: ExpertStreamingOptions.SlotOrder = .routed
 
     @Option(
         name: .customLong("expert-compute-unit"),
-        help: ArgumentHelp(
-            "Streaming MoE: compute unit the program is compiled for: neural-engine, gpu or cpu "
-                + "(default: neural-engine)")
+        help: ArgumentHelp("Streaming MoE: compute unit the program is compiled for (default: neural-engine)")
     )
-    package var computeUnit: String = "neural-engine"
+    package var computeUnit: ExpertStreamingOptions.ComputeUnit = .neuralEngine
 
     @Flag(
         name: .customLong("expert-page-cache"),
@@ -79,32 +83,47 @@ package struct ExpertStreamingArguments: ParsableArguments {
 
     package init() {}
 
-    /// The arguments of
-    /// `ExpertStreamingOptions.init(computeUnit:cacheMegabytes:policy:prefetch:slotOrder:bypassPageCache:inputSets:fillAhead:)`.
-    package var values:
-        (
-            computeUnit: String, cacheMegabytes: Int, policy: String, prefetch: Bool, slotOrder: String,
-            pageCache: Bool, inputSets: Int, fillAhead: Bool
-        )
-    {
-        (computeUnit, cacheMB, policy, prefetch == .on, slotOrder, pageCache, inputSets, fillAhead == .on)
+    /// The options these arguments describe. Call it on arguments that passed ``validate()``.
+    package var options: ExpertStreamingOptions {
+        guard let cacheBytes = Self.bytes(megabytes: cacheMB) else {
+            preconditionFailure("--expert-cache-mb \(cacheMB) is out of range; validate() refuses it")
+        }
+        return ExpertStreamingOptions(
+            computeUnit: computeUnit, cacheBytes: cacheBytes, policy: policy, prefetch: prefetch == .on,
+            slotOrder: slotOrder, bypassPageCache: !pageCache, inputSets: inputSets, fillAhead: fillAhead == .on)
+    }
+
+    /// The `--expert-*` and `--prefetch` options set to something other than their default, for a
+    /// path that runs no streaming engine to refuse.
+    package var givenFlags: [String] {
+        // An instance built with `init()` holds no values until it is parsed: parse no arguments.
+        guard let defaults = try? Self.parse([]) else { preconditionFailure("the defaults do not parse") }
+        return [
+            cacheMB != defaults.cacheMB ? "--expert-cache-mb" : nil,
+            policy != defaults.policy ? "--expert-policy" : nil,
+            prefetch != defaults.prefetch ? "--prefetch" : nil,
+            slotOrder != defaults.slotOrder ? "--expert-slot-order" : nil,
+            computeUnit != defaults.computeUnit ? "--expert-compute-unit" : nil,
+            pageCache != defaults.pageCache ? "--expert-page-cache" : nil,
+            inputSets != defaults.inputSets ? "--expert-input-sets" : nil,
+            fillAhead != defaults.fillAhead ? "--expert-fill-ahead" : nil,
+        ].compactMap { $0 }
+    }
+
+    /// `megabytes` in bytes, or nil when it is negative or the bytes do not fit in an `Int`.
+    static func bytes(megabytes: Int) -> Int? {
+        let (bytes, overflow) = megabytes.multipliedReportingOverflow(by: 1 << 20)
+        return megabytes >= 0 && !overflow ? bytes : nil
     }
 
     package func validate() throws {
-        guard (0...(Int.max >> 20)).contains(cacheMB) else {
-            throw ValidationError("--expert-cache-mb must not be negative (got \(cacheMB))")
+        guard Self.bytes(megabytes: cacheMB) != nil else {
+            throw ValidationError("--expert-cache-mb must be between 0 and \(Int.max >> 20) (got \(cacheMB))")
         }
-        guard ["lru", "lfu"].contains(policy) else {
-            throw ValidationError("--expert-policy must be lru or lfu (got \(policy))")
-        }
-        guard ["routed", "stable"].contains(slotOrder) else {
-            throw ValidationError("--expert-slot-order must be routed or stable (got \(slotOrder))")
-        }
-        guard inputSets >= 0 else {
-            throw ValidationError("--expert-input-sets must not be negative (got \(inputSets))")
-        }
-        guard ["neural-engine", "gpu", "cpu"].contains(computeUnit) else {
-            throw ValidationError("--expert-compute-unit must be neural-engine, gpu or cpu (got \(computeUnit))")
+        do {
+            try options.validate()
+        } catch {
+            throw ValidationError(error.localizedDescription)
         }
     }
 }

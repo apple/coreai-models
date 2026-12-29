@@ -203,26 +203,39 @@ struct ExpertStreamerTests {
 
     /// A directory with `experts.safetensors`.
     static func writeSidecar() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("streamer-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let tensors = (0..<2).flatMap { layer in
+            partShapes.map { name, dtype, shape in
+                (
+                    name: "layers.\(layer).\(name)", dtype: dtype, shape: shape,
+                    bytes: (0..<numExperts).flatMap { record(layer: layer, expert: $0, part: name) }
+                )
+            }
+        }
+        try writeSafetensors(tensors, to: directory.appendingPathComponent(ExpertSidecarNames.weightsFile))
+        return directory
+    }
+
+    /// Writes `tensors`, in order, as a `.safetensors` file.
+    static func writeSafetensors(
+        _ tensors: [(name: String, dtype: String, shape: [Int], bytes: [UInt8])], to url: URL
+    ) throws {
         var header: [String: Any] = [:]
         var body: [UInt8] = []
-        for layer in 0..<2 {
-            for (name, dtype, shape) in partShapes {
-                let bytes = (0..<numExperts).flatMap { record(layer: layer, expert: $0, part: name) }
-                header["layers.\(layer).\(name)"] = [
-                    "dtype": dtype, "shape": shape, "data_offsets": [body.count, body.count + bytes.count],
-                ]
-                body += bytes
-            }
+        for tensor in tensors {
+            header[tensor.name] = [
+                "dtype": tensor.dtype, "shape": tensor.shape,
+                "data_offsets": [body.count, body.count + tensor.bytes.count],
+            ]
+            body += tensor.bytes
         }
         let json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
         var length = UInt64(json.count).littleEndian
         var file = Data(bytes: &length, count: 8)
         file.append(json)
         file.append(contentsOf: body)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("streamer-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try file.write(to: directory.appendingPathComponent(ExpertSidecarNames.weightsFile))
-        return directory
+        try file.write(to: url)
     }
 
     /// A directory with one raw file holding each expert's parts together (a 3-byte gap after each
@@ -558,6 +571,88 @@ struct ExpertStreamerTests {
             try ExpertStreamer(
                 sidecar: url, config: Self.config, parts: ["gate_q", "gate_s"], inputs: [wrong, wrong],
                 cacheSlotsPerLayer: 0)
+        }
+    }
+
+    /// A directory with `experts.safetensors` holding `gate_q`, `gate_s` and a float32 selection bias
+    /// `bias` per layer (`biasDType` F16 to store it in the wrong type), and `routers.safetensors` holding
+    /// float16 identity routers, which `experts.safetensors` lacks.
+    static func writeRoutingSidecar(bias: [Float], biasDType: String = "F32") throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let biasBytes = bias.flatMap { biasDType == "F32" ? f32($0) : f16(Float16($0)) }
+        let experts = (0..<2).flatMap { layer in
+            partShapes.filter { $0.name != "router" }.map { name, dtype, shape in
+                (
+                    name: "layers.\(layer).\(name)", dtype: dtype, shape: shape,
+                    bytes: (0..<numExperts).flatMap { record(layer: layer, expert: $0, part: name) }
+                )
+            } + [(name: "layers.\(layer).bias", dtype: biasDType, shape: [numExperts], bytes: biasBytes)]
+        }
+        try writeSafetensors(experts, to: directory.appendingPathComponent(ExpertSidecarNames.weightsFile))
+        let identity = (0..<numExperts).flatMap { e in (0..<hidden).flatMap { f16($0 == e ? 1 : 0) } }
+        let routers = (0..<2).map { layer in
+            (name: "layers.\(layer).router", dtype: "F16", shape: [numExperts, hidden], bytes: identity)
+        }
+        try writeSafetensors(routers, to: directory.appendingPathComponent("routers.safetensors"))
+        return directory
+    }
+
+    static var routingConfig: ExpertSidecarConfig {
+        var config = ExpertStreamerTests.config
+        config.scoring = "sigmoid"
+        config.routeScale = 2.5
+        config.selectionBias = "bias"
+        config.routers = "routers.safetensors"
+        return config
+    }
+
+    @Test("experts.json's scoring, route scale, selection bias and routers file reach the routing")
+    func sidecarRoutingRule() throws {
+        // The bias lifts expert 1 over experts 0 and 2: sigmoid([3, 1, 2, 0]) + bias ranks [1, 0].
+        let bias: [Float] = [0, 0.3, 0, 0]
+        let url = try Self.writeRoutingSidecar(bias: bias)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let buffers = Buffers()
+        let streamer = try makeStreamer(url: url, buffers: buffers, config: Self.routingConfig)
+        let hidden: [Float] = [3, 1, 2, 0]
+        let expected = ExpertRouting.route(
+            logits: hidden, k: 2, scoring: .sigmoid, selectionBias: bias, normalize: true, routeScale: 2.5)
+        #expect(expected.experts == [1, 0])
+        for layer in 0..<2 {
+            let routing = try streamer.prepare(layer: layer, hidden: hidden)
+            #expect(routing.experts == expected.experts)
+            for (actual, wanted) in zip(routing.weights, expected.weights) { #expect(abs(actual - wanted) < 1e-6) }
+            #expect(abs(routing.weights.reduce(0, +) - 2.5) < 1e-5)
+            buffers.expectHolds(layer: layer, position: 0, expert: 1)
+            buffers.expectHolds(layer: layer, position: 1, expert: 0)
+            #expect(buffers.weight(layer: layer, position: 0) == Float16(expected.weights[0]))
+        }
+        // The predictor ranks with the same bias.
+        #expect(streamer.predictor.predict(layer: 1, hidden: hidden) == expected.experts)
+    }
+
+    @Test("A selection bias that is not one float32 per expert is rejected")
+    func selectionBiasMustBeFloat32() throws {
+        let url = try Self.writeRoutingSidecar(bias: [0, 0.3, 0, 0], biasDType: "F16")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let buffers = Buffers()
+        #expect(throws: ExpertStore.StoreError.self) {
+            try makeStreamer(url: url, buffers: buffers, config: Self.routingConfig)
+        }
+    }
+
+    @Test("A separate routers file serves the router alone; a set that mixes it with other parts is refused")
+    func routersFileServesRouterOnly() throws {
+        let url = try Self.writeSidecar()
+        defer { try? FileManager.default.removeItem(at: url) }
+        // experts.safetensors holds the router too, so a mixed set looked up there would open quietly.
+        var config = Self.config
+        config.routers = ExpertSidecarNames.weightsFile
+        #expect(try config.openStore(directory: url, parts: [ExpertSidecarNames.routerPart]).parts == ["router"])
+        #expect(try config.openStore(directory: url, parts: ["gate_q"]).parts == ["gate_q"])
+        #expect(throws: ExpertStore.StoreError.self) {
+            try config.openStore(directory: url, parts: [ExpertSidecarNames.routerPart, "gate_q"])
         }
     }
 

@@ -145,6 +145,8 @@ final class ExpertStore: @unchecked Sendable {
 
     /// Maps the files an indexed sidecar names; relative paths are resolved against `directory`.
     ///
+    /// Only the files that hold a tensor of `selectedParts` are opened and mapped.
+    ///
     /// - Parameter mapping: Whether to map the files. A store opened without mapping serves
     ///   ``read(layer:expert:part:into:)`` only, and takes no address space for its files.
     convenience init(
@@ -153,6 +155,10 @@ final class ExpertStore: @unchecked Sendable {
         var files: [URL] = []
         var tensors: [String: Tensor] = [:]
         for (name, entry) in index {
+            // Skip the tensors of other parts before their file is opened. A name that is not
+            // `layers.<layer>.<part>` is kept, for the designated initializer to reject.
+            let fields = name.split(separator: ".", omittingEmptySubsequences: false)
+            if let selectedParts, fields.count == 3, !selectedParts.contains(String(fields[2])) { continue }
             let url =
                 entry.file.hasPrefix("/") ? URL(fileURLWithPath: entry.file) : directory.appending(path: entry.file)
             let file = files.firstIndex(of: url) ?? files.count
@@ -162,9 +168,14 @@ final class ExpertStore: @unchecked Sendable {
             else {
                 throw StoreError.invalid("index entry '\(name)' has an invalid shape, offset, nbytes or stride")
             }
+            let (byteCount, overflow) = experts.multipliedReportingOverflow(by: entry.nbytes)
+            guard !overflow else {
+                throw StoreError.invalid(
+                    "index entry '\(name)' has \(experts) records of \(entry.nbytes) bytes, too many to address")
+            }
             tensors[name] = Tensor(
-                file: file, offset: entry.offset, stride: entry.stride ?? entry.nbytes,
-                byteCount: experts * entry.nbytes, shape: entry.shape, dtype: entry.dtype)
+                file: file, offset: entry.offset, stride: entry.stride ?? entry.nbytes, byteCount: byteCount,
+                shape: entry.shape, dtype: entry.dtype)
         }
         try self.init(tensors: tensors, files: files, parts: selectedParts, mapping: mapping)
     }
@@ -180,6 +191,10 @@ final class ExpertStore: @unchecked Sendable {
                 throw StoreError.invalid("tensor '\(name)' is not named layers.<layer>.<part>")
             }
             if let selectedParts, !selectedParts.contains(String(fields[2])) { continue }
+            guard let experts = tensor.shape.first, experts > 0 else {
+                throw StoreError.invalid(
+                    "tensor '\(name)' has shape \(tensor.shape); its first dimension is the expert")
+            }
             byLayer[layer, default: [:]][String(fields[2])] = tensor
         }
         if let selectedParts, let missing = selectedParts.subtracting(byLayer[0].map { Set($0.keys) } ?? []).min() {
@@ -232,12 +247,21 @@ final class ExpertStore: @unchecked Sendable {
             for file in files { Self.unmap(file) }
             throw error
         }
-        // Every record must lie inside its file.
+        // Every record must lie inside its file. The offsets and strides come from the file's header or
+        // index, so the arithmetic is checked: a value too large to add up is rejected like one past the
+        // end of the file.
         for (layer, layerLocations) in locations.enumerated() {
             for (part, location) in layerLocations.enumerated() {
-                let end = location.offset + (numExperts - 1) * location.stride + recordBytes[part]
-                guard end <= files[location.file].length else {
+                let (span, spanOverflow) = (numExperts - 1).multipliedReportingOverflow(by: location.stride)
+                let (start, startOverflow) = location.offset.addingReportingOverflow(span)
+                let (end, endOverflow) = start.addingReportingOverflow(recordBytes[part])
+                guard !spanOverflow, !startOverflow, !endOverflow, end <= files[location.file].length else {
                     for file in files { Self.unmap(file) }
+                    if spanOverflow || startOverflow || endOverflow {
+                        throw StoreError.invalid(
+                            "layers.\(layer).\(parts[part]) has an offset (\(location.offset)) or stride "
+                                + "(\(location.stride)) too large to address")
+                    }
                     throw StoreError.invalid(
                         "layers.\(layer).\(parts[part]) ends at byte \(end) of \(urls[location.file].lastPathComponent), "
                             + "which has \(files[location.file].length)")

@@ -50,14 +50,7 @@ enum ExpertRouting {
         normalize: Bool = true, routeScale: Float = 1
     ) -> (experts: [Int], weights: [Float]) {
         precondition(selectionBias == nil || selectionBias!.count == logits.count, "one bias per expert")
-        // The same steps as the exporter's rule, so that both select and weigh alike in float32: a
-        // normalized softmax ranks by the logits themselves and weighs with a softmax over the
-        // selected logits, which also keeps two logits that round to the same softmax score apart.
-        let scores: [Float]
-        switch scoring {
-        case .softmax: scores = normalize ? logits : softmax(logits)
-        case .sigmoid: scores = logits.map { 1 / (1 + expf(-$0)) }
-        }
+        let scores = scores(logits: logits, scoring: scoring, normalize: normalize)
         let ranking = selectionBias.map { bias in zip(scores, bias).map { $0 + $1 } } ?? scores
         let experts = ranking.withUnsafeBufferPointer { topK($0, k: k) }
         var weights = experts.map { scores[$0] }
@@ -71,6 +64,19 @@ enum ExpertRouting {
         }
         if routeScale != 1 { weights = weights.map { $0 * routeScale } }
         return (experts, weights)
+    }
+
+    /// The per-expert scores that ``route(logits:k:scoring:selectionBias:normalize:routeScale:)``
+    /// adds the selection bias to and ranks.
+    ///
+    /// The same steps as the exporter's rule, so that both select and weigh alike in float32: a
+    /// normalized softmax ranks by the logits themselves and weighs with a softmax over the selected
+    /// logits, which also keeps two logits that round to the same softmax score apart.
+    static func scores(logits: [Float], scoring: Scoring, normalize: Bool) -> [Float] {
+        switch scoring {
+        case .softmax: return normalize ? logits : softmax(logits)
+        case .sigmoid: return logits.map { 1 / (1 + expf(-$0)) }
+        }
     }
 }
 
@@ -115,12 +121,15 @@ struct ExpertRouterPredictor: Sendable {
     private let routers: [[Float]]
     /// How the model scores logits; matters only with a selection bias.
     let scoring: ExpertRouting.Scoring
+    /// Whether the model renormalizes the selected weights (`norm_topk_prob`); with softmax scoring
+    /// and a selection bias it decides whether the bias is added to the logits or to their softmax.
+    let normalize: Bool
     /// Per layer, the bias added to the scores to rank the experts (nil for none).
     let selectionBias: [[Float]]?
 
     init(
         routers: [[Float]], numExperts: Int, hiddenSize: Int, count: Int, scoring: ExpertRouting.Scoring = .softmax,
-        selectionBias: [[Float]]? = nil
+        normalize: Bool = true, selectionBias: [[Float]]? = nil
     ) {
         precondition(count > 0 && count <= numExperts, "count must be in 1...numExperts")
         precondition(routers.allSatisfy { $0.count == numExperts * hiddenSize }, "router shape mismatch")
@@ -132,6 +141,7 @@ struct ExpertRouterPredictor: Sendable {
         self.hiddenSize = hiddenSize
         self.count = count
         self.scoring = scoring
+        self.normalize = normalize
         self.selectionBias = selectionBias
     }
 
@@ -161,11 +171,7 @@ struct ExpertRouterPredictor: Sendable {
         guard let bias = selectionBias?[layer] else {
             return logits.withUnsafeBufferPointer { ExpertRouting.topK($0, k: count) }
         }
-        let scores: [Float]
-        switch scoring {
-        case .softmax: scores = ExpertRouting.softmax(logits)
-        case .sigmoid: scores = logits.map { 1 / (1 + expf(-$0)) }
-        }
+        let scores = ExpertRouting.scores(logits: logits, scoring: scoring, normalize: normalize)
         return zip(scores, bias).map { $0 + $1 }.withUnsafeBufferPointer { ExpertRouting.topK($0, k: count) }
     }
 }
