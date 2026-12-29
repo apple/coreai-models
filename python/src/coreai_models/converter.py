@@ -76,6 +76,7 @@ def export_stateless(
             "per input (None for a fully static one)."
         )
 
+    _check_distinct_args(dummy_inputs, input_names)
     wrapper.eval()
 
     def export_fn(module: torch.nn.Module) -> torch.export.ExportedProgram:
@@ -105,6 +106,21 @@ def make_converter(
     return coreai_torch.TorchConverter(mode=mode.DEBUG if include_debug_info else mode.RELEASE)
 
 
+def _check_distinct_args(args: tuple[torch.Tensor, ...], input_names: Sequence[str]) -> None:
+    seen: dict[int, int] = {}
+    for i, arg in enumerate(args):
+        if not isinstance(arg, torch.Tensor) or arg.numel() == 0:
+            continue
+        key = arg.untyped_storage().data_ptr()
+        if key in seen:
+            names = [input_names[j] if j < len(input_names) else str(j) for j in (seen[key], i)]
+            raise ValueError(
+                f"sample inputs {names[0]!r} and {names[1]!r} share memory; pass separate "
+                "tensors (torch.export would bind both names to one input)"
+            )
+        seen[key] = i
+
+
 def add_function(
     converter: coreai_torch.TorchConverter,
     name: str,
@@ -121,7 +137,12 @@ def add_function(
     ``args`` are sample inputs for tracing and ``dynamic_shapes`` marks dynamic axes, as in
     ``torch.export.export``. Functions added to one converter share weights. ``decompositions``
     defaults to Core AI's table.
+
+    Raises:
+        ValueError: If two of ``args`` share memory. ``torch.export`` then binds every use of
+            them to one of the inputs, and the other input is ignored by the program.
     """
+    _check_distinct_args(args, input_names)
     module.eval()
     with torch.no_grad():
         exported = torch.export.export(module, args=args, dynamic_shapes=dynamic_shapes)
