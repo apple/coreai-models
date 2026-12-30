@@ -31,7 +31,8 @@ dependencies = [
     "coreai-torch==0.4.3",
     "coreai-opt[flash-kmeans]==0.5.0",
     "torch==2.9.0",
-    "timm>=1.0.30,<2.0",
+    # Exact: FastVLM's vision tower is timm's fastvit_mci3, which must stay equal to ml-fastvlm's.
+    "timm==1.0.30",
     "torchao<0.18.0",
     "setuptools>=42",
     "numpy>=2.2,<3.0",

@@ -421,7 +421,7 @@ requires-dist = [
     { name = "safetensors", specifier = ">=0.5,<1.0" },
     { name = "sentencepiece", specifier = ">=0.2,<1.0" },
     { name = "setuptools", specifier = ">=42" },
-    { name = "timm", specifier = ">=1.0.30,<2.0" },
+    { name = "timm", specifier = "==1.0.30" },
     { name = "tokenizers", specifier = ">=0.22,<0.23" },
     { name = "torch", specifier = "==2.9.0" },
     { name = "torchao", specifier = "<0.18.0" },
