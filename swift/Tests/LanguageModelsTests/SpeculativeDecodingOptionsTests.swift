@@ -51,8 +51,8 @@ struct SpeculativeDecodingOptionsTests {
     func ignoredOptions() throws {
         #expect(SpeculativeDecodingOptions.ignoredWarning(ignored: []) == nil)
         let warning = try #require(
-            SpeculativeDecodingOptions.ignoredWarning(ignored: ["--top-k", "--chunk-size"]))
-        #expect(warning.contains("--top-k, --chunk-size"))
+            SpeculativeDecodingOptions.ignoredWarning(ignored: ["--print-logits", "--chunk-size"]))
+        #expect(warning.contains("--print-logits, --chunk-size"))
         #expect(warning.hasPrefix("Warning: speculative decoding ignores"))
     }
 

@@ -29,7 +29,7 @@ import torch.nn as nn
 from typing_extensions import Self, override
 
 from coreai_models._constants import MAIN_GRAPH_NAME
-from coreai_models.hub import BackendName, get_backend, resolve_download_id
+from coreai_models.hub import BackendName, resolve_checkpoint_dir
 from coreai_models.models.base import EagerState, TraceSpec
 from coreai_models.models.macos.qwen3 import Qwen3ForCausalLM, Qwen3Model
 from coreai_models.primitives.macos.cache import KVCache
@@ -210,13 +210,9 @@ class HybridAgentForCausalLM(Qwen3ForCausalLM):
 
         ``huggingface_model_id`` may also be a local checkpoint directory, read in place.
         """
-        if Path(huggingface_model_id).is_dir():
-            model_dir = huggingface_model_id
-        else:
-            model_dir = get_backend(backend).snapshot(
-                resolve_download_id(huggingface_model_id, backend),
-                allow_patterns=[HYBRIDLINK_WEIGHTS_FILE],
-            )
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id, backend, allow_patterns=[HYBRIDLINK_WEIGHTS_FILE]
+        )
         weights_path = Path(model_dir) / HYBRIDLINK_WEIGHTS_FILE
         if not weights_path.is_file():
             raise FileNotFoundError(

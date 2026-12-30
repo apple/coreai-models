@@ -184,29 +184,6 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
         return (bestToken, logits)
     }
 
-    fileprivate static func computeTextDelta(
-        generatedTokens: [Int32],
-        previousDecodedText: inout String,
-        tokenizer: any Tokenizer,
-        tokenStep: Int
-    ) -> String {
-        let decodeSpan = InstrumentsProfiler.beginDecode(step: tokenStep)
-        let fullDecodedText = tokenizer.decode(tokens: generatedTokens.map { Int($0) })
-        decodeSpan.end()
-
-        // Compare Unicode scalars: a Character-wise prefix re-emits the grapheme a token extends.
-        let fullScalars = fullDecodedText.unicodeScalars
-        let common = zip(fullScalars, previousDecodedText.unicodeScalars).prefix(while: { $0 == $1 }).count
-        let delta = String(String.UnicodeScalarView(fullScalars.dropFirst(common)))
-
-        if delta.unicodeScalars.contains(where: { $0 == "\u{FFFD}" }) {
-            return ""
-        }
-
-        previousDecodedText = fullDecodedText
-        return delta
-    }
-
     // MARK: - Vocabulary size derivation
 
     /// Derive vocabulary size from a tokenizer using binary search.
@@ -309,7 +286,7 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
         private var inputTokens: [Int32]
         private let maxTokens: Int
         private var generatedTokens: [Int32] = []
-        private var previousDecodedText: String = ""
+        private var textDecoder: StreamingTextDecoder
         private var tokenStep: Int = 0
         private var finished: Bool = false
         private let outcome: StopReasonStore
@@ -331,6 +308,7 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
             self.tokenCount = prepared.tokenCount
             self.tokenIds = prepared.tokenIds
             self.tokenizer = tokenizer
+            self.textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
             self.inferenceEngine = inferenceEngine
             self.samplingConfiguration = samplingConfiguration
             self.stopSequences = stopSequences
@@ -350,9 +328,7 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
                     return nil
                 }
                 if session.isTerminated {
-                    finished = true
-                    outcome.setIfUnset(.eos)
-                    return nil
+                    return finish(.eos)
                 }
 
                 let result: (Int32?, [LogitsScalarType]?)
@@ -385,9 +361,7 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
                     // Sampled, and paid for, though not part of the reply.
                     tokenCount.set(generatedTokens.count + 1)
                     tokenIds?.append(bestToken)
-                    finished = true
-                    outcome.setIfUnset(.stopSequence(tokenizer.decode(tokens: [Int(bestToken)])))
-                    return nil
+                    return finish(.stopSequence(tokenizer.decode(tokens: [Int(bestToken)])))
                 }
 
                 inputTokens.append(bestToken)
@@ -397,24 +371,26 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
                 tokenStep += 1
 
                 if terminatedAfterAccept {
-                    finished = true
-                    outcome.setIfUnset(.eos)
-                    return nil
+                    return finish(.eos)
                 }
 
-                let delta = ConstrainedDecodingStrategy.computeTextDelta(
-                    generatedTokens: generatedTokens,
-                    previousDecodedText: &previousDecodedText,
-                    tokenizer: tokenizer,
-                    tokenStep: tokenStep
-                )
+                let decodeSpan = InstrumentsProfiler.beginDecode(step: tokenStep)
+                let delta = textDecoder.append(bestToken) ?? ""
+                decodeSpan.end()
 
                 return GenerationResult(text: delta, tokenId: bestToken, rawLogits: logits)
             }
 
+            return finish(.maxTokens)
+        }
+
+        /// Ends the stream with `reason`. Returns the text the decoder still holds because it ended in
+        /// U+FFFD, if there is any; the next call returns nil.
+        private func finish(_ reason: StopReason) -> GenerationResult? {
             finished = true
-            outcome.setIfUnset(.maxTokens)
-            return nil
+            outcome.setIfUnset(reason)
+            let held = textDecoder.flush()
+            return held.isEmpty ? nil : GenerationResult(text: held, tokenId: 0, rawLogits: nil)
         }
     }
 }

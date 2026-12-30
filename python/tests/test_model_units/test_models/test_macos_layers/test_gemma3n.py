@@ -264,6 +264,72 @@ class TestGemma3nForCausalLM:
 
         assert our_model.lm_head.weight is our_model.model.embed_tokens.weight
 
+    def test_new_eager_state_uses_compact_slots(self):
+        config = _make_gemma3n_config(num_hidden_layers=10, num_kv_shared_layers=2)
+        model = Gemma3nForCausalLM(config, model_device="cpu")
+
+        state = model.new_eager_state(dtype=torch.float32, device="meta", max_seq_len=16)
+        assert len(state.tensors) == 2
+        assert state.offset == 0
+        expected_shape = (8, 1, config.num_key_value_heads, 16, config.head_dim)
+        assert state.tensors[0].shape == expected_shape
+        assert state.tensors[1].shape == expected_shape
+        assert state.tensors[0].dtype == torch.float32
+        assert state.tensors[0].device == torch.device("meta")
+        assert state.tensors[1].device == torch.device("meta")
+
+        default_state = model.new_eager_state(dtype=torch.float16, device="cpu")
+        assert default_state.tensors[0].shape == (
+            8,
+            1,
+            config.num_key_value_heads,
+            config.max_position_embeddings,
+            config.head_dim,
+        )
+        assert default_state.tensors[0].dtype == torch.float16
+
+        # Unshared config (num_kv_shared_layers=0) allocates one slot per layer.
+        unshared_cfg = _make_gemma3n_config(num_hidden_layers=5, num_kv_shared_layers=0)
+        unshared = Gemma3nForCausalLM(unshared_cfg, model_device="cpu")
+        unshared_state = unshared.new_eager_state(dtype=torch.float32, device="meta", max_seq_len=8)
+        assert unshared_state.tensors[0].shape[0] == 5
+
+        # Truncated config (num_hidden_layers <= num_kv_shared_layers, e.g. --num-layers 5 on E2B).
+        full_e2b = _make_gemma3n_config(num_hidden_layers=30, num_kv_shared_layers=10)
+        trunc_cfg = Gemma3nForCausalLM._get_reauthored_config(full_e2b, num_layers=5)
+        trunc = Gemma3nForCausalLM(trunc_cfg, model_device="cpu").eval()
+        k_cls, _ = Gemma3nForCausalLM.create_cache_tensors(trunc_cfg, seq_len=8)
+        assert k_cls.shape[0] == 5
+        trunc_state = trunc.new_eager_state(dtype=torch.float32, device="cpu", max_seq_len=8)
+        assert trunc_state.tensors[0].shape[0] == trunc.model.num_cache_slots == 5
+        with torch.no_grad():
+            logits = trunc.eager_step(torch.tensor([[1, 2, 3]], dtype=torch.int32), trunc_state)
+        assert logits.shape == (1, 3, trunc_cfg.vocab_size)
+
+    def test_eager_step_matches_hf_prefill_and_decode(self):
+        sparsity = [0.95, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        config = _make_gemma3n_config(
+            num_hidden_layers=10,
+            num_kv_shared_layers=2,
+            activation_sparsity_pattern=sparsity,
+        )
+        hf_model, our_model = _build_models(config)
+
+        input_ids = torch.randint(0, 200, (1, 10))
+        state = our_model.new_eager_state(dtype=torch.float32, device="cpu", max_seq_len=16)
+
+        with torch.no_grad():
+            hf_logits = hf_model(input_ids=input_ids, use_cache=True).logits
+
+            chunks = [our_model.eager_step(input_ids[:, :6], state)]
+            assert state.offset == 6
+            for i in range(6, 10):
+                chunks.append(our_model.eager_step(input_ids[:, i : i + 1], state))
+            assert state.offset == 10
+            our_logits = torch.cat(chunks, dim=1)
+
+        torch.testing.assert_close(our_logits, hf_logits, atol=1e-4, rtol=1e-4)
+
 
 class TestChunkedEmbedding:
     """Per-layer table split to stay under the GPU gather element limit (#313)."""

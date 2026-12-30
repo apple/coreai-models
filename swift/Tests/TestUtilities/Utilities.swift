@@ -23,6 +23,22 @@ public struct CIEnvironment {
 
 // MARK: - Mock Tokenizer
 
+/// The number of tokens of each `MockTokenizer.decode` call, to check how much text a streaming site
+/// decodes per generated token.
+public final class DecodeLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Int] = []
+
+    public init() {}
+
+    /// The token count of each decode call, in order.
+    public var lengths: [Int] { lock.withLock { recorded } }
+
+    public func record(_ length: Int) {
+        lock.withLock { recorded.append(length) }
+    }
+}
+
 /// Mock tokenizer with round-trip support for ASCII text.
 /// - encode("hello") → [104, 101, 108, 108, 111] (UTF-8 bytes)
 /// - decode([104, 101, 108, 108, 111]) → "hello"
@@ -36,10 +52,13 @@ public struct MockTokenizer: Tokenizer, Sendable {
     /// When true, `encode` prepends a BOS token (ID 1) unless
     /// `addSpecialTokens` is false, like Gemma and Llama tokenizers do.
     public let prependsBos: Bool
+    /// When set, records the length of every `decode` call.
+    public let decodeLog: DecodeLog?
 
-    public init(vocab: [String: Int] = [:], prependsBos: Bool = false) {
+    public init(vocab: [String: Int] = [:], prependsBos: Bool = false, decodeLog: DecodeLog? = nil) {
         self.vocab = vocab
         self.prependsBos = prependsBos
+        self.decodeLog = decodeLog
     }
 
     public var bosToken: String? { prependsBos ? "<bos>" : nil }
@@ -63,6 +82,7 @@ public struct MockTokenizer: Tokenizer, Sendable {
     }
 
     public func decode(tokens: [Int]) -> String {
+        decodeLog?.record(tokens.count)
         let bytes = tokens.compactMap { (0...255).contains($0) ? UInt8($0) : nil }
         return String(decoding: bytes, as: UTF8.self)
     }

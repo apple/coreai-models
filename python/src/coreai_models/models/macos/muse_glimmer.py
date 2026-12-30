@@ -45,7 +45,7 @@ from coreai_models._constants import (
     VALUE_CACHE_NAME,
 )
 from coreai_models._hf import checkpoint_quant_method, refuse_import_only_checkpoint
-from coreai_models.hub import BackendName, get_backend, resolve_download_id
+from coreai_models.hub import BackendName, resolve_checkpoint_dir
 from coreai_models.models.base import (
     BaseForCausalLM,
     EagerState,
@@ -530,8 +530,9 @@ class MuseGlimmerForCausalLM(BaseForCausalLM):
         # This loader never builds the explicit additive mask; refuse it rather than ignore it.
         if use_attention_mask:
             raise ValueError(f"{cls.__name__} does not support use_attention_mask=True.")
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 
@@ -1123,8 +1124,9 @@ class MuseGlimmerForCausalLMEmbeddings(BaseForCausalLM):
         """Load text decoder weights shard-by-shard, skipping vision encoder and embed_tokens."""
         import re
 
-        model_dir = get_backend(backend).snapshot(
-            resolve_download_id(huggingface_model_id_or_path, backend),
+        model_dir = resolve_checkpoint_dir(
+            huggingface_model_id_or_path,
+            backend,
             allow_patterns=["*.safetensors", "*.safetensors.index.json", "config.json"],
         )
 

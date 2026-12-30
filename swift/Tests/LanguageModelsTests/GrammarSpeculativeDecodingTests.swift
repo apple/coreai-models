@@ -145,6 +145,25 @@ struct GrammarSpeculativeDecodingTests {
         #expect(result.stats.draftTokensAccepted == 0)
     }
 
+    @Test("A grammar follows a greedy sampling configuration into the run and is refused with any other")
+    func grammarNeedsGreedyDecoding() async throws {
+        let target = ScriptedEngine(promptLength: 1, script: script, stopToken: stop, decoy: 1)
+        let decoder = SpeculativeDecoder(
+            drafter: ConstantDrafter(token: Int32(UInt8(ascii: "z"))), target: target, numDraftTokens: 3)
+        var emitted: [Int32] = []
+        _ = try await decoder.generate(
+            promptTokens: [112], maxNewTokens: 64, stopTokenIds: [stop], sampling: .greedy,
+            constraint: try makeConstraint(forcedRunLimit: 0), onToken: { emitted.append($0) })
+        #expect(emitted == script + [stop])
+
+        await #expect(throws: InferenceRuntimeError.self) {
+            _ = try await decoder.generate(
+                promptTokens: [112], maxNewTokens: 64, stopTokenIds: [stop],
+                sampling: SamplingConfiguration(temperature: 0.7),
+                constraint: try makeConstraint(forcedRunLimit: 0), onToken: { _ in })
+        }
+    }
+
     @Test(
         "Output equals grammar-constrained greedy decoding of the target, whatever drafts and ties",
         arguments: [

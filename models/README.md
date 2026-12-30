@@ -203,7 +203,7 @@ AIModelAsset.load("outputModel.aimodel").update_metadata(
 | The running context        | `--prompt-lookup`        | Needs no extra model; a block whose recent tokens recur earlier proposes what followed. Helps when the output copies from the prompt.             |
 | A draft head in the bundle | `--speculative`          | Gemma 4; see [its README](gemma4/README.md#draft-head-speculative-decoding).                                                                      |
 
-With greedy decoding (`--sampling-strategy greedy` or `--temperature 0`) the output is token for token what the target produces alone. With temperature sampling the output follows the target's distribution (the accept/reject scheme of [Chen et al. 2023](https://arxiv.org/abs/2302.01318)), and `--seed` makes a run reproducible. `--prompt-lookup` and `--speculative` propose each token with no draft distribution, which the scheme treats as a draw with all its mass on that token: it is accepted with the target's probability for it, so these drafts are accepted less often as the temperature rises. `--json-schema` with speculation still needs greedy decoding.
+With greedy decoding (`--sampling-strategy greedy` or `--temperature 0`) the output is token for token what the target produces alone. With temperature sampling the output follows the target's distribution (the accept/reject scheme of [Chen et al. 2023](https://arxiv.org/abs/2302.01318)), and `--seed` makes a run reproducible. Speculation samples with the temperature alone: `--top-k`, `--top-p`, `--min-p` and `--repetition-penalty` are refused. `--prompt-lookup` and `--speculative` propose each token with no draft distribution, which the scheme treats as a draw with all its mass on that token: it is accepted with the target's probability for it, so these drafts are accepted less often as the temperature rises. `--json-schema` with speculation still needs greedy decoding.
 
 ```bash
 # Prompt lookup, no extra model
@@ -391,7 +391,7 @@ For models with bespoke export logic that doesn't fit the standard `coreai.llm.e
 - `export.py` — Standalone conversion script with [PEP 723](https://peps.python.org/pep-0723/) inline dependencies. It must accept a `--include-debug-info` flag and construct its `TorchConverter` with `TorchConverter.Mode.RELEASE` by default, so that every export path in the repo produces assets with the same debug information. See [Debug Information](#debug-information).
 - `README.md` — Model introduction, export recipe and example Swift code to make app integration easier.
 
-For models that fit the standard `coreai.llm.export` or `coreai.diffusion.export` pipeline, add a `ModelPreset` entry to [`model_registry.py`](../python/src/coreai_models/model_registry.py) instead.
+For models that fit the standard `coreai.llm.export` or `coreai.diffusion.export` pipeline, add a `ModelPreset` entry to [`model_registry.py`](../python/src/coreai_models/model_registry.py) instead. An LLM that exports through its own recipe can have a preset too: set `export_script` to the recipe's path, and `coreai.llm.export` skips the preset and names the script.
 
 ### Declaring State Kinds
 

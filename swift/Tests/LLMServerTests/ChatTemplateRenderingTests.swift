@@ -48,7 +48,7 @@ struct ChatTemplateRenderingTests {
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let tokens = tokenizeMessages(
+        let tokens = try tokenizeMessages(
             request.messages, tools: request.tools, reasoningEffort: reasoningEffort, tokenizer: tokenizer,
             toolCallDetection: nil, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
         return tokenizer.decode(tokens: tokens)
@@ -100,7 +100,7 @@ struct ChatTemplateRenderingTests {
         let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let tokens = tokenizeMessages(
+        let tokens = try tokenizeMessages(
             request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
         // swift-jinja 3 prints a boolean as Python Jinja does.
         #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=False")
@@ -226,5 +226,161 @@ struct ChatTemplateRenderingTests {
         let valid = try JSONDecoder().decode(
             ChatCompletionRequest.self, from: Data(#"{"messages":[{"role":"user","content":"hi"}]}"#.utf8))
         #expect(try await handleChatCompletion(valid, state: state).status == .tooManyRequests)
+    }
+
+    private func errorDetail(_ error: ServerError) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(chatErrorBody(error))
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try #require(object["error"] as? [String: Any])
+    }
+
+    @Test("input_audio content part is rejected with HTTP 400 before queueing, naming type and message index")
+    func inputAudioContentPartRefused() async throws {
+        let body = #"""
+            {"messages":[
+              {"role":"user","content":[{"type":"text","text":"first"}]},
+              {"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]}
+            ]}
+            """#
+        let state = try await Self.makeState(maxQueueDepth: 0)
+        let held = try await state.acquireAccess(lane: .batched)
+        defer { held.release() }
+
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+        #expect(try await handleChatCompletion(request, state: state).status == .badRequest)
+
+        let error = await #expect(throws: ServerError.self) {
+            _ = try await prepareStreaming(chatRequest: request, state: state)
+        }
+        let thrown = try #require(error)
+        #expect(thrown.isBadRequest)
+        let detail = try errorDetail(thrown)
+        #expect(detail["type"] as? String == "invalid_request_error")
+        let message = try #require(detail["message"] as? String)
+        #expect(message.contains("messages[1]"))
+        #expect(message.contains("'input_audio'"))
+    }
+
+    @Test(
+        "Unsupported and misspelled content part types are rejected with type and zero-based message index",
+        arguments: ["file", "video_url", "textt", "image"])
+    func unsupportedContentPartTypesRefused(partType: String) async throws {
+        let body = #"{"messages":[{"role":"user","content":[{"type":"\#(partType)"}]}]}"#
+        let state = try await Self.makeState(maxQueueDepth: 1)
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+
+        #expect(try await handleChatCompletion(request, state: state).status == .badRequest)
+
+        let error = await #expect(throws: ServerError.self) {
+            _ = try await prepareStreaming(chatRequest: request, state: state)
+        }
+        let thrown = try #require(error)
+        #expect(thrown.isBadRequest)
+        let detail = try errorDetail(thrown)
+        #expect(detail["type"] as? String == "invalid_request_error")
+        let message = try #require(detail["message"] as? String)
+        #expect(message.contains("messages[0]"))
+        #expect(message.contains("'\(partType)'"))
+    }
+
+    @Test("Valid text and image_url content parts pass validation and render unchanged")
+    func validContentPartsAccepted() async throws {
+        let objectURL = try ImageInputTests.pngURL(width: 1)
+        let stringURL = try ImageInputTests.pngURL(width: 2)
+        let body = #"""
+            {"messages":[
+              {"role":"user","content":[{"type":"text","text":"hello"}]},
+              {"role":"user","content":[
+                {"type":"text","text":"look"},
+                {"type":"image_url","image_url":{"url":"\#(objectURL)"}},
+                {"type":"text","text":"and"},
+                {"type":"image_url","image_url":"\#(stringURL)"}
+              ]}
+            ]}
+            """#
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+        try checkContentParts(request)
+        #expect(request.messages[0].content.textContent == "hello")
+        #expect(request.messages[1].content.imageDataURLs == [objectURL, stringURL])
+
+        let textOnly = #"{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#
+        #expect(try await render(textOnly) == "[user]hello\n")
+
+        let state = try await ImageInputTests.makeState(
+            engine: StubImageEngine(), template: ImageInputTests.partsTemplate)
+        let prompt = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: "s")
+        let image = Int(ImageInputTests.imageTokenId)
+        #expect(prompt.tokens.split { $0 != image }.map(\.count) == [2, 3])
+        #expect(state.tokenizer.decode(tokens: prompt.tokens.filter { $0 != image }) == "[user]hello[user]lookand")
+        #expect(try #require(prompt.images).joined.tokenCount == 5)
+    }
+
+    @Test("A request the chat template refuses with raise_exception is a 400 with its message, not a plain-text prompt")
+    func templateFailureIsBadRequest() async throws {
+        // As Qwen4's template does for a reasoning_effort it does not know.
+        let template = """
+            {%- if reasoning_effort == 'off' %}{{ raise_exception('Unknown reasoning_effort: off') }}{% endif -%}
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(#"{"model": "m", "messages": [{"role": "user", "content": "Hi"}]}"#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+
+        let rendered = try tokenizeMessages(
+            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil)
+        #expect(tokenizer.decode(tokens: rendered) == "[user]Hi")
+
+        let error = #expect(throws: ServerError.self) {
+            try tokenizeMessages(request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil)
+        }
+        #expect(error?.isBadRequest == true)
+        #expect(error?.localizedDescription == "the chat template refused the request: Unknown reasoning_effort: off")
+    }
+
+    @Test("Tool call IDs reach a Mistral [TOOL_CALLS] template as the 9 alphanumeric characters it requires")
+    func mistralToolCallIds() async throws {
+        // Mistral-7B-Instruct-v0.3's check, on both a past call and its result.
+        let template = """
+            {%- for m in messages -%}
+            {%- if m.tool_calls -%}
+            {%- for tc in m.tool_calls -%}
+            {%- if tc.id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{% endif -%}
+            [CALL {{ tc.id }}]
+            {%- endfor -%}
+            {%- elif m.role == 'tool' -%}
+            {%- if m.tool_call_id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{% endif -%}
+            [RESULT {{ m.tool_call_id }}]{{ m.content }}
+            {%- else %}[{{ m.role }}]{{ m.content }}{% endif -%}
+            {%- endfor -%}
+            """
+        let request = try JSONDecoder().decode(
+            ChatCompletionRequest.self,
+            from: Data(
+                #"""
+                {"model": "m", "messages": [
+                  {"role": "user", "content": "Weather?"},
+                  {"role": "assistant", "content": "", "tool_calls": [{"id": "call_ab12cd34", "type": "function",
+                    "function": {"name": "weather", "arguments": "{}"}}]},
+                  {"role": "tool", "tool_call_id": "call_ab12cd34", "content": "sunny"}]}
+                """#.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        let tokens = try tokenizeMessages(request.messages, tokenizer: tokenizer, toolCallDetection: mistral)
+        #expect(tokenizer.decode(tokens: tokens) == "[user]Weather?[CALL lab12cd34][RESULT lab12cd34]sunny")
+    }
+
+    @Test("templateCallId maps IDs to 9 alphanumeric characters for [TOOL_CALLS] only")
+    func templateCallIdMapping() {
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        #expect(mistral.templateCallId("call_ab12cd34") == "lab12cd34")
+        #expect(mistral.templateCallId("Ab3dE6gH9") == "Ab3dE6gH9")
+        #expect(mistral.templateCallId("x-1") == "0000000x1")
+        let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        #expect(qwen.templateCallId("call_ab12cd34") == "call_ab12cd34")
     }
 }

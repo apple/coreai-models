@@ -247,6 +247,7 @@ let package = Package(
                 "CoreAIShared",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "Jinja", package: "swift-jinja"),
             ],
             path: "swift/Sources/Tools/llm-server",
             swiftSettings: [
@@ -374,6 +375,12 @@ let package = Package(
             ],
             path: "swift/Tests/LanguageModelsTests",
             resources: [
+                .copy("Resources/ByteLevelCleanupTokenizer"),
+                .copy("Resources/ByteLevelEmojiTokenizer"),
+                .copy("Resources/GemmaAddedWhitespaceTokenizer"),
+                .copy("Resources/GraphemeByteFallbackTokenizer"),
+                .copy("Resources/LlamaStripByteFallbackTokenizer"),
+                .copy("Resources/MetaspaceByteFallbackTokenizer"),
                 .copy("Resources/MinimalTokenizer"),
                 .copy("Resources/QwenSplitTokenizer"),
                 .copy("Resources/hybridagent_latent_reasoning.json"),

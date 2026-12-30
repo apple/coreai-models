@@ -25,6 +25,18 @@ public struct ToolCallParser: Sendable {
     private let format: Format
     private var buffer: String = ""
     private var isInsideToolCall: Bool = false
+    /// Inside a `<function=…>` call written without its opening `<tool_call>` (Qwen3-Coder), held until
+    /// `</tool_call>` shows whether it is a call.
+    private var isInsideBareFunction: Bool = false
+    /// Whether the text before `buffer` leaves a line with nothing on it but spaces or tabs, so a
+    /// `<function=` at the start of `buffer` would begin a line.
+    private var isAtLineStart = true
+    /// Blocks emitted as `.text` because they held no call the format reads or the stream ended inside them.
+    public private(set) var unparsedBlockCount = 0
+    /// Calls dropped from a block that did yield calls, such as a JSON array element with no `name` or an
+    /// invoke that never closes. Exact for JSON, counted by array element; an estimate for ATEM and
+    /// `<function=…>` bodies, counted from their invoke or function markers.
+    public private(set) var droppedCallCount = 0
 
     public init(
         openMarker: String = "<tool_call>",
@@ -44,28 +56,124 @@ public struct ToolCallParser: Sendable {
     /// Emit any pending buffered content as final events.
     ///
     /// Required at end of stream — without it, text held back to wait for a
-    /// possible marker match is silently lost. An unclosed `<tool_call>` block
-    /// at EOS is dropped (malformed JSON is not useful to surface as text).
-    /// Exception: newline-terminated formats (e.g. Mistral's `[TOOL_CALLS]`)
-    /// have no trailing close token, so the buffered content is parsed on EOS.
+    /// possible marker match is silently lost. A block the stream ends inside
+    /// is emitted as text, open marker included. Exception: newline-terminated
+    /// formats (e.g. Mistral's `[TOOL_CALLS]`) have no trailing close token, so
+    /// the buffered content is parsed on EOS first, and is text only if no call
+    /// is read.
     public mutating func flush() -> [Event] {
         drain(isFinal: true)
     }
 
     private mutating func drain(isFinal: Bool) -> [Event] {
         var events: [Event] = []
-        while let range = buffer.range(of: isInsideToolCall ? closeMarker : openMarker) {
+        while true {
+            if isInsideBareFunction {
+                guard endBareFunction(events: &events) else { break }
+                continue
+            }
+            if !isInsideToolCall,
+                let bare = bareFunctionStart(atLineStart: Self.isAtLineStart(after: events, from: isAtLineStart))
+            {
+                let before = String(buffer[..<bare])
+                if !before.isEmpty { events.append(.text(before)) }
+                buffer = String(buffer[bare...])
+                isInsideBareFunction = true
+                continue
+            }
+            guard let range = buffer.range(of: isInsideToolCall ? closeMarker : openMarker) else { break }
             processMarker(at: range, events: &events)
             isInsideToolCall.toggle()
         }
         processRemainder(of: &events, isFinal: isFinal)
+        isAtLineStart = Self.isAtLineStart(after: events, from: isAtLineStart)
         return events
+    }
+
+    // MARK: - Qwen3-Coder call without its opening marker
+
+    private static let bareFunctionOpen = "<function="
+
+    /// Qwen3-Coder sometimes writes `<function=NAME>…</function></tool_call>`, leaving out `<tool_call>`.
+    /// Only the formats that read `<function=…>` bodies between Qwen's markers look for it.
+    private var readsBareFunctions: Bool {
+        (format == .json || format == .xmlFunction) && openMarker == "<tool_call>" && closeMarker == "</tool_call>"
+    }
+
+    /// Where the first `<function=` that begins a line, and comes before any open marker, starts in
+    /// `buffer`. One in the middle of a line is prose that mentions the syntax, so it streams out as
+    /// text. `atLineStart` says whether the start of `buffer` begins a line.
+    private func bareFunctionStart(atLineStart: Bool) -> String.Index? {
+        guard readsBareFunctions else { return nil }
+        let end = buffer.range(of: openMarker)?.lowerBound ?? buffer.endIndex
+        var searchStart = buffer.startIndex
+        while let bare = buffer.range(of: Self.bareFunctionOpen, range: searchStart..<end) {
+            if Self.isAtLineStart(after: buffer[..<bare.lowerBound], from: atLineStart) {
+                return bare.lowerBound
+            }
+            searchStart = bare.upperBound
+        }
+        return nil
+    }
+
+    /// Whether `text`, written after a point where `atLineStart` held, ends on a line with nothing on it
+    /// but spaces or tabs.
+    private static func isAtLineStart(after text: Substring, from atLineStart: Bool) -> Bool {
+        var result = atLineStart
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\n", "\r": result = true
+            case " ", "\t": break
+            default: result = false
+            }
+        }
+        return result
+    }
+
+    /// Whether `events`, emitted after a point where `atLineStart` held, end at the start of a line. A tool
+    /// call ends its block, so what follows it starts afresh.
+    private static func isAtLineStart(after events: [Event], from atLineStart: Bool) -> Bool {
+        events.reduce(atLineStart) { result, event in
+            switch event {
+            case .text(let text): isAtLineStart(after: text[...], from: result)
+            case .toolCall: true
+            }
+        }
+    }
+
+    /// Ends the bare `<function=…>` text at the start of `buffer` once a close or open marker follows it.
+    /// It is a call only when it ends in `</function>` and the close marker comes next; anything else is
+    /// text as written. Returns false while neither marker has arrived.
+    private mutating func endBareFunction(events: inout [Event]) -> Bool {
+        let close = buffer.range(of: closeMarker)
+        let open = buffer.range(of: openMarker)
+        if let close, open.map({ close.lowerBound < $0.lowerBound }) ?? true {
+            let body = String(buffer[..<close.lowerBound])
+            let calls =
+                body.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</function>")
+                ? readCalls(from: body) : []
+            if calls.isEmpty {
+                // The close marker shows the model meant a call, so it counts as an unread block.
+                unparsedBlockCount += 1
+                events.append(.text(body + closeMarker))
+            } else {
+                events.append(contentsOf: calls)
+            }
+            buffer = String(buffer[close.upperBound...])
+        } else if let open {
+            events.append(.text(String(buffer[..<open.lowerBound])))
+            buffer = String(buffer[open.lowerBound...])
+        } else {
+            return false
+        }
+        isInsideBareFunction = false
+        return true
     }
 
     private mutating func processMarker(at range: Range<String.Index>, events: inout [Event]) {
         let before = String(buffer[buffer.startIndex..<range.lowerBound])
         if isInsideToolCall {
-            events.append(contentsOf: parseToolCalls(from: before))
+            events.append(contentsOf: blockEvents(before, close: String(buffer[range])))
         } else if !before.isEmpty {
             events.append(.text(before))
         }
@@ -73,19 +181,80 @@ public struct ToolCallParser: Sendable {
     }
 
     private mutating func processRemainder(of events: inout [Event], isFinal: Bool) {
-        if isInsideToolCall {
+        if isInsideBareFunction {
             guard isFinal else { return }
-            if closeMarker == "\n" {
-                events.append(contentsOf: parseToolCalls(from: buffer))
-            }
+            events.append(.text(buffer))
+            buffer = ""
+            isInsideBareFunction = false
+        } else if isInsideToolCall {
+            guard isFinal else { return }
+            // A newline-closed block ends at the end of the reply, so it is whole; any other is cut off.
+            events.append(contentsOf: blockEvents(buffer, close: closeMarker == "\n" ? "" : nil))
             buffer = ""
         } else {
-            let safe = isFinal ? buffer.endIndex : lastSafeIndex(in: buffer, forTag: openMarker)
+            var safe = isFinal ? buffer.endIndex : lastSafeIndex(in: buffer, forTag: openMarker)
+            if !isFinal, readsBareFunctions {
+                safe = min(safe, lastSafeIndex(in: buffer, forTag: Self.bareFunctionOpen))
+            }
             if safe > buffer.startIndex {
                 let toEmit = String(buffer[buffer.startIndex..<safe])
                 if !toEmit.isEmpty { events.append(.text(toEmit)) }
                 buffer = String(buffer[safe...])
             }
+        }
+    }
+
+    /// The events for the block `body`, closed by `close` (nil if the stream ended inside it). A block with no
+    /// call the format reads, or that never closed, is text exactly as written, markers included. If only the
+    /// part after the last open marker in `body` is a call, the part before that marker is an unread block
+    /// and text, or, when it is only whitespace, a repeated marker that is dropped.
+    private mutating func blockEvents(_ body: String, close: String?) -> [Event] {
+        if let close {
+            let calls = readCalls(from: body)
+            if !calls.isEmpty { return calls }
+            if !openMarker.isEmpty, let lastOpen = body.range(of: openMarker, options: .backwards) {
+                let inner = readCalls(from: String(body[lastOpen.upperBound...]))
+                if !inner.isEmpty {
+                    let before = String(body[..<lastOpen.lowerBound])
+                    if before.allSatisfy(\.isWhitespace) { return inner }
+                    unparsedBlockCount += 1
+                    return [.text(openMarker + before)] + inner
+                }
+            }
+        }
+        unparsedBlockCount += 1
+        return [.text(openMarker + body + (close ?? ""))]
+    }
+
+    /// The calls `body` holds. Calls it appears to hold but that were not read are added to `droppedCallCount`.
+    private mutating func readCalls(from body: String) -> [Event] {
+        let calls = parseToolCalls(from: body)
+        if !calls.isEmpty {
+            droppedCallCount += max(0, apparentCallCount(in: body) - calls.count)
+        }
+        return calls
+    }
+
+    /// How many calls `body` appears to hold: a JSON array's elements, or its invoke or function markers.
+    private func apparentCallCount(in body: String) -> Int {
+        func count(_ marker: String) -> Int {
+            body.components(separatedBy: marker).count - 1
+        }
+        switch format {
+        case .atem:
+            return count("<atem:invoke")
+        case .xmlFunction:
+            return count("<function=")
+        case .json:
+            // JSON wins when it reads anything; otherwise the body is the Qwen3-Coder XML fallback.
+            if Self.parseJSONToolCalls(from: body).isEmpty { return count("<function=") }
+            let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("["), let data = trimmed.data(using: .utf8),
+                let array = try? JSONSerialization.jsonObject(with: data) as? [Any]
+            {
+                return array.count
+            }
+            return 1
         }
     }
 
@@ -194,10 +363,40 @@ public struct ToolCallParser: Sendable {
         return result
     }
 
+    /// Whether `text` is a JSON number literal: an optional minus, an integer part without leading
+    /// zeros, then an optional fraction and exponent.
+    private static func isJSONNumber(_ text: String) -> Bool {
+        var bytes = text.utf8[...]
+        func digits() -> Int {
+            let count = bytes.prefix(while: { (0x30...0x39).contains($0) }).count
+            bytes = bytes.dropFirst(count)
+            return count
+        }
+        if bytes.first == UInt8(ascii: "-") { bytes = bytes.dropFirst() }
+        if bytes.first == UInt8(ascii: "0") {
+            bytes = bytes.dropFirst()
+        } else if digits() == 0 {
+            return false
+        }
+        if bytes.first == UInt8(ascii: ".") {
+            bytes = bytes.dropFirst()
+            guard digits() > 0 else { return false }
+        }
+        if bytes.first == UInt8(ascii: "e") || bytes.first == UInt8(ascii: "E") {
+            bytes = bytes.dropFirst()
+            if bytes.first == UInt8(ascii: "+") || bytes.first == UInt8(ascii: "-") { bytes = bytes.dropFirst() }
+            guard digits() > 0 else { return false }
+        }
+        return bytes.isEmpty
+    }
+
     private func coerceATEMValue(_ raw: String) -> Any {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed == "true" { return true }
         if trimmed == "false" { return false }
+        // Only a JSON number literal is a number: `02134`, `+5`, `.5` and `5.` are text a tool
+        // should receive as written (a ZIP code, a signed offset), not a number Swift can parse.
+        guard Self.isJSONNumber(trimmed) else { return trimmed }
         if let intVal = Int(trimmed) { return intVal }
         // A value too large for Double parses as infinity, which JSONSerialization rejects
         // by raising an Objective-C exception that `try?` can't catch. Keep it a string.
@@ -335,6 +534,17 @@ public func injectToolsIntoSystemMessageIfNeeded(
 }
 
 extension ToolCallDetection {
+    /// `id` as the chat template takes a tool call ID. Mistral's `[TOOL_CALLS]` templates refuse any ID
+    /// that is not 9 alphanumeric characters, so for that dialect an ID such as `call_ab12cd34` becomes
+    /// its last 9 letters and digits, left-padded with `0`. A call and its result map the same way, so
+    /// they still pair up. Other dialects get `id` unchanged.
+    public func templateCallId(_ id: String) -> String {
+        guard openMarker == "[TOOL_CALLS]" else { return id }
+        let alphanumeric = id.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let last9 = String(alphanumeric.suffix(9))
+        return String(repeating: "0", count: 9 - last9.count) + last9
+    }
+
     /// The open marker's token ID when the marker is one vocabulary entry (`<tool_call>` in Qwen3 and
     /// SmolLM3); nil when the model writes it as several tokens.
     public func openMarkerTokenId(in tokenizer: any Tokenizer) -> Int32? {
@@ -393,7 +603,7 @@ public func detectToolCallFormat(using tokenizer: any Tokenizer) -> ToolCallDete
 
 // MARK: - Thinking Format Detection
 
-/// Probes a tokenizer's vocabulary for thinking/reasoning markers.
+/// The thinking format for a tokenizer: the one its vocabulary marks, or `<think>` when it marks none.
 public func detectThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagParser.Format {
     if tokenizer.vocabContains("<|eom|>"),
         tokenizer.vocabContains("<|eot|>"),
@@ -417,6 +627,14 @@ public func detectThinkingFormat(using tokenizer: any Tokenizer) -> ThinkTagPars
         {
             return .tagPair(open: pair.open, close: pair.close)
         }
+    }
+
+    // Gemma 4 opens its block with `<|channel>` and then the label `thought`, which is one ordinary
+    // token. Harmony's `<|channel|>` is a different token and does not match this exact probe.
+    if tokenizer.vocabContains("<|channel>"),
+        tokenizer.vocabContains("<channel|>")
+    {
+        return .tagPair(open: ThinkTagParser.gemmaChannelOpen, close: "<channel|>")
     }
     return .tagPair(open: "<think>", close: "</think>")
 }

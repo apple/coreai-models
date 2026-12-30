@@ -1,0 +1,8 @@
+{
+ "tokenizer_class": "PreTrainedTokenizerFast",
+ "clean_up_tokenization_spaces": true,
+ "bos_token": null,
+ "eos_token": "<|im_end|>",
+ "pad_token": "<|im_end|>",
+ "model_max_length": 131072
+}

@@ -89,6 +89,7 @@ SUPPORTED_MODELS = (
     "google/gemma-4-E2B-it",
     "google/gemma-4-E4B-it",
     "google/gemma-4-E2B-it-qat-mobile-transformers",
+    "google/gemma-4-E4B-it-qat-mobile-transformers",
 )
 
 # Gemma 4 checkpoints are multimodal: the text decoder is nested under

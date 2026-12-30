@@ -133,7 +133,8 @@ public struct EngineFactory: Sendable {
         return resolved
     }
 
-    /// Assemble the VLM config from a bundle, applying chunking overrides to the base config.
+    /// Assemble the VLM config from a bundle, applying chunking overrides to the base config and the
+    /// image strategy override to the vision config.
     ///
     /// Applies chunking overrides for the VLM path the same way `selectEngine` does for the text
     /// path. Split out from `makeVLMEngine` so the config assembly can be unit-tested on its own.
@@ -142,7 +143,7 @@ public struct EngineFactory: Sendable {
         languageModelURL: URL,
         options: EngineOptions
     ) throws -> VLMModelConfig {
-        guard let visionConfig = bundle.visionConfig else {
+        guard var visionConfig = bundle.visionConfig else {
             throw InferenceRuntimeError.invalidArgument(
                 "VLM bundle missing 'vision' config in metadata.json")
         }
@@ -163,6 +164,7 @@ public struct EngineFactory: Sendable {
             prefillChunkSize: options.prefillChunkSize,
             prefillChunkThreshold: options.prefillChunkThreshold
         )
+        visionConfig.imageStrategy = options.imageStrategy ?? visionConfig.imageStrategy
         return VLMModelConfig(base: baseConfig, visionConfig: visionConfig)
     }
 
@@ -204,6 +206,7 @@ public struct EngineFactory: Sendable {
         let embeddingModelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.embedding)
 
         CLILogger.log("EngineFactory: Creating vision-language engine for \(bundle.name)")
+        CLILogger.log("  - Image strategy: \(vlmConfig.visionConfig.imageStrategy.rawValue)")
 
         // Prepare one at a time to keep Core AI specialization stable.
         let visionModel = try await PreparedModel.prepare(at: visionModelURL)
@@ -568,6 +571,12 @@ public struct EngineOptions: Sendable {
     /// tier, and logs it.
     public var prefixCacheDirectory: URL?
 
+    /// Override for how images and video frames are fitted to a vision-language model's input size.
+    /// When set, takes precedence over `vision.image_strategy` in the bundle's metadata.
+    ///
+    /// Only `CoreAISequentialEngine` applies it; the static-shape engine always letterboxes.
+    public var imageStrategy: ImageStrategy?
+
     /// A directory for the prefix cache of the model at `modelURL`, under the user's caches directory.
     ///
     /// Named by the model's folder and a digest of its path and its files' sizes and modification
@@ -597,6 +606,7 @@ public struct EngineOptions: Sendable {
     ///   - prefixCacheBytes: Bytes of earlier prompts' state to keep. Defaults to zero, off.
     ///   - prefixCacheDiskBytes: Bytes of disk the prefix cache may also use. Defaults to zero, off.
     ///   - prefixCacheDirectory: Where the prefix cache keeps its files. Defaults to nil, none.
+    ///   - imageStrategy: Image preprocessing strategy, or `nil` to use the bundle's. Defaults to `nil`.
     public init(
         variant: String? = nil,
         kvCacheStrategy: KVCacheStrategy = .auto,
@@ -607,7 +617,8 @@ public struct EngineOptions: Sendable {
         tensorData: [String: URL] = [:],
         prefixCacheBytes: Int = 0,
         prefixCacheDiskBytes: Int = 0,
-        prefixCacheDirectory: URL? = nil
+        prefixCacheDirectory: URL? = nil,
+        imageStrategy: ImageStrategy? = nil
     ) {
         self.variant = variant
         self.kvCacheStrategy = kvCacheStrategy
@@ -619,6 +630,7 @@ public struct EngineOptions: Sendable {
         self.prefixCacheBytes = prefixCacheBytes
         self.prefixCacheDiskBytes = prefixCacheDiskBytes
         self.prefixCacheDirectory = prefixCacheDirectory
+        self.imageStrategy = imageStrategy
     }
 
     /// Returns the KV cache size in tokens that the engine uses for a given context length.

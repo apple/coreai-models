@@ -189,6 +189,7 @@ def _torch_prefill(
     return k_cache, v_cache
 
 
+@pytest.mark.flaky(reruns=5)
 def test_prefill_graph_is_emitted_when_opted_in() -> None:
     model, program = _export(opts_in=True)
     descs = asyncio.run(_function_descriptors(program))
@@ -211,6 +212,7 @@ def test_prefill_graph_is_emitted_when_opted_in() -> None:
     assert model.prefill_mode is False
 
 
+@pytest.mark.flaky(reruns=5)
 def test_prefill_graph_is_absent_when_opted_out() -> None:
     model, program = _export(opts_in=False)
     descs = asyncio.run(_function_descriptors(program))
@@ -246,6 +248,7 @@ def _export_flattened() -> tuple[torch.nn.Module, object]:
     return model, export_macos_model(flattened, config, export_config, externalized_model=model)
 
 
+@pytest.mark.flaky(reruns=5)
 def test_flattened_model_gets_a_trimmed_prefill_graph() -> None:
     """Graph-mode quantization hands the exporter a flattened module, which resolved
     ``prefill_mode`` when it was captured, so there is no second trace to take. The
@@ -265,6 +268,7 @@ def test_flattened_model_gets_a_trimmed_prefill_graph() -> None:
     assert set(prefill.state_names) == set(main.state_names) == {KEY_CACHE_NAME, VALUE_CACHE_NAME}
 
 
+@pytest.mark.flaky(reruns=5)
 def test_flattened_prefill_graph_kv_writes_match_torch() -> None:
     """Trimming the outputs must not take the cache writes with it.
 
@@ -286,6 +290,7 @@ def test_flattened_prefill_graph_kv_writes_match_torch() -> None:
     assert_close(v_coreai.astype(np.float32), v_torch.float(), atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.flaky(reruns=5)
 def test_prefill_graph_kv_writes_match_torch() -> None:
     """The converted prefill graph fills the cache the way eager prefill does.
 

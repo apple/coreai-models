@@ -544,6 +544,17 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if imagePath != nil && videoPath != nil {
             throw ValidationError("--image and --video cannot be used together")
         }
+        if continuation != nil {
+            // Each of these takes its own path and would skip the scoring.
+            let conflicting = [
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                imagePath != nil ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+            ].compactMap { $0 }
+            if !conflicting.isEmpty {
+                throw ValidationError("--continuation cannot be used with \(conflicting.joined(separator: ", "))")
+            }
+        }
         if memoryOptions.measuresMemory && (imagePath != nil || videoPath != nil || batchPrototypeRows != nil) {
             throw ValidationError("Memory measurement doesn't support --image, --video, or --batch-prototype")
         }
@@ -605,6 +616,19 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             throw ValidationError("--draft-head-pack \(draftHeadPack) does not exist")
         }
         let speculating = draftModel != nil || promptLookup || speculative
+        if jsonSchema != nil {
+            // Each of these takes its own path and would ignore the schema. With speculative decoding,
+            // --image applies it.
+            let conflicting = [
+                batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                continuation != nil ? "--continuation" : nil,
+                imagePath != nil && !speculating ? "--image" : nil,
+                videoPath != nil ? "--video" : nil,
+            ].compactMap { $0 }
+            if !conflicting.isEmpty {
+                throw ValidationError("--json-schema cannot be used with \(conflicting.joined(separator: ", "))")
+            }
+        }
         if let problem = latentReasoningFlagProblem() {
             throw ValidationError(problem)
         }
@@ -627,6 +651,11 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 continuation != nil ? "--continuation" : nil,
                 rawContinuation != nil ? "--raw-continuation" : nil,
                 batchPrototypeRows != nil ? "--batch-prototype" : nil,
+                // It samples with --temperature alone; see SpeculativeDecoder.validateSamplingStrategy.
+                topK != nil ? "--top-k" : nil,
+                topP != nil ? "--top-p" : nil,
+                minP != nil ? "--min-p" : nil,
+                repetitionPenalty != nil ? "--repetition-penalty" : nil,
             ].compactMap { $0 }
             if let problem = SpeculativeDecodingOptions.unsupportedProblem(used: unsupported) {
                 throw ValidationError(problem)
@@ -807,7 +836,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
 
         // Warm up the engine(s) so their graphs are specialized before the loop.
-        let warmupSampling = try parseSamplingStrategy()
+        let sampling = try parseSamplingStrategy(seed: seed)
         var warmEngines: [(any SpeculativeEngine, String)] = [(targetEngine, "target")]
         if let draftEngine { warmEngines.append((draftEngine, "draft")) }
         for (engine, label) in warmEngines {
@@ -815,7 +844,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 print("Warming up \(label)...")
                 try await performWarmup(
                     mode: warmup, warmupLength: warmupLength, engine: inferenceEngine,
-                    samplingConfiguration: warmupSampling)
+                    samplingConfiguration: sampling)
                 try await engine.reset(to: 0)
             }
         }
@@ -890,16 +919,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             throw ValidationError(problem)
         }
 
-        let useGreedy = samplingStrategy.lowercased() == "greedy" || temperature == 0
-
-        // The speculative path samples with temperature only (or takes the argmax).
         let ignoredOptions =
             [
-                topK != nil ? "--top-k" : nil,
-                topP != nil ? "--top-p" : nil,
-                minP != nil ? "--min-p" : nil,
-                repetitionPenalty != nil ? "--repetition-penalty" : nil,
-                repetitionPenaltyWindow != nil ? "--repetition-penalty-window" : nil,
                 synchronousSampling ? "--synchronous-sampling" : nil,
                 saveLogits != nil ? "--save-logits" : nil,
                 printLogits ? "--print-logits" : nil,
@@ -973,17 +994,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
         decoder.alignProposalsToForward = !noAlignProposals
         print(
-            "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(useGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
+            "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(sampling.isGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
         )
 
-        var generatedIds: [Int] = []
-        var previousText = ""
+        var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
         let onToken: (Int32) -> Void = { token in
-            if !stopTokenIds.contains(token) {
-                generatedIds.append(Int(token))
-                let full = tokenizer.decode(tokens: generatedIds)
-                let delta = String(full.dropFirst(previousText.count))
-                previousText = full
+            if !stopTokenIds.contains(token), let delta = textDecoder.append(token) {
                 print(delta, terminator: "")
                 fflush(stdout)
             }
@@ -991,21 +1007,15 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         let stats: SpeculativeDecoder.Stats
         do {
-            if useGreedy {
-                stats = try await decoder.generateGreedy(
-                    promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
-                    stopTokenIds: stopTokenIds, constraint: constraint,
-                    onPrefillReady: onPrefillReady, onToken: onToken)
-            } else {
-                stats = try await decoder.generateSampling(
-                    promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
-                    stopTokenIds: stopTokenIds, temperature: temperature, seed: seed,
-                    onPrefillReady: onPrefillReady, onToken: onToken)
-            }
+            stats = try await decoder.generate(
+                promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
+                stopTokenIds: stopTokenIds, sampling: sampling, constraint: constraint,
+                onPrefillReady: onPrefillReady, onToken: onToken)
         } catch {
             print("\n[spec-decode] error: \(error)  |  reflected: \(String(reflecting: error))")
             throw error
         }
+        print(textDecoder.flush(), terminator: "")
         await PerformanceMetrics.shared.endOverallTiming()
         await PerformanceMetrics.shared.recordPromptTokens(promptTokensForGen.count)
         await PerformanceMetrics.shared.recordGeneratedTokens(stats.generatedTokens)
@@ -1036,6 +1046,37 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if verbose {
             await StatsReporter(storage: .shared).printVerboseTable()
         }
+    }
+
+    /// The options `runModel` creates its engine with, for text and vision-language bundles.
+    func plainEngineOptions(bundle: LanguageModelBundle) -> EngineOptions {
+        // Resolve chunking config with CLI flags taking precedence over metadata.json.
+        // A nil result preserves the lower layers (deprecated env var, memory-based default).
+        // Applies to both the standard LLM path (EngineFactory) and the VLM engine.
+        let resolvedChunkSize = chunkSize ?? bundle.language.prefillChunkSize
+        let resolvedChunkThreshold = chunkThreshold ?? bundle.language.prefillChunkThreshold
+
+        return EngineOptions(
+            variant: inferenceEngineVariant,
+            kvCacheStrategy: kvCacheStrategy,
+            kvCacheSize: kvCacheInitialCapacity,
+            prefillChunkSize: resolvedChunkSize,
+            prefillChunkThreshold: resolvedChunkThreshold,
+            prefillGraphPolicy: prefillGraphPolicy,
+            tensorData: bundle.tensorData,
+            prefixCacheBytes: prefixCache.memoryBytes(defaultMB: 0),
+            prefixCacheDiskBytes: prefixCache.diskBytes,
+            prefixCacheDirectory: prefixCache.diskBytes > 0
+                ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil,
+            imageStrategy: imageStrategy
+        )
+    }
+
+    /// A warning that `--image-strategy` does not apply, or nil when it does or was not given. A
+    /// `decoder_gather` bundle runs on the static-shape engine, which always letterboxes.
+    func imageStrategyIgnoredWarning(tokenMerge: VisionTokenMerge?) -> String? {
+        guard imageStrategy != nil, tokenMerge == .decoderGather else { return nil }
+        return "Warning: the static-shape engine ignores --image-strategy. It always letterboxes images."
     }
 
     func runModel(path modelFile: String, resolver: ModelPaths) async throws {
@@ -1195,25 +1236,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Create inference engine
         CLILogger.log("Creating inference engine...", component: "Main")
 
-        // Resolve chunking config with CLI flags taking precedence over metadata.json.
-        // A nil result preserves the lower layers (deprecated env var, memory-based default).
-        // Applies to both the standard LLM path (EngineFactory) and the VLM engine below.
-        let resolvedChunkSize = chunkSize ?? bundle.language.prefillChunkSize
-        let resolvedChunkThreshold = chunkThreshold ?? bundle.language.prefillChunkThreshold
-
-        let engineOptions = EngineOptions(
-            variant: inferenceEngineVariant,
-            kvCacheStrategy: kvCacheStrategy,
-            kvCacheSize: kvCacheInitialCapacity,
-            prefillChunkSize: resolvedChunkSize,
-            prefillChunkThreshold: resolvedChunkThreshold,
-            prefillGraphPolicy: prefillGraphPolicy,
-            tensorData: bundle.tensorData,
-            prefixCacheBytes: prefixCache.memoryBytes(defaultMB: 0),
-            prefixCacheDiskBytes: prefixCache.diskBytes,
-            prefixCacheDirectory: prefixCache.diskBytes > 0
-                ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil
-        )
+        let engineOptions = plainEngineOptions(bundle: bundle)
 
         measurement?.begin("prepare")
         // Parallel loading: engine compilation + tokenizer are independent.
@@ -1249,6 +1272,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Validate that the sampling strategy is supported by this engine
         try inferenceEngine.validateSamplingStrategy(samplingConfiguration)
         if let warning = prefixCache.ignoredWarning(cacheEnabled: inferenceEngine.prefixCacheEnabled) {
+            print(warning)
+        }
+        if let warning = imageStrategyIgnoredWarning(tokenMerge: bundle.visionConfig?.tokenMerge) {
             print(warning)
         }
 
@@ -1680,12 +1706,18 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         extendSpan?.end()
         print()
 
+        if let reporting = constrainedStream as? any DecodeOutcomeReporting {
+            generatedTokenCount = reporting.tokensGenerated
+        }
         await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
         InstrumentsProfiler.endInference(generatedTokens: generatedTokenCount, signpostID: inferenceID)
         await PerformanceMetrics.shared.endOverallTiming()
     }
 
-    func parseSamplingStrategy() throws -> SamplingConfiguration {
+    /// The sampling configuration of the command-line options, without `--seed` unless it is passed
+    /// as `seed`. Only speculative decoding does: the GPU pipelined engine and the `bnns` sampler
+    /// refuse a seed.
+    func parseSamplingStrategy(seed: UInt64? = nil) throws -> SamplingConfiguration {
         let strategy = samplingStrategy.lowercased()
 
         let config: SamplingConfiguration
@@ -1699,6 +1731,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 repetitionPenalty: repetitionPenalty,
                 repetitionPenaltyWindow: repetitionPenaltyWindow,
                 combined: !synchronousSampling,
+                seed: seed,
                 backend: sampler
             )
         case "greedy":
@@ -1980,7 +2013,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         var generatedTokens: [Int] = []
         var allTokenLogits: [TokenLogits] = []
-        var previousText = ""
+        var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
         for try await output in tokenStream {
             if promptSpan != nil {
                 promptSpan?.end()
@@ -2009,12 +2042,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 }
             }
 
-            let fullText = tokenizer.decode(tokens: generatedTokens)
-            let delta = String(fullText.dropFirst(previousText.count))
-            previousText = fullText
-            print(delta, terminator: "")
-            fflush(stdout)
+            if let delta = textDecoder.append(token) {
+                print(delta, terminator: "")
+                fflush(stdout)
+            }
         }
+        print(textDecoder.flush(), terminator: "")
         promptSpan?.end()
         extendSpan?.end()
         print()

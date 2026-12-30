@@ -393,6 +393,14 @@ def _resolve_export_config(args: argparse.Namespace) -> ExportConfig:
         # HuggingFace ID — check if we have a matching preset for defaults
         preset = try_lookup_preset_by_hf_id(args.model, model_type="llm", variant=args.platform)
 
+    if preset is not None and preset.export_script is not None:
+        # Not an error, so a batch run over the registry goes on to its next model.
+        print(
+            f"Skipping {preset.short_name} ({preset.variant}): it exports through its own script, "
+            f"not coreai.llm.export:\n  uv run {preset.export_script} --model {preset.hf_id}"
+        )
+        raise SystemExit(0)
+
     if preset is not None:
         hf_model_id = preset.hf_id
         variant = args.platform or preset.variant or "macOS"

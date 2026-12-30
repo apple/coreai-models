@@ -844,38 +844,43 @@ def test_quantized_detection_reads_the_text_decoder_only():
 # Real QAT checkpoint: native-quantized module dispatch + bit-exactness.
 #
 # The tests above cover the standard (dequantize-and-palettize) checkpoints. This
-# one loads the real "-qat-mobile-transformers" E2B checkpoint through ``from_hf``
+# one loads the real "-qat-mobile-transformers" E2B and E4B checkpoints through ``from_hf``
 # and checks that (1) each MLP projection routes to the module and bit width its
 # checkpoint calls for (affine vs LUT), and (2) both paths dequantize bit-exact to
 # HF's own reference dequantization -- no dequantize/requantize round-trip
-# anywhere. It is heavy (downloads and loads a ~5B QAT checkpoint) and needs
+# anywhere. It is heavy (downloads and loads a ~5B or ~8B QAT checkpoint) and needs
 # network + weights + transformers>=5.5, so it is opt-in via ``-m slow``, same as
 # ``test_e2b_full_parity_hf_vs_torch``.
 # ---------------------------------------------------------------------------
 
 E2B_QAT_MODEL_ID = "google/gemma-4-E2B-it-qat-mobile-transformers"
+E4B_QAT_MODEL_ID = "google/gemma-4-E4B-it-qat-mobile-transformers"
 
 
 @pytest.mark.slow
 @pytest.mark.flaky(reruns=0)
-def test_e2b_qat_native_quantization_dispatch_and_bit_exactness():
-    """Real E2B QAT checkpoint: per-layer affine/LUT dispatch and bit-exact dequant."""
-    if not _hf_hub_reachable(E2B_QAT_MODEL_ID):
-        pytest.skip(f"HuggingFace Hub unreachable for {E2B_QAT_MODEL_ID!r}")
+@pytest.mark.parametrize(
+    # E2B's double-wide shared-KV MLP layers ship at genuine 2 bits; E4B's MLP layers are all 4-bit.
+    ("model_id", "expect_sub_4bit_mlp"),
+    [(E2B_QAT_MODEL_ID, True), (E4B_QAT_MODEL_ID, False)],
+    ids=["e2b", "e4b"],
+)
+def test_qat_native_quantization_dispatch_and_bit_exactness(model_id, expect_sub_4bit_mlp):
+    """Real QAT checkpoint: per-layer affine/LUT dispatch and bit-exact dequant."""
+    if not _hf_hub_reachable(model_id):
+        pytest.skip(f"HuggingFace Hub unreachable for {model_id!r}")
     from huggingface_hub.errors import GatedRepoError
     from transformers import Gemma4ForConditionalGeneration
 
     from coreai_models.primitives.ios.quantization import dequantize_native_dense
 
     try:
-        hf_model = Gemma4ForConditionalGeneration.from_pretrained(
-            E2B_QAT_MODEL_ID, dtype=torch.float16
-        )
+        hf_model = Gemma4ForConditionalGeneration.from_pretrained(model_id, dtype=torch.float16)
     except (OSError, GatedRepoError) as exc:  # download or gating failures only
-        pytest.skip(f"could not download E2B QAT weights: {exc}")
+        pytest.skip(f"could not download QAT weights for {model_id}: {exc}")
     # A load failure past the download is a bug, not a skip.
     model = Gemma4ForCausalLMForiOS.from_hf(
-        E2B_QAT_MODEL_ID, max_context_length=1024, target_dtype=torch.float16
+        model_id, max_context_length=1024, target_dtype=torch.float16
     ).eval()
 
     assert model.config.native_quantized is True
@@ -909,8 +914,11 @@ def test_e2b_qat_native_quantization_dispatch_and_bit_exactness():
             torch.testing.assert_close(weight.squeeze(-1).squeeze(-1), expected, atol=0, rtol=0)
         compared.add(is_lut)
 
-    assert True in compared, (
-        "expected at least one genuinely sub-4-bit MLP layer in this checkpoint"
+    # Fails if a checkpoint gains or loses LUT (sub-4-bit) MLP layers, so the expectation
+    # changes on purpose.
+    want = "some" if expect_sub_4bit_mlp else "no"
+    assert (True in compared) == expect_sub_4bit_mlp, (
+        f"expected {want} genuinely sub-4-bit MLP layers in this checkpoint"
     )
 
     # Every quantized text-decoder projection has a native module at least as wide as the

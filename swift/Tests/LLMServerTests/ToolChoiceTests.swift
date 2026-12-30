@@ -30,39 +30,6 @@ private func tools(_ list: String...) -> String {
     #","tools":["# + list.joined(separator: ",") + "]"
 }
 
-private func makeState() async throws -> ServerState {
-    let directory = try ByteLevelTokenizerFixture.directory(
-        chatTemplate: ImageInputTests.textTemplate, additionalSpecialTokens: ["<tool_call>", "</tool_call>"])
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let config = ServerConfig(
-        modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
-        defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
-        vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
-    return ServerState(
-        engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
-}
-
-private func preparedStream(mode: ToolCallMode) -> PreparedStream {
-    PreparedStream(
-        requestID: "test", sessionID: nil, promptTokenCount: 3, promptTokensInt32: [1, 2, 3],
-        input: .tokens([1, 2, 3]), images: nil, samplingConfig: .greedy,
-        decoderOptions: DecoderOptions(stopSequences: StopSequences(sequences: [])),
-        requestMaxTokens: 64, prefixReuseTokens: 0, promptOpensReasoning: false,
-        toolCallMode: mode, outputSchema: mode.forcedSchema)
-}
-
-/// Runs the streaming loop over `pieces` and returns the deltas it emitted and its outcome.
-private func streamDeltas(
-    _ pieces: [String], mode: ToolCallMode, request: ChatCompletionRequest, state: ServerState
-) async throws -> ([ChatCompletionChunk.Delta], StreamingOutcome) {
-    var deltas: [ChatCompletionChunk.Delta] = []
-    let outcome = try await runStreamingLoop(
-        started: StartedDecode(tokens: ScriptedStream(pieces: pieces), start: SuspendingClock().now),
-        prepared: preparedStream(mode: mode), chatRequest: request, state: state,
-        emit: { deltas.append($0) })
-    return (deltas, outcome)
-}
-
 /// The message of the `ServerError.badRequest` that `body` throws, or nil when it does not throw one.
 private func refusal<T>(_ body: () throws -> T) -> String? {
     do {

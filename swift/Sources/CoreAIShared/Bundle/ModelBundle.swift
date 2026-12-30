@@ -114,6 +114,7 @@ public struct ModelBundle: Sendable {
         case missingMetadata(URL)
         case malformedMetadata(URL, underlying: Error)
         case unsupportedVersion(String)
+        case unknownKind(String)
         case kindMismatch(expected: BundleKind, got: BundleKind)
         case missingField(String)
         case missingAsset(key: String, url: URL)
@@ -133,8 +134,11 @@ public struct ModelBundle: Sendable {
             case .unsupportedVersion(let v):
                 let known = ModelBundle.supportedMetadataVersions.joined(separator: ", ")
                 return "unsupported metadata_version '\(v)' (known: \(known))"
+            case .unknownKind(let kind):
+                let known = BundleKind.allCases.map(\.rawValue).joined(separator: ", ")
+                return "unknown bundle kind '\(kind)' (known: \(known))"
             case .kindMismatch(let expected, let got):
-                return "expected bundle kind \(expected), got \(got)"
+                return "expected bundle kind \(expected.rawValue), got \(got.rawValue)"
             case .missingField(let name):
                 return "metadata is missing required field '\(name)'"
             case .missingAsset(let key, let url):
@@ -204,8 +208,11 @@ public struct ModelBundle: Sendable {
             throw BundleError.malformedMetadata(
                 bundlePath.appending(path: "metadata.json"), underlying: error)
         }
+        guard let kind = BundleKind(metadataValue: common.kind) else {
+            throw BundleError.unknownKind(common.kind)
+        }
         self.metadataVersion = version
-        self.kind = common.kind
+        self.kind = kind
         self.name = common.name
         self.userData = common.userData
         self.assets = common.assets ?? [:]
@@ -225,7 +232,7 @@ extension ModelBundle {
     }
 
     fileprivate struct CommonFields: Decodable {
-        let kind: BundleKind
+        let kind: String
         let name: String
         let userData: [String: String]?
         let assets: [String: String]?

@@ -10,6 +10,7 @@ import CoreGraphics
 import Foundation
 import HTTPTypes
 import Hummingbird
+import Jinja
 import NIOCore
 import NIOFoundationCompat
 import Tokenizers
@@ -130,6 +131,7 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     let outputSchema: String?
     do {
         try checkMessageRoles(chatRequest)
+        try checkContentParts(chatRequest)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -296,6 +298,12 @@ func runChatCompletion(
             logLine += ": \(calls.map(\.function.name).joined(separator: ", "))"
         }
     }
+    if reply.unparsedToolCallBlocks > 0 {
+        logLine += " [\(reply.unparsedToolCallBlocks) unread tool-call block(s), sent as content]"
+    }
+    if reply.droppedToolCalls > 0 {
+        logLine += " [\(reply.droppedToolCalls) tool call(s) in a block dropped]"
+    }
     if timedOut { logLine += " [timeout]" }
     logSummary(logLine)
     state.stats.record(
@@ -346,6 +354,10 @@ struct ChatReply {
     var reasoningContent: String?
     var toolCalls: [ToolCall]?
     var finishReason: String
+    /// Tool-call blocks the parser could not read; they are in `content`, not in `toolCalls`.
+    var unparsedToolCallBlocks = 0
+    /// Calls dropped from a block the parser did read; they are in neither `content` nor `toolCalls`.
+    var droppedToolCalls = 0
 }
 
 /// Splits `text` into content, reasoning and tool calls as `raw` and `toolCallMode` say, and makes
@@ -417,6 +429,8 @@ func chatReply(
             let remaining = textParts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
             reply.content = remaining.isEmpty ? nil : remaining
         }
+        reply.unparsedToolCallBlocks = parser.unparsedBlockCount
+        reply.droppedToolCalls = parser.droppedCallCount
     }
     return reply
 }
@@ -553,6 +567,7 @@ func prepareStreaming(
         throw ServerError.badRequest("stream_options is only allowed when stream is true")
     }
     try checkMessageRoles(chatRequest)
+    try checkContentParts(chatRequest)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -733,7 +748,8 @@ func runStreamingLoop(
                     function: .init(name: name, arguments: argsJSON))
                 try await emit(.init(role: nil, content: nil, toolCalls: [tcDelta]))
                 toolCallIndex += 1
-            default: break
+            case .text:
+                break
             }
         }
     }
@@ -804,6 +820,7 @@ func runStreamingLoop(
     }
 
     tokenCount = reportedTokenCount(of: tokenStream, results: tokenCount)
+    let unreadBlocks = toolParser?.unparsedBlockCount ?? 0
     let ended =
         timedOut
         ? "length"
@@ -823,6 +840,9 @@ func runStreamingLoop(
             logLine += ": \(toolCallNames.joined(separator: ", "))"
         }
     }
+    if unreadBlocks > 0 { logLine += " [\(unreadBlocks) unread tool-call block(s), sent as content]" }
+    let droppedCalls = toolParser?.droppedCallCount ?? 0
+    if droppedCalls > 0 { logLine += " [\(droppedCalls) tool call(s) in a block dropped]" }
     if timedOut { logLine += " [timeout]" }
     logSummary(logLine)
     state.stats.record(
@@ -936,9 +956,28 @@ func checkMessageRoles(_ chatRequest: ChatCompletionRequest) throws {
     }
 }
 
-/// A 400 `invalid_request_error` response with `message`.
-func badRequestResponse(_ message: String) throws -> Response {
-    let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: nil))
+/// Throws `ServerError.badRequest` when any message has a content part whose `type` is not `text`
+/// or `image_url`. The HTTP route checks before the request takes a slot; `prepareStreaming` checks
+/// again for `--replay` and other callers.
+func checkContentParts(_ chatRequest: ChatCompletionRequest) throws {
+    for (index, message) in chatRequest.messages.enumerated() {
+        guard case .parts(let parts) = message.content else { continue }
+        for part in parts {
+            switch part {
+            case .text, .imageURL:
+                break
+            case .unsupported(let type):
+                throw ServerError.badRequest(
+                    "messages[\(index)]: unsupported content part type '\(type)'; expected 'text' or 'image_url'"
+                )
+            }
+        }
+    }
+}
+
+/// A 400 `invalid_request_error` response with `message` and an optional error `code`.
+func badRequestResponse(_ message: String, code: String? = nil) throws -> Response {
+    let err = ErrorResponse(error: .init(message: message, type: "invalid_request_error", code: code))
     return Response(
         status: .badRequest, headers: [.contentType: "application/json"],
         body: .init(byteBuffer: ByteBuffer(data: try JSONEncoder().encode(err))))
@@ -961,12 +1000,13 @@ struct PromptImages {
 
 /// Renders `chatRequest` through the chat template. For a request with images, encodes each image
 /// that `sessionID` has not cached and expands its placeholder to the image's tokens. Throws
-/// `ServerError.badRequest` for images the model does not accept or the server cannot read.
+/// `ServerError.badRequest` for images the model does not accept or the server cannot read, and for a
+/// request the chat template refuses.
 func makeChatPrompt(
     _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?
 ) async throws -> ChatPrompt {
-    func render(_ images: ImagePartRendering) -> [Int] {
-        tokenizeMessages(
+    func render(_ images: ImagePartRendering) throws -> [Int] {
+        try tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
             tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
             templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
@@ -977,7 +1017,7 @@ func makeChatPrompt(
             throw ServerError.badRequest("message text must not contain the image token \(placeholder)")
         }
     }
-    guard chatRequest.hasImageInput else { return ChatPrompt(tokens: render(.omitted), images: nil) }
+    guard chatRequest.hasImageInput else { return ChatPrompt(tokens: try render(.omitted), images: nil) }
     guard let vision = state.vision else {
         throw ServerError.badRequest("model \(state.config.modelName) does not accept image input")
     }
@@ -1002,10 +1042,11 @@ func makeChatPrompt(
     }
     // The template's own image parts first, then the image token in the message text.
     let renderings: [ImagePartRendering] = [.parts(infos: infos), .text(infos.map { placeholder + "\n" + $0 })]
-    let expanded = renderings.lazy.compactMap {
-        ImagePlaceholders.expand(
-            render($0).map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: ordered.map(\.tokenCount))
-    }.first
+    var expanded: [Int32]?
+    for rendering in renderings where expanded == nil {
+        expanded = ImagePlaceholders.expand(
+            try render(rendering).map { Int32($0) }, imageTokenId: imageTokenId, tokenCounts: ordered.map(\.tokenCount))
+    }
     guard let expanded else {
         throw InferenceRuntimeError.invalidState("The chat template did not place one \(placeholder) per image")
     }
@@ -1031,12 +1072,15 @@ enum ImagePartRendering {
 /// `templateKnowsDeveloperRole`; either way it is the system message for tools that go in the system
 /// message.
 ///
+/// Throws `ServerError.badRequest` with the template's message when the template refuses the request
+/// with `raise_exception`, rather than sending the model a prompt it was not trained on.
+///
 /// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
     images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false
-) -> [Int] {
+) throws -> [Int] {
     var imageIndex = 0
     /// The template value of `content`.
     func render(_ content: MessageContent) -> any Sendable {
@@ -1050,28 +1094,38 @@ func tokenizeMessages(
         case .parts(let infos):
             var rendered: [[String: any Sendable]] = []
             for part in parts {
-                guard case .text(let text) = part else {
+                switch part {
+                case .text(let text):
+                    rendered.append(["type": "text", "text": text])
+                case .imageURL:
                     rendered.append(["type": "image"])
                     if imageIndex < infos.count, !infos[imageIndex].isEmpty {
                         rendered.append(["type": "text", "text": infos[imageIndex]])
                     }
                     imageIndex += 1
-                    continue
+                // Unsupported content parts are rejected by checkContentParts(_:) before tokenization.
+                case .unsupported:
+                    break
                 }
-                rendered.append(["type": "text", "text": text])
             }
             return rendered
         case .text(let texts):
             var text = ""
             var previousIsText = false
             for part in parts {
-                if case .text(let t) = part {
+                switch part {
+                case .text(let t):
                     text += (previousIsText ? " " : "") + t
                     previousIsText = true
-                } else if imageIndex < texts.count {
-                    text += (previousIsText ? "\n" : "") + texts[imageIndex]
-                    imageIndex += 1
-                    previousIsText = false
+                case .imageURL:
+                    if imageIndex < texts.count {
+                        text += (previousIsText ? "\n" : "") + texts[imageIndex]
+                        imageIndex += 1
+                        previousIsText = false
+                    }
+                // Unsupported content parts are rejected by checkContentParts(_:) before tokenization.
+                case .unsupported:
+                    break
                 }
             }
             return text
@@ -1087,10 +1141,14 @@ func tokenizeMessages(
 
         if role == "tool" {
             templateMessage["content"] = render(msg.content)
-            if let id = msg.toolCallId { templateMessage["tool_call_id"] = id }
+            if let id = msg.toolCallId {
+                templateMessage["tool_call_id"] = toolCallDetection?.templateCallId(id) ?? id
+            }
         } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
             templateMessage["tool_calls"] = calls.map { call in
-                TemplateValues.toolCall(id: call.id, name: call.function.name, arguments: call.function.arguments)
+                TemplateValues.toolCall(
+                    id: toolCallDetection?.templateCallId(call.id) ?? call.id, name: call.function.name,
+                    arguments: call.function.arguments)
             }
             templateMessage["content"] = render(msg.content)
         } else {
@@ -1126,6 +1184,18 @@ func tokenizeMessages(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)
         return tokens
+    } catch let error as TemplateException {
+        // `makeChatPrompt` renders the request again with the image token in the text.
+        if case .parts = images { return [] }
+        // The template refused the request (`raise_exception`), e.g. a reasoning_effort it does not
+        // know. A plain-text prompt would not be what the model was trained on, so the client gets a
+        // 400 with the template's message.
+        let message = Mirror(reflecting: error).descendant("message") as? String ?? "raise_exception"
+        CLILogger.warnOnce(
+            "chat template: \(message)",
+            "Warning: the chat template refused the request (\(message))",
+            component: "Server")
+        throw ServerError.badRequest("the chat template refused the request: \(message)")
     } catch {
         // `makeChatPrompt` renders the request again with the image token in the text.
         if case .parts = images { return [] }
