@@ -129,7 +129,8 @@ struct ImagePreprocessorTests {
             let img = Self.makeSolidImage(width: 896, height: 896, r: pixel, g: pixel, b: pixel)
             let chw = try ImagePreprocessor.gemma3.preprocessCHW(cgImage: img)
             #expect(chw.count == 3 * 896 * 896)
-            #expect(chw.allSatisfy { abs($0 - expected) < 1e-4 })
+            let maxError = chw.map { abs($0 - expected) }.max() ?? .infinity
+            #expect(maxError < 1e-4)
         }
     }
 
