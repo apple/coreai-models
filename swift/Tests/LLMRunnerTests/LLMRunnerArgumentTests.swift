@@ -401,7 +401,6 @@ struct LLMRunnerArgumentTests {
             (["--top-p", "1.5"], "--top-p"),
             (["--min-p", "0"], "--min-p"),
             (["--repetition-penalty", "1.2", "--repetition-penalty-window", "0"], "--repetition-penalty-window"),
-            (["--seed", "7", "--sampler", "bnns"], "--sampler"),
         ]
         for (flags, flag) in cases {
             do {

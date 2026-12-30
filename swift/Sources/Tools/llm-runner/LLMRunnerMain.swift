@@ -567,8 +567,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if repetitionPenaltyWindow != nil && repetitionPenalty == nil {
             throw ValidationError("--repetition-penalty-window requires --repetition-penalty")
         }
-        // Refuse the values SamplingConfiguration traps on. `--top-k 0` means "no top-k" on a
-        // latent-reasoning bundle, so plainDecodingProblem() refuses it once the bundle is read.
+        // Refuse the values parseSamplingStrategy() passes to SamplingConfiguration, which traps on
+        // them. It passes no seed: only speculative runs do, and they refuse --sampler. `--top-k 0`
+        // means "no top-k" on a latent-reasoning bundle, so plainDecodingProblem() refuses it once
+        // the bundle is read.
         let greedy = samplingStrategy.lowercased() == "greedy"
         if let error = SamplingConfiguration.parameterError(
             greedy ? 0 : temperature,
@@ -577,7 +579,6 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             greedy ? nil : minP,
             repetitionPenalty,
             repetitionPenaltyWindow,
-            seed: seed,
             backend: sampler)
         {
             throw ValidationError(error.message(naming: error.parameter.commandLineFlag))
