@@ -1,0 +1,51 @@
+quantization_config:
+  execution_mode: eager
+  global_config: null
+  module_type_configs:
+    torch.nn.modules.linear.Linear:
+      op_input_spec: null
+      op_output_spec: null
+      op_state_spec:
+        weight:
+          dtype: int4
+          qscheme: symmetric_with_clipping
+          granularity:
+            type: per_block
+            block_size: 32
+            axis: 1
+    torch.nn.modules.sparse.Embedding:
+      op_input_spec: {"*": null}
+      op_output_spec: {"*": null}
+      op_state_spec:
+        weight:
+          dtype: int8
+          qscheme: symmetric_with_clipping
+          granularity:
+            type: per_block
+            block_size: 32
+
+kmeans_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 4
+        granularity:
+          type: per_tensor
+
+# The iOS Neural Engine decoder: 4-bit k-means palettization with one lookup table per 8
+# output channels, the iOS LLM preset 4bit_weight_palettized_group8. Group 32 lost four of
+# 18 eval crops to the BF16 reference, mostly LaTeX escapes. The Neural Engine runs
+# palettized weights; per-block linear quantization (above, for the macOS GPU decoder)
+# falls off it.
+neural_engine_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 4
+        granularity:
+          type: per_grouped_channel
+          axis: 0
+          group_size: 8
+  module_type_configs:
+    # The token table is quantized per tensor to int8 by the decoder itself.
+    torch.nn.modules.sparse.Embedding: null

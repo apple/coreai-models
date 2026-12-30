@@ -51,6 +51,8 @@ from coreai_models._constants import (
     KEY_CACHE_INPUT_NAME,
     KEY_CACHE_OUTPUT_NAME,
     LOAD_EMBEDDINGS_FUNCTION_NAME,
+    ROPE_COS_INPUT_NAME,
+    ROPE_SIN_INPUT_NAME,
     TOKEN_IDS_INPUT_NAME,
     TRANSFORMER_INPUT_NAME,
     VALUE_CACHE_INPUT_NAME,
@@ -100,8 +102,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_KV_BLOCK_SIZE = 8192
 
 # Gemma4-specific graph I/O names, extending the shared iOS ones in `_constants`.
-ROPE_COS_INPUT_NAME = "rope_cos"
-ROPE_SIN_INPUT_NAME = "rope_sin"
 SLIDING_CAUSAL_MASK_INPUT_NAME = "sliding_causal_mask"
 SLIDING_IN_STEP_INPUT_NAME = "sliding_in_step"
 SLIDING_KEY_CACHE_INPUT_NAME = "sliding_key_cache"

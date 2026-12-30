@@ -4,6 +4,8 @@ Like qwen3.py, but for the VL checkpoint layout: text decoder weights live
 under model.language_model.*, vision encoder weights (model.visual.*) are dropped.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
@@ -12,8 +14,9 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 from typing_extensions import Self, override
 
+from coreai_models._constants import MAIN_GRAPH_NAME
 from coreai_models._hf import resolve_rope_theta
-from coreai_models.models.base import BaseForCausalLM
+from coreai_models.models.base import BaseForCausalLM, TraceSpec
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.mlp import MLP
 from coreai_models.primitives.macos.rms_norm import RMSNorm
@@ -332,6 +335,29 @@ class Qwen3VLForCausalLMEmbeddings(BaseForCausalLM):
         cache = KVCache(k_cache, v_cache)
         out = self.model(inputs_embeds, position_ids, cache)
         return self.lm_head(out)
+
+    # Export contract: the standard one, with `inputs_embeds` in place of `input_ids`.
+    # `--compression` traces the model through these hooks.
+
+    @override
+    def export_input_names(self) -> dict[str, tuple[str, ...]]:
+        _, *rest = super().export_input_names()[MAIN_GRAPH_NAME]
+        return {MAIN_GRAPH_NAME: ("inputs_embeds", *rest)}
+
+    @override
+    def build_reference_inputs(
+        self, config, target_dtype: torch.dtype, spec: TraceSpec
+    ) -> dict[str, dict[str, Any]]:
+        inputs = super().build_reference_inputs(config, target_dtype, spec)[MAIN_GRAPH_NAME]
+        batch_size, query_len = inputs.pop("input_ids").shape
+        inputs_embeds = torch.randn(batch_size, query_len, config.hidden_size, dtype=target_dtype)
+        # First, to keep forward's parameter order.
+        return {MAIN_GRAPH_NAME: {"inputs_embeds": inputs_embeds, **inputs}}
+
+    @override
+    def build_dynamic_shapes(self, config, spec: TraceSpec) -> dict[str, Any]:
+        shapes = super().build_dynamic_shapes(config, spec)[MAIN_GRAPH_NAME]
+        return {MAIN_GRAPH_NAME: {"inputs_embeds": shapes.pop("input_ids"), **shapes}}
 
     @override
     def _mutate_state_dict(self: Self, state_dict: dict[str, torch.Tensor]) -> None:

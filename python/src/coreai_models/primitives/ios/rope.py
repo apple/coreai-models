@@ -4,6 +4,7 @@
 # be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import os
+from collections.abc import Sequence
 
 import torch
 
@@ -35,8 +36,9 @@ def rope_gather_cached_cos_sin(
     be a graph input passed straight through. Lookups that differ (a second position input, or
     a second table) or a sliced or computed operand crash delegate specialization (#280), so
     multi-position (M-RoPE) models cannot gather a row per axis in the graph. Such models
-    compute cos/sin on the host (``rope_cos_sin``) and take them as ``rope_cos``/``rope_sin``
-    graph inputs, as the Gemma 4 iOS graphs do.
+    compute cos/sin on the host (``rope_cos_sin``, ``mrope_cos_sin``) and take them as
+    ``rope_cos``/``rope_sin`` graph inputs, as the Gemma 4 iOS graphs and the Qwen3.5
+    ``--host-rope`` graphs do.
     """
     position_ids = position_ids.to(torch.int32)
     rope_cos = cos_cached[position_ids]
@@ -134,6 +136,61 @@ def rope_cos_sin(
         angles = torch.cat([angles[..., i, :] for i in range(ndim) for _ in range(2)], dim=-1)
     elif full:
         angles = torch.cat((angles, angles), dim=-1)
+    return angles.cos().to(dtype), angles.sin().to(dtype)
+
+
+# Number of position axes in multimodal RoPE: time, height, width.
+MROPE_AXES = 3
+
+
+def mrope_axis_map(num_freqs: int, mrope_section: Sequence[int], interleaved: bool) -> list[int]:
+    """The position axis (0 time, 1 height, 2 width) each of ``num_freqs`` frequencies rotates by.
+
+    ``interleaved`` is the Qwen3-VL / Qwen3.5 layout (HF ``apply_interleaved_mrope``): frequency
+    ``j`` takes height when ``j % 3 == 1`` and ``j < 3 * mrope_section[1]``, width when
+    ``j % 3 == 2`` and ``j < 3 * mrope_section[2]``, and time otherwise. The chunked layout
+    (Qwen2-VL) gives the first ``mrope_section[0]`` frequencies to time, the next
+    ``mrope_section[1]`` to height and the rest to width; its sections must cover every
+    frequency.
+    """
+    if len(mrope_section) != MROPE_AXES or any(s < 0 for s in mrope_section):
+        raise ValueError(f"mrope_section must be 3 non-negative sizes, got {list(mrope_section)}")
+    if interleaved:
+        axes = []
+        for j in range(num_freqs):
+            axis = j % MROPE_AXES
+            axes.append(axis if axis and j < MROPE_AXES * mrope_section[axis] else 0)
+        return axes
+    if sum(mrope_section) != num_freqs:
+        raise ValueError(
+            f"chunked mrope_section {list(mrope_section)} must sum to the {num_freqs} frequencies"
+        )
+    return [axis for axis, size in enumerate(mrope_section) for _ in range(size)]
+
+
+def mrope_cos_sin(
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    axis_map: Sequence[int],
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Multimodal RoPE cos/sin, in the full ``[..., 2F]`` layout ``apply_rope`` takes.
+
+    ``positions`` is ``[..., 3]``: a (time, height, width) coordinate per token. Frequency ``j``
+    rotates by ``positions[..., axis_map[j]]`` (see ``mrope_axis_map``), and the ``[F]`` angles
+    are doubled like ``rope_cos_sin(..., full=True)``. When the three coordinates are equal, as
+    for text tokens, this is exactly ``rope_cos_sin(positions[..., 0], inv_freq, dtype,
+    full=True)``: the same float32 products, so the same bits.
+    """
+    if positions.shape[-1] != MROPE_AXES:
+        raise ValueError(f"positions must end in {MROPE_AXES} axes, got {tuple(positions.shape)}")
+    if len(axis_map) != inv_freq.shape[-1]:
+        raise ValueError(f"axis_map has {len(axis_map)} entries for {inv_freq.shape[-1]} freqs")
+    index = torch.tensor(list(axis_map), dtype=torch.long, device=positions.device)
+    # [..., F]: each frequency's own axis coordinate.
+    per_freq = positions.float().index_select(-1, index)
+    angles = per_freq * inv_freq.to(positions.device, torch.float32)
+    angles = torch.cat((angles, angles), dim=-1)
     return angles.cos().to(dtype), angles.sin().to(dtype)
 
 

@@ -22,7 +22,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3ForCausalLM as HFQwen3ForCausalLM,
 )
 
-from coreai_models.models.macos import hybridagent as hybridagent_module
+from coreai_models import hub
 from coreai_models.models.macos.hybridagent import HybridAgentForCausalLM, HybridLink
 from coreai_models.primitives.macos.cache import KVCache
 
@@ -209,7 +209,7 @@ def test_load_hybridlink_round_trips_adapter(
             calls.append((repo_id, allow_patterns))
             return str(tmp_path)
 
-    monkeypatch.setattr(hybridagent_module, "get_backend", lambda _backend: _FakeHub())
+    monkeypatch.setattr(hub, "get_backend", lambda _backend: _FakeHub())
 
     model = HybridAgentForCausalLM(_make_config(), model_device="cpu").to(torch.float16).eval()
     model.load_hybridlink("org/hybrid-agent", torch.float16)
@@ -233,22 +233,26 @@ def test_load_hybridlink_round_trips_adapter(
         model.load_hybridlink("org/hybrid-agent", torch.float16)
 
 
+@pytest.mark.parametrize("parent", ["{home}", "~"])
 def test_load_hybridlink_reads_a_local_checkpoint_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str
 ) -> None:
     """A local checkpoint directory is read in place, never fetched through the hub."""
 
     def no_hub(_backend: str) -> None:
         raise AssertionError("the hub must not be used for a local dir")
 
-    monkeypatch.setattr(hybridagent_module, "get_backend", no_hub)
+    monkeypatch.setattr(hub, "get_backend", no_hub)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "checkpoint").mkdir()
+    checkpoint = parent.format(home=tmp_path) + "/checkpoint"
     model = HybridAgentForCausalLM(_make_config(), model_device="cpu").to(torch.float16).eval()
     with pytest.raises(FileNotFoundError, match="adapter.pt"):
-        model.load_hybridlink(str(tmp_path), torch.float16)
+        model.load_hybridlink(checkpoint, torch.float16)
 
     ref_link = _reference_link(torch.float32)
-    torch.save(ref_link.state_dict(), tmp_path / "adapter.pt")
-    model.load_hybridlink(str(tmp_path), torch.float16)
+    torch.save(ref_link.state_dict(), tmp_path / "checkpoint" / "adapter.pt")
+    model.load_hybridlink(checkpoint, torch.float16)
     for key, value in ref_link.state_dict().items():
         torch.testing.assert_close(
             model.hybridlink.state_dict()[key], value.to(torch.float16), rtol=0, atol=0

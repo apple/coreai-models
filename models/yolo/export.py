@@ -9,6 +9,7 @@
 #     "coreai-core==1.0.0b3",
 #     "coreai-torch==0.4.3",
 #     "transformers==4.57.3",
+#     "torch<2.14",
 # ]
 #
 # [tool.uv]

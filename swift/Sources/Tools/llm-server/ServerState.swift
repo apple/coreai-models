@@ -131,6 +131,9 @@ final class ServerState: @unchecked Sendable {
     /// single-token marker.
     let toolCallOpenMarkerTokenId: Int32?
     let thinkingFormat: ThinkTagParser.Format
+    /// Whether the chat template handles the `developer` role itself (its source mentions it), so a
+    /// `developer` message reaches it as `developer` instead of `system`.
+    let templateKnowsDeveloperRole: Bool
     /// Stable identifier for the backend configuration, echoed on responses as
     /// `system_fingerprint`. Reproducible outputs (same `seed` + prompt) are only
     /// guaranteed while this value is unchanged; it changes when output-affecting
@@ -170,7 +173,8 @@ final class ServerState: @unchecked Sendable {
         config: ServerConfig,
         visionConfig: VisionConfig? = nil,
         batchServing: (scheduler: BatchScheduler, modelConfig: ModelConfig)? = nil,
-        memoryGuard: DeviceMemoryGuard? = nil
+        memoryGuard: DeviceMemoryGuard? = nil,
+        templateKnowsDeveloperRole: Bool = false
     ) {
         self.memoryGuard = memoryGuard
         self.engine = engine
@@ -188,6 +192,7 @@ final class ServerState: @unchecked Sendable {
         self.toolCallDetection = toolCallDetection
         self.toolCallOpenMarkerTokenId = toolCallDetection?.openMarkerTokenId(in: tokenizer)
         self.thinkingFormat = detectThinkingFormat(using: tokenizer)
+        self.templateKnowsDeveloperRole = templateKnowsDeveloperRole
         self.systemFingerprint = Self.makeSystemFingerprint(
             config: config, engine: engine, batchSize: batchServing?.scheduler.maxConcurrent ?? 1)
         self.batchServing = batchServing

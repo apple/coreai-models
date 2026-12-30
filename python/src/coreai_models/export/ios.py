@@ -29,6 +29,7 @@ from coreai_models._constants import (
     PROMPT_OPT_FUNCTION_NAME,
 )
 from coreai_models.export.mlir_ops import (
+    place_state_reads_first,
     register_custom_torch_lowering,
     remove_functionalization,
 )
@@ -137,6 +138,7 @@ async def _convert_to_coreai(
     for entrypoint, graph in contract_for.items():
         if constraints[graph]:
             coreai_program.set_hardware_constraints(entrypoint, constraints[graph])
+            place_state_reads_first(coreai_program, entrypoint)
         if static_shapes[graph]:
             coreai_program.set_static_shape_config(entrypoint, static_shapes[graph])
 

@@ -73,7 +73,7 @@ package enum SpeculativeDecodingOptions {
         guard !ignored.isEmpty else { return nil }
         return "Warning: speculative decoding ignores \(ignored.joined(separator: ", ")). "
             + "Generation stops at the tokenizer's end-of-sequence tokens and at single-token "
-            + "--stop-tokens, and samples with --temperature alone."
+            + "--stop-tokens."
     }
 
     /// The stops speculative decoding ends a run at, from the stops a plain run uses: the

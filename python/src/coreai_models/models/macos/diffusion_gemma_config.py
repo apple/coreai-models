@@ -12,8 +12,11 @@ per-rope-type parameters — that the Core AI model builder relies on.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from typing import Any
+
+from coreai_models.hub import resolve_local
 
 
 def _default_layer_types() -> list[str]:
@@ -133,7 +136,7 @@ class DiffusionGemmaConfig:
     def from_pretrained(cls, model_id: str, cache_dir: str | None = None) -> DiffusionGemmaConfig:
         from transformers import AutoConfig
 
-        hf_config = AutoConfig.from_pretrained(model_id, cache_dir=cache_dir)
+        hf_config = AutoConfig.from_pretrained(resolve_local(model_id), cache_dir=cache_dir)
         return cls.from_dict(hf_config.to_dict())
 
 
@@ -160,10 +163,16 @@ class DiffusionGemmaGenerationConfig:
     ) -> DiffusionGemmaGenerationConfig:
         from huggingface_hub import hf_hub_download
 
-        try:
-            path = hf_hub_download(model_id, "generation_config.json", cache_dir=cache_dir)
-        except Exception:  # noqa: BLE001 — fall back to defaults if absent.
-            return cls()
+        source = resolve_local(model_id)
+        if os.path.isdir(source):
+            path = os.path.join(source, "generation_config.json")
+            if not os.path.isfile(path):
+                return cls()
+        else:
+            try:
+                path = hf_hub_download(source, "generation_config.json", cache_dir=cache_dir)
+            except Exception:  # noqa: BLE001 — fall back to defaults if absent.
+                return cls()
         with open(path, encoding="utf-8") as fh:
             d = json.load(fh)
         sampler = d.get("sampler_config", {}) or {}

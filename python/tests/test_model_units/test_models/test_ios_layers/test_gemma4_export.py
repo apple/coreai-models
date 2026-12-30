@@ -174,13 +174,16 @@ def test_native_checkpoint_refuses_include_vision():
 
 def test_supported_models_match_the_registry_and_metadata():
     """Every supported checkpoint has asset metadata, and every Gemma 4 registry preset and
-    metadata entry names a supported checkpoint."""
+    metadata entry names a supported checkpoint. The presets also name this script, since
+    ``coreai.llm.export`` cannot export them."""
     from coreai_models.export.metadata import _METADATA
     from coreai_models.model_registry import LLM_PRESETS
 
     supported = set(export_g4.SUPPORTED_MODELS)
     assert supported <= set(_METADATA)
-    assert {p.hf_id for p in LLM_PRESETS if p.family == "gemma4"} == supported
+    presets = [p for p in LLM_PRESETS if p.family == "gemma4"]
+    assert {p.hf_id for p in presets} == supported
+    assert {p.export_script for p in presets} == {"models/gemma4/export.py"}
     assert {k for k in _METADATA if k.startswith("google/gemma-4-")} == supported
 
 

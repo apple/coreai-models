@@ -1,9 +1,8 @@
 # Vision-Language Models (VLMs)
 
 Export recipes for vision-language models, exposed through the
-`coreai.vlm.export` CLI. The model definitions live in
-[`python/src/coreai_models/vlm/export.py`](../../python/src/coreai_models/vlm/export.py);
-supported models are registered in its `SUPPORTED_MODELS` table.
+`coreai.vlm.export` CLI. The export recipes are registered in
+[`python/src/coreai_models/vlm/export.py`](../../python/src/coreai_models/vlm/export.py) in its `SUPPORTED_MODELS` table.
 
 ## Supported models
 
@@ -11,6 +10,8 @@ supported models are registered in its `SUPPORTED_MODELS` table.
 |------------|---------------------------|------------------------------------------|
 | `qwen3-vl` | `Qwen/Qwen3-VL-2B-Instruct` | 448×448 vision encoder, f16 text decoder |
 | `muse-glimmer-vl` | `meta-models/Muse-Glimmer-30B` | ViT-G/14 vision encoder, f16 text decoder |
+| [`paddleocr-vl-1.6`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.6` | Document region recognition |
+| [`paddleocr-vl-1.8`](../paddleocr_vl/README.md) | `PaddlePaddle/PaddleOCR-VL-1.8` | Document region recognition |
 
 ## Exporting
 
@@ -39,9 +40,14 @@ with asset roles consumed by the Swift runner's `ModelBundle`:
 | `vision`    | `vision.aimodel` | Vision encoder (`pixel_values → image_features`)|
 | —           | `tokenizer/`     | Embedded HuggingFace tokenizer                  |
 
+PaddleOCR-VL [differs in two ways](../paddleocr_vl/README.md#bundle-layout): its vision asset
+has one `encode_image_<size>` function per canvas size (`vision.image_sizes`, as Gemma 4), and
+its decoder takes multimodal RoPE cos/sin in place of `position_ids`. On iOS the decoder embeds
+its own tokens, so there is no `embedding` asset.
+
 ## Adding a model
 
-Add a `VLMSpec(...)` entry to `SUPPORTED_MODELS` in
+For a standard bundle, add a `VLMSpec(...)` entry to `SUPPORTED_MODELS` in
 [`vlm/export.py`](../../python/src/coreai_models/vlm/export.py) with the
 HuggingFace ID, output name, image token id, and vision geometry (resolution,
 patch/merge sizes, normalization stats). Models whose text decoder needs a
@@ -50,7 +56,7 @@ new architecture also require a class registered in
 
 ## Image preprocessing
 
-The vision encoder expects a fixed-size square input. How an arbitrary image
+The standard bundle’s vision encoder expects a fixed-size square input. How an arbitrary image
 reaches that square is controlled by `image_strategy` in `metadata.json`:
 
 | Strategy      | Behavior                                 | Use when                             |

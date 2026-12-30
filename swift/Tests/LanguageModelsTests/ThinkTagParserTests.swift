@@ -293,6 +293,32 @@ struct ThinkTagParserToolCallExitTests {
         }
     }
 
+    @Test("A malformed tool call block after the close is text, not reasoning")
+    func malformedBlockAfterCloseIsText() {
+        let unread = #"<tool_call>{'name': 'write', 'arguments': {}}</tool_call>"#
+        let result = Self.runSplit("Thinking.\n</think>" + unread + "\nDone.")
+        #expect(result.reasoning == "Thinking.\n")
+        #expect(result.calls.isEmpty)
+        #expect(result.text == unread + "\nDone.")
+    }
+
+    @Test("A draft block that runs into a real call before the close stays reasoning, call and all")
+    func draftRunningIntoCallIsReasoning() {
+        let draft = "Plan. <tool_call>{'name': 'f'} oops, fixing: " + Self.ls + "\n"
+        let result = Self.runSplit(draft + "</think>Done.")
+        #expect(result.reasoning == draft)
+        #expect(result.calls.isEmpty)
+        #expect(result.text == "Done.")
+    }
+
+    @Test("A repeated open marker in the reasoning is a mention, and the call after it still ends the reasoning")
+    func repeatedOpenMarkerEndsReasoning() {
+        let result = Self.runSplit("Look first.\n<tool_call>\n" + Self.ls + "\n</think>")
+        #expect(result.reasoning == "Look first.\n<tool_call>\n")
+        #expect(result.calls == ["ls"])
+        #expect(result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
     @Test("Text between a call and the close makes it a draft, which stays reasoning")
     func callFollowedByTextIsReasoning() {
         for after in [" I used <tool_call> tags.", "\nWaiting for the result.\n"] {
@@ -634,6 +660,106 @@ struct ThinkTagParserDetectionTests {
             Issue.record("Expected .tagPair fallback, got \(format)")
             return
         }
+    }
+}
+
+/// Gemma 4's channel block: `<|channel>thought` opens it, `<channel|>` closes it. The open marker
+/// has no newline, so an empty block still parses; one newline after it is dropped.
+@Suite("ThinkTagParser — Gemma channel markers")
+struct ThinkTagParserChannelTests {
+    static let format = ThinkTagParser.Format.tagPair(open: "<|channel>thought", close: "<channel|>")
+    static let stream = "<|channel>thought\nplan<channel|>Answer"
+
+    struct Split: Equatable {
+        var reasoning: String
+        var text: String
+    }
+
+    /// The reasoning and text `deltas` come to, fed through a parser for `format`.
+    static func run(_ deltas: [String], startsInReasoning: Bool = false) -> Split {
+        var parser = ThinkTagParser(format: format, startsInReasoning: startsInReasoning)
+        var split = Split(reasoning: "", text: "")
+        for event in deltas.flatMap({ parser.consume($0) }) + parser.flush() {
+            switch event {
+            case .reasoning(let r): split.reasoning += r
+            case .text(let t): split.text += t
+            }
+        }
+        return split
+    }
+
+    @Test("A block and the answer after it split into reasoning and text")
+    func splits() {
+        #expect(Self.run([Self.stream]) == Split(reasoning: "plan", text: "Answer"))
+    }
+
+    @Test("The split is the same when the stream is cut at every byte offset")
+    func everyByteOffset() {
+        let bytes = Array(Self.stream.utf8)
+        let expected = Split(reasoning: "plan", text: "Answer")
+        for offset in 0...bytes.count {
+            let first = String(decoding: bytes[..<offset], as: UTF8.self)
+            let second = String(decoding: bytes[offset...], as: UTF8.self)
+            #expect(Self.run([first, second]) == expected, "cut at byte \(offset)")
+        }
+    }
+
+    @Test("The split is the same when the stream arrives one byte at a time")
+    func oneByteDeltas() {
+        let deltas = Self.stream.map { String($0) }
+        #expect(Self.run(deltas) == Split(reasoning: "plan", text: "Answer"))
+    }
+
+    @Test("An empty block parses, with or without the newline after thought")
+    func emptyBlock() {
+        #expect(Self.run(["<|channel>thought\n<channel|>Hi"]) == Split(reasoning: "", text: "Hi"))
+        #expect(Self.run(["<|channel>thought<channel|>Hi"]) == Split(reasoning: "", text: "Hi"))
+    }
+
+    @Test("The newline after the open marker is dropped even when it arrives in a later delta")
+    func newlineInLaterDelta() {
+        #expect(Self.run(["<|channel>thought", "\nplan<channel|>Answer"]) == Split(reasoning: "plan", text: "Answer"))
+        #expect(Self.run(["<|channel>thought", "\n", "<channel|>Hi"]) == Split(reasoning: "", text: "Hi"))
+        #expect(
+            Self.run(["<|channel>thought", "", "\nplan<channel|>Answer"]) == Split(reasoning: "plan", text: "Answer"))
+    }
+
+    @Test("Only one newline is dropped, and text that is not a newline is kept")
+    func onlyOneNewline() {
+        #expect(Self.run(["<|channel>thought\n\nplan<channel|>Answer"]) == Split(reasoning: "\nplan", text: "Answer"))
+        #expect(Self.run(["<|channel>thought", " plan<channel|>Answer"]) == Split(reasoning: " plan", text: "Answer"))
+    }
+
+    @Test("A prompt-opened block keeps its newline, and <think> keeps its newline")
+    func newlineKeptElsewhere() {
+        #expect(
+            Self.run(["\nplan<channel|>Answer"], startsInReasoning: true)
+                == Split(reasoning: "\nplan", text: "Answer"))
+        var parser = ThinkTagParser(open: "<think>", close: "</think>")
+        let events = parser.consume("<think>\nplan</think>Answer") + parser.flush()
+        #expect(events.contains { if case .reasoning("\nplan") = $0 { true } else { false } })
+    }
+
+    @Test("A prompt that opened the block starts as reasoning, and a block's close splits it")
+    func startsInReasoning() {
+        #expect(
+            Self.run(["plan<channel|><|tool_call>call:x{}<tool_call|>"], startsInReasoning: true)
+                == Split(reasoning: "plan", text: "<|tool_call>call:x{}<tool_call|>"))
+    }
+
+    @Test("promptOpensReasoning is true only when the prompt tail ends in the open marker")
+    func promptTails() {
+        // After a tool response, with thinking on, the template opens the block.
+        #expect(
+            ThinkTagParser.promptOpensReasoning(
+                "<|turn>user\nRun it.<turn|>\n<|turn>model\n<|tool_call>call:run{}<tool_call|><|tool_response>ok<tool_response|><|channel>thought\n",
+                format: Self.format))
+        // A new turn, and a tool response with thinking off, leave the model outside a block.
+        #expect(!ThinkTagParser.promptOpensReasoning("<|turn>user\nhi<turn|>\n<|turn>model\n", format: Self.format))
+        #expect(
+            !ThinkTagParser.promptOpensReasoning(
+                "<|turn>model\n<|tool_call>call:run{}<tool_call|><|tool_response>ok<tool_response|>",
+                format: Self.format))
     }
 }
 

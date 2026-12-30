@@ -421,10 +421,10 @@ public struct SamplingConfiguration: Sendable, Equatable, Hashable {
     ///
     /// - Returns: A new configuration with redundant settings removed.
     public func normalized() -> SamplingConfiguration {
-        // topK=1 with temperature>0 is equivalent to greedy — promote it, unless additive
-        // logit processing (frequency/presence penalty or logit bias) is configured, since the
-        // bare .greedy configuration would drop those fields.
-        if let k = topK, k == 1, temperature > 0, !needsAdditiveLogitProcessing {
+        // topK=1 with temperature>0 is equivalent to greedy — promote it, unless a repetition
+        // penalty or additive logit processing (frequency/presence penalty or logit bias) is
+        // configured, since the bare .greedy configuration would drop those fields.
+        if let k = topK, k == 1, temperature > 0, !needsRepetitionPenalty, !needsAdditiveLogitProcessing {
             CLILogger.log(
                 "⚠️ SamplingConfiguration: topK=1 normalized to greedy (temperature=0)",
                 component: "Sampling")

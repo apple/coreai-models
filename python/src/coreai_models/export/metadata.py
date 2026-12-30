@@ -287,6 +287,18 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Source: https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers"
         ),
     ),
+    "google/gemma-4-E4B-it-qat-mobile-transformers": AIModelMetadataFields(
+        author="Google DeepMind",
+        license="Apache-2.0",
+        model_description=(
+            "Gemma 4 E4B IT QAT is a ~8B-parameter instruction-tuned on-device model from "
+            "Google's Gemma 4 family using Per-Layer Embeddings, trained with quantization-aware "
+            "training; this export targets the text decoder and keeps the checkpoint's own "
+            "quantized weights and, unless exported weights-only, its static INT8 activation "
+            "quantization. "
+            "Source: https://huggingface.co/google/gemma-4-E4B-it-qat-mobile-transformers"
+        ),
+    ),
     "mistralai/Mistral-7B-Instruct-v0.3": AIModelMetadataFields(
         author="Mistral AI",
         license="Apache-2.0",
@@ -388,6 +400,43 @@ _METADATA: dict[str, AIModelMetadataFields] = {
             "Qwen3-VL-2B-Instruct is a 2B-parameter instruction-tuned "
             "vision-language model from the Qwen3-VL family. "
             "Source: https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct"
+        ),
+    ),
+    "PaddlePaddle/PaddleOCR-VL-1.6": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PaddleOCR-VL-1.6 is a 0.9B-parameter vision-language model that recognizes "
+            "text, tables, formulas and charts in document regions. "
+            "Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6"
+        ),
+    ),
+    "PaddlePaddle/PaddleOCR-VL-1.8": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PaddleOCR-VL-1.8 is a 0.9B-parameter vision-language model that recognizes "
+            "text, tables, formulas and charts in document regions, with the 1.6 "
+            "architecture and updated weights. "
+            "Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8"
+        ),
+    ),
+    # ---- Document layout ----
+    "PaddlePaddle/PP-DocLayoutV3_safetensors": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PP-DocLayoutV3 detects document layout regions and their reading order. "
+            "Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_safetensors"
+        ),
+    ),
+    "PaddlePaddle/PP-DocLayoutV4_safetensors": AIModelMetadataFields(
+        author="PaddlePaddle",
+        license="Apache-2.0",
+        model_description=(
+            "PP-DocLayoutV4 detects document layout regions as quadrilaterals, with "
+            "their reading order. "
+            "Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_safetensors"
         ),
     ),
     # ---- Diffusion ----

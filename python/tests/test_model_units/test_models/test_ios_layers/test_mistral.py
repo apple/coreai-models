@@ -18,11 +18,11 @@ from transformers.models.mistral.modeling_mistral import (
 )
 
 from coreai_models._hf import resolve_rope_theta
+from coreai_models.models.base import TraceSpec
 from coreai_models.models.ios.mistral import (
     Attention,
     MistralForCausalLMForiOS,
     TransformerBlock,
-    _reject_sliding_window,
 )
 from coreai_models.primitives.ios.cache import KVCacheHandler
 from coreai_models.primitives.ios.rope import RoPECache as RoPE
@@ -271,8 +271,13 @@ class TestNEMistralForCausalLM:
             config, model_device="cpu", disable_embedding_quantization=True
         )
         assert model.config.sliding_window == sliding_window
-        # Must not raise: the export check accepts this config.
-        _reject_sliding_window(model.config)
+        max_ctx = config.max_position_embeddings
+        spec = TraceSpec(max_context_length=max_ctx, cache_seq_len=max_ctx)
+        # named_parameters() starts with the int8 embedding zero-point; use a compute weight.
+        target_dtype = next(model.extend.model.parameters()).dtype
+        refs = model.build_reference_inputs(config, target_dtype, spec)
+        shapes = model.build_dynamic_shapes(config, spec)
+        model.validate_export_contract(refs, shapes)
 
 
 @pytest.fixture

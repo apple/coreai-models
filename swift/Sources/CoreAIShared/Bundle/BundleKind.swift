@@ -23,4 +23,14 @@ public enum BundleKind: String, Codable, Sendable, CaseIterable {
     case speechRecognizer = "speech_recognizer"
     /// Embedding models (CLIP, CLAP, EmbeddingGemma 2): one vector per input.
     case embedding
+    /// Decision models (GLiNER2.5-Decide): a text and named tasks in, a probability per label out.
+    case decision
+    /// Diffusion language models (DiffusionGemma): text made by denoising a canvas of tokens.
+    case diffusionLLM = "diffusion_llm"
+
+    /// The kind that `metadata.json` names, or `nil` if this runtime does not know it.
+    /// `dllm`, which some published bundles use, is another name for `diffusion_llm`.
+    init?(metadataValue: String) {
+        self.init(rawValue: metadataValue == "dllm" ? Self.diffusionLLM.rawValue : metadataValue)
+    }
 }

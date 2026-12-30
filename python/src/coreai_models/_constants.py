@@ -77,6 +77,10 @@ GATHERED_EMBEDDINGS_OUTPUT_NAME = "gathered_embeddings"
 
 TRANSFORMER_INPUT_NAME = "transformer_input"
 POSITION_IDS_INPUT_NAME = "position_ids"
+# Precomputed RoPE rows, `(1, q, width)`, for graphs that take cos/sin instead of `position_ids`
+# (Gemma 4's dual table, Qwen3.5's multimodal RoPE with `--host-rope`).
+ROPE_COS_INPUT_NAME = "rope_cos"
+ROPE_SIN_INPUT_NAME = "rope_sin"
 IN_STEP_INPUT_NAME = "in_step"
 CAUSAL_MASK_INPUT_NAME = "causal_mask"
 KEY_CACHE_INPUT_NAME = "key_cache"

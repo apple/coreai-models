@@ -11,6 +11,8 @@ full-attention layers keep a growing KV cache. Exported by
 ``models/qwen3_5/export.py``; see ``models/qwen3_5/README.md``.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 from typing_extensions import override
@@ -24,6 +26,8 @@ from coreai_models._constants import (
     KEY_CACHE_INPUT_NAME,
     LOAD_EMBEDDINGS_FUNCTION_NAME,
     POSITION_IDS_INPUT_NAME,
+    ROPE_COS_INPUT_NAME,
+    ROPE_SIN_INPUT_NAME,
     TOKEN_IDS_INPUT_NAME,
     TRANSFORMER_INPUT_NAME,
     VALUE_CACHE_INPUT_NAME,
@@ -37,7 +41,14 @@ from coreai_models.primitives.ios.quantization import (
     quantize_per_tensor,
 )
 from coreai_models.primitives.ios.rms_norm import RMSNorm
-from coreai_models.primitives.ios.rope import RoPECache, apply_rope
+from coreai_models.primitives.ios.rope import (
+    MROPE_AXES,
+    RoPECache,
+    apply_rope,
+    mrope_axis_map,
+    mrope_cos_sin,
+    rope_inv_freq,
+)
 from coreai_models.primitives.ios.sdpa import BlockedSDPA
 from coreai_models.primitives.ios.ssm_cache import MAX_QUERY_LEN, SSMStateHandler
 
@@ -85,6 +96,52 @@ def _rotary_dim(config) -> int:  # type: ignore[no-untyped-def]
         else 1.0
     )
     return int(head_dim * factor)
+
+
+# HF's section split when the config carries no `mrope_section` (`Qwen3_5TextRotaryEmbedding`).
+_DEFAULT_MROPE_SECTION = (11, 11, 10)
+
+
+def mrope_config(config: Any) -> dict[str, Any]:
+    """Multimodal RoPE parameters of a Qwen3.5 text config.
+
+    A ``--host-rope`` export records these as ``language.overrides.mrope`` so the runner can
+    build the ``rope_cos``/``rope_sin`` rows. HF's Qwen3.5 rotary embedding always interleaves
+    the sections (``apply_interleaved_mrope``) and ignores ``mrope_interleaved``, so it is
+    always true here.
+    """
+    rope_parameters = getattr(config, "rope_parameters", None)
+    params = rope_parameters if isinstance(rope_parameters, dict) else {}
+    theta = resolve_rope_theta(config)
+    if theta is None:
+        raise ValueError("Qwen3.5 config has no rope_theta")
+    return {
+        "rotary_dim": _rotary_dim(config),
+        "rope_theta": float(theta),
+        "mrope_section": [int(s) for s in params.get("mrope_section", _DEFAULT_MROPE_SECTION)],
+        "mrope_interleaved": True,
+    }
+
+
+def host_rope_cos_sin(
+    config: Any, positions: torch.Tensor, dtype: torch.dtype = torch.float16
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``rope_cos``/``rope_sin`` rows for a ``--host-rope`` graph, ``[..., rotary_dim]``.
+
+    ``positions`` is ``[..., 3]``, a (time, height, width) coordinate per token; a text token
+    has all three equal to its position (see :func:`text_mrope_positions`). This is the
+    reference for the runner's ``MRoPEInputHandler``.
+    """
+    spec = mrope_config(config)
+    rotary_dim = spec["rotary_dim"]
+    inv_freq = rope_inv_freq(rotary_dim, spec["rope_theta"], positions.device)
+    axis_map = mrope_axis_map(rotary_dim // 2, spec["mrope_section"], spec["mrope_interleaved"])
+    return mrope_cos_sin(positions, inv_freq, axis_map, dtype)
+
+
+def text_mrope_positions(start: int, stop: int, device: torch.device | str = "cpu") -> torch.Tensor:
+    """``(1, stop - start, 3)`` M-RoPE coordinates of text tokens: every axis is the position."""
+    return torch.arange(start, stop, device=device).view(1, -1, 1).expand(-1, -1, MROPE_AXES)
 
 
 class GatedDeltaNet(nn.Module):
@@ -536,7 +593,14 @@ class Qwen3_5Model(nn.Module):
         return self.norm(x)
 
 
-class Qwen3_5Extend(nn.Module):
+class _Qwen3_5ExtendBase(nn.Module):
+    """The transformer entrypoint, given RoPE cos/sin rows (``forward``).
+
+    The converter binds ``export_input_names()`` to ``forward``'s parameters by position, so the
+    signature lives here once: a subclass that builds the rows in the graph overrides ``forward``
+    with its own position input, and one that takes them as inputs inherits it.
+    """
+
     def __init__(self, config) -> None:
         super().__init__()
         self.model = Qwen3_5Model(config)
@@ -559,15 +623,11 @@ class Qwen3_5Extend(nn.Module):
             head_v_dim=dims["head_v_dim"],
         )
 
-        rotary_dim = _rotary_dim(config)
-        self.rope = RoPECache(
-            rotary_dim, config.max_position_embeddings, resolve_rope_theta(config)
-        )
-
     def forward(
         self,
         transformer_input: torch.Tensor,
-        position_ids: torch.IntTensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
         in_step: torch.IntTensor,
         causal_mask: torch.Tensor,
         ssm_update_flag: torch.Tensor,
@@ -581,7 +641,6 @@ class Qwen3_5Extend(nn.Module):
     ) -> torch.Tensor:
         self.kv_cache.register_kv_cache(key_cache, value_cache)
         self.delta_state.register_state(conv_state, recurrent_state)
-        rope_cos, rope_sin = self.rope.gather_cos_sin(position_ids)
 
         b, s, _, hidden = transformer_input.shape
         out = self.model(
@@ -615,6 +674,61 @@ class Qwen3_5Extend(nn.Module):
         out = out.transpose(-3, -1).reshape(b, 1, hidden, s)
         logits = (embedding_table @ out).transpose(-2, -1)
         return logits
+
+
+class Qwen3_5Extend(_Qwen3_5ExtendBase):
+    """Gathers RoPE cos/sin in the graph from ``position_ids`` (the default export).
+
+    The gather is one composite per graph fed straight from the position input (see
+    ``rope_gather_cached_cos_sin``), so it can only express one position per token.
+    """
+
+    def __init__(self, config) -> None:
+        super().__init__(config)
+        self.rope = RoPECache(
+            _rotary_dim(config), config.max_position_embeddings, resolve_rope_theta(config)
+        )
+
+    def forward(
+        self,
+        transformer_input: torch.Tensor,
+        position_ids: torch.IntTensor,
+        in_step: torch.IntTensor,
+        causal_mask: torch.Tensor,
+        ssm_update_flag: torch.Tensor,
+        conv_step: torch.IntTensor,
+        conv_seed_selector: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        embedding_table: torch.Tensor,
+    ) -> torch.Tensor:
+        rope_cos, rope_sin = self.rope.gather_cos_sin(position_ids)
+        return super().forward(
+            transformer_input,
+            rope_cos,
+            rope_sin,
+            in_step,
+            causal_mask,
+            ssm_update_flag,
+            conv_step,
+            conv_seed_selector,
+            key_cache,
+            value_cache,
+            conv_state,
+            recurrent_state,
+            embedding_table,
+        )
+
+
+class Qwen3_5HostRoPEExtend(_Qwen3_5ExtendBase):
+    """Takes M-RoPE cos/sin rows as ``rope_cos``/``rope_sin`` graph inputs (``--host-rope``).
+
+    Each row is ``(1, q, rotary_dim)``, built on the host from a (time, height, width)
+    coordinate per token by :func:`host_rope_cos_sin`, so image tokens can carry grid
+    positions the in-graph gather cannot express. Its ``forward`` is the base class's.
+    """
 
 
 _NORM_PLUS_ONE = (
@@ -962,7 +1076,7 @@ class Qwen3_5ForCausalLMForiOS(BaseForCausalLMForiOS):
         )
         return (
             input_ids,
-            torch.arange(offset, stop, device=device).to(torch.uint16).unsqueeze(0),
+            *self._rope_args(offset, stop, dtype, device),
             torch.tensor([offset], dtype=torch.int32, device=device),
             causal_mask,
             torch.ones(1, query_len, dtype=dtype, device=device),
@@ -975,6 +1089,12 @@ class Qwen3_5ForCausalLMForiOS(BaseForCausalLMForiOS):
             conv_state,
             recurrent_state,
         )
+
+    def _rope_args(
+        self, start: int, stop: int, dtype: torch.dtype, device: torch.device | str
+    ) -> tuple[torch.Tensor, ...]:
+        """The RoPE arguments of :meth:`forward` for text positions ``[start, stop)``."""
+        return (torch.arange(start, stop, device=device).to(torch.uint16).unsqueeze(0),)
 
     @torch.no_grad()
     def forward_sequence(
@@ -995,3 +1115,69 @@ class Qwen3_5ForCausalLMForiOS(BaseForCausalLMForiOS):
             logits.append(out.reshape(stop - start, -1))
             start = stop
         return torch.cat(logits)
+
+
+class Qwen3_5HostRoPEForCausalLMForiOS(Qwen3_5ForCausalLMForiOS):
+    """Qwen3.5 whose graph takes M-RoPE ``rope_cos``/``rope_sin`` instead of ``position_ids``.
+
+    The export recipe's ``--host-rope`` option. The in-graph gather can only look up one
+    position per token, while multimodal RoPE rotates each frequency by one of three
+    (time, height, width) coordinates, so the runner computes the rows instead
+    (:func:`host_rope_cos_sin`, from the ``language.overrides.mrope`` metadata). For text the
+    three coordinates are equal and the rows are bit-identical to the gather's.
+    """
+
+    def _init_model(self, config) -> None:
+        self.extend = Qwen3_5HostRoPEExtend(config)
+
+    def forward(  # type: ignore[override]
+        self,
+        input_ids: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        in_step: torch.IntTensor,
+        causal_mask: torch.Tensor,
+        ssm_update_flag: torch.Tensor,
+        conv_step: torch.IntTensor,
+        conv_seed_selector: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+    ) -> torch.Tensor:
+        token_embeddings = self.gather_embeddings(input_ids, self.load_embeddings.embedding_table)
+        return self.extend(
+            token_embeddings,
+            rope_cos,
+            rope_sin,
+            in_step,
+            causal_mask,
+            ssm_update_flag,
+            conv_step,
+            conv_seed_selector,
+            key_cache,
+            value_cache,
+            conv_state,
+            recurrent_state,
+            self.load_embeddings.embedding_table,
+        )
+
+    @classmethod
+    @override
+    def export_input_names(cls) -> dict[str, tuple[str, ...]]:
+        names = super().export_input_names()
+        extend = names[EXTEND_FUNCTION_NAME]
+        at = extend.index(POSITION_IDS_INPUT_NAME)
+        names[EXTEND_FUNCTION_NAME] = (
+            *extend[:at],
+            ROPE_COS_INPUT_NAME,
+            ROPE_SIN_INPUT_NAME,
+            *extend[at + 1 :],
+        )
+        return names
+
+    @override
+    def _rope_args(
+        self, start: int, stop: int, dtype: torch.dtype, device: torch.device | str
+    ) -> tuple[torch.Tensor, ...]:
+        return host_rope_cos_sin(self.config, text_mrope_positions(start, stop, device), dtype)

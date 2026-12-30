@@ -62,6 +62,7 @@ from coreai_models.export.compression import (
 )
 from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.export.mlir_ops import (
+    place_state_reads_first,
     register_custom_torch_lowering,
     remove_functionalization,
 )
@@ -88,6 +89,7 @@ SUPPORTED_MODELS = (
     "google/gemma-4-E2B-it",
     "google/gemma-4-E4B-it",
     "google/gemma-4-E2B-it-qat-mobile-transformers",
+    "google/gemma-4-E4B-it-qat-mobile-transformers",
 )
 
 # Gemma 4 checkpoints are multimodal: the text decoder is nested under
@@ -531,6 +533,7 @@ async def _convert_to_coreai(
             constraints = {k: v for k, v in constraints.items() if k != EMBEDDING_TABLE_INPUT_NAME}
         if constraints:
             coreai_program.set_hardware_constraints(name, constraints)
+            place_state_reads_first(coreai_program, name)
         if native_quantized and graph == GATHER_EMBEDDINGS_FUNCTION_NAME:
             continue  # already static, one entrypoint per query length
         static_shapes = model.export_static_shape_configs(config, ctx)[graph]

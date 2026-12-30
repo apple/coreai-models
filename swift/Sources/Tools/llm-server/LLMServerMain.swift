@@ -348,7 +348,10 @@ struct LLMServer: AsyncParsableCommand {
             config: config,
             visionConfig: bundle.visionConfig,
             batchServing: batchScheduler.map { (scheduler: $0, modelConfig: engineConfig) },
-            memoryGuard: memoryGuard
+            memoryGuard: memoryGuard,
+            // A tokenizer loaded from the Hub instead of the bundle keeps mapping `developer` to `system`.
+            templateKnowsDeveloperRole: bundle.tokenizerPath.flatMap(LanguageConfig.chatTemplateSource(in:))?
+                .contains("developer") ?? false
         )
         // Loaded and warmed, with the batch session allocated: where the process stands from here on.
         memoryGuard?.report(

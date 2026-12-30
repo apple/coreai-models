@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
+from coreai_models import hub
 from coreai_models.export import bundle as export_bundle
 
 _REPO = Path(__file__).resolve().parents[4]
@@ -57,13 +59,15 @@ def _tokenizer_folder(folder: Path) -> Path:
     return folder
 
 
-def test_write_tokenizer_reads_a_local_subfolder(tmp_path: Path):
+@pytest.mark.parametrize("parent", ["{home}", "~"])
+def test_write_tokenizer_reads_a_local_subfolder(tmp_path: Path, monkeypatch, parent: str):
     """A checkpoint directory whose tokenizer sits in a subfolder: the tokenizer is written."""
-    checkpoint = tmp_path / "checkpoint"
-    _tokenizer_folder(checkpoint / "tokenizer-compat")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _tokenizer_folder(tmp_path / "checkpoint" / "tokenizer-compat")
+    checkpoint = parent.format(home=tmp_path) + "/checkpoint"
     dest = tmp_path / "bundle" / "tokenizer"
 
-    export_bundle.write_tokenizer(dest, str(checkpoint), subfolder="tokenizer-compat")
+    export_bundle.write_tokenizer(dest, checkpoint, subfolder="tokenizer-compat")
 
     assert (dest / "tokenizer.json").is_file()
     assert (dest / "tokenizer_config.json").is_file()
@@ -79,8 +83,7 @@ def test_write_tokenizer_downloads_only_the_subfolder(tmp_path: Path, monkeypatc
             calls.append({"repo_id": repo_id, "allow_patterns": allow_patterns})
             return str(source.parent)
 
-    monkeypatch.setattr(export_bundle, "get_backend", lambda name: FakeBackend())
-    monkeypatch.setattr(export_bundle, "resolve_download_id", lambda hf_id, backend: hf_id)
+    monkeypatch.setattr(hub, "get_backend", lambda name: FakeBackend())
     dest = tmp_path / "bundle" / "tokenizer"
 
     export_bundle.write_tokenizer(dest, "org/model", subfolder="tokenizer-compat")

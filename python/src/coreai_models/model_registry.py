@@ -61,6 +61,9 @@ class ModelPreset:
     # hubs leave this as None. Only namespace-differing models need an entry
     # (currently just gpt-oss-20b).
     modelscope_id: str | None = None
+    # The preset's own export script, as a path from the repo root, when it does not go
+    # through `coreai.llm.export`, which then skips the preset and names the script.
+    export_script: str | None = None
 
 
 @dataclass(frozen=True)
@@ -622,6 +625,7 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         131072,
         compression_config="models/gemma4/4bit_palettized.yaml",
+        export_script="models/gemma4/export.py",
         notes=(
             "Exported via models/gemma4/export.py (standalone recipe -- doesn't fit "
             "coreai.llm.export's single-graph pipeline: a per-context blocked ladder "
@@ -638,6 +642,7 @@ LLM_PRESETS: list[ModelPreset] = [
         "native_quantized",
         "float16",
         131072,
+        export_script="models/gemma4/export.py",
         notes=(
             "Exported via models/gemma4/export.py (standalone recipe, as gemma4-e2b-it). "
             "The quantization-aware-trained checkpoint keeps its own quantized weights, so it "
@@ -655,11 +660,29 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         131072,
         compression_config="models/gemma4/4bit_palettized.yaml",
+        export_script="models/gemma4/export.py",
         notes=(
             "Exported via models/gemma4/export.py (standalone recipe -- doesn't fit "
             "coreai.llm.export's single-graph pipeline: a per-context blocked ladder "
             "of statically-shaped programs, externalized Per-Layer Embeddings, and "
             "precomputed dual-RoPE rows). Pass --include-vision for image input."
+        ),
+    ),
+    ModelPreset(
+        "gemma4-e4b-it-qat",
+        "google/gemma-4-E4B-it-qat-mobile-transformers",
+        "gemma4",
+        "llm",
+        "iOS",
+        "native_quantized",
+        "float16",
+        131072,
+        export_script="models/gemma4/export.py",
+        notes=(
+            "Exported via models/gemma4/export.py (standalone recipe, as gemma4-e4b-it). "
+            "The quantization-aware-trained checkpoint keeps its own quantized weights, so it "
+            "is not palettized: the export refuses --compression, --compression-config and "
+            "--include-vision for it."
         ),
     ),
     ModelPreset(
@@ -672,6 +695,7 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         32768,
         compression_config="models/qwen3_5/qwen3_5_2b_4bit_palettized.yaml",
+        export_script="models/qwen3_5/export.py",
         notes=(
             "Exported via models/qwen3_5/export.py (standalone recipe -- a per-bucket static "
             "ladder with DeltaNet state, not coreai.llm.export). This preset serves evaluation."
@@ -687,6 +711,7 @@ LLM_PRESETS: list[ModelPreset] = [
         "float16",
         32768,
         compression_config="models/qwen3_5/qwen3_5_4b_4bit_palettized.yaml",
+        export_script="models/qwen3_5/export.py",
         notes=(
             "Exported via models/qwen3_5/export.py (standalone recipe -- a per-bucket static "
             "ladder with DeltaNet state, not coreai.llm.export). This preset serves evaluation."
@@ -835,6 +860,25 @@ UTILITY_PRESETS: list[UtilityModel] = [
         "yolo",
         "detection",
         "models/yolo/export.py",
+    ),
+    UtilityModel(
+        "pp-doclayout-v3",
+        "PaddlePaddle/PP-DocLayoutV3_safetensors",
+        "pp-doclayout",
+        "detection",
+        "models/pp_doclayout_v3/export.py",
+        notes="Document layout regions and reading order for PaddleOCR-VL 1.6.",
+    ),
+    UtilityModel(
+        "pp-doclayout-v4",
+        "PaddlePaddle/PP-DocLayoutV4_safetensors",
+        "pp-doclayout",
+        "detection",
+        "models/pp_doclayout_v4/export.py",
+        notes=(
+            "Quadrilateral layout regions and reading order for PaddleOCR-VL 1.8. "
+            "Pins transformers 5.27.0 in its script; pass --cpu-only for CPU inference."
+        ),
     ),
     # --- Segmentation ---
     UtilityModel(

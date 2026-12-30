@@ -61,6 +61,17 @@ struct ToolCallDialectTests {
         #expect((out[0]["content"] as? String) == "hi")
     }
 
+    @Test("applyToolsToSystemMessage attaches to a developer message passed to the template as it is")
+    func toolsAttachToDeveloper() {
+        let messages: [[String: any Sendable]] = [
+            ["role": "developer", "content": "hi"],
+            ["role": "user", "content": "q"],
+        ]
+        let out = applyToolsToSystemMessage(messages, toolsJSON: "[TOOLS]")
+        #expect(out.count == 2)
+        #expect((out[0]["tools"] as? String) == "[TOOLS]")
+    }
+
     @Test("applyToolsToSystemMessage synthesizes a system message when none exists")
     func toolsSynthesizeSystem() {
         let messages: [[String: any Sendable]] = [["role": "user", "content": "q"]]
@@ -148,6 +159,22 @@ struct ToolCallDialectTests {
         let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
         #expect(call?.name == "configure")
         #expect(call?.args == #"{"big":"1.5e400","ratio":1.5}"#)
+    }
+
+    @Test("XML function params that are not JSON number literals stay strings")
+    func xmlFunctionParamNonJSONNumbersStayStrings() {
+        let input =
+            "<tool_call><function=lookup>"
+            + "<parameter=zip>02134</parameter>"
+            + "<parameter=offset>+5</parameter>"
+            + "<parameter=half>.5</parameter>"
+            + "<parameter=whole>5.</parameter>"
+            + "<parameter=count>-3</parameter>"
+            + "<parameter=ratio>0.25</parameter>"
+            + "</function></tool_call>"
+        let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .xmlFunction))
+        #expect(
+            call?.args == #"{"count":-3,"half":".5","offset":"+5","ratio":0.25,"whole":"5.","zip":"02134"}"#)
     }
 
     // JSON-first routing: a JSON call whose argument text contains `<function=` must parse as

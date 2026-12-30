@@ -57,6 +57,42 @@ uv run coreai.decision.export --help
 | `len256` | 256    | 64          | same, `L = 256`                                                                | same                   |
 | `len512` | 512    | 64          | same, `L = 512`                                                                | same                   |
 
+## Run in Swift
+
+`decision-runner` runs a bundle on a text and prints each task's label probabilities and
+selected labels as JSON:
+
+```sh
+swift run -c release decision-runner --bundle exports/gliner2.5-decide \
+  --text "My subscription renewed after the service was already down. Can I get that charge refunded?" \
+  --tasks '[{"name": "intent", "labels": ["order_status", "refund_request", "cancel_subscription", "other"]},
+            {"name": "topics", "labels": ["billing", "outage", "shipping"], "multi_label": true}]'
+```
+
+`--tasks` is a JSON array (`--tasks-file` reads it from a file, and `--text-file` the text); a task has a `name` and `labels`, and optionally
+`multi_label`, `threshold`, a `prompt` question and `descriptions` (label -> description).
+`--compute-unit` (`gpu` or `neural_engine`) overrides the bundle's compute unit, and `--repeats N`
+times the request.
+
+In an app, the `CoreAIDecisionModels` library runs the bundle:
+
+```swift
+import CoreAIDecisionModels
+
+let model = try await CoreAIDecisionModel(resourcesAt: bundleURL)
+let result = try await model.classify(text, tasks: [
+    try DecisionTask(name: "intent", labels: ["order_status", "refund_request", "other"]),
+    try DecisionTask(name: "topics", labels: ["billing", "outage"], multiLabel: true),
+])
+for task in result.tasks { print(task.task, task.selected, task.probabilities) }
+```
+
+`result.droppedWords` counts the trailing words left out of a text longer than 512 tokens.
+`DecisionModelTests` tests the encoder, the limits and the probabilities on synthetic inputs.
+With `COREAI_TEST_DECISION_BUNDLES=<dir>` (holding `gliner2.5-decide` and/or
+`gliner2.5-decide-ios`), it also checks the token rows and probabilities of the exported bundles
+against the 25 accuracy requests below.
+
 ## Using the bundle
 
 A host runs a request as follows (`decision` block of `metadata.json`):
@@ -68,7 +104,7 @@ A host runs a request as follows (`decision` block of `metadata.json`):
 - **Call:** pick the shortest function that holds the row, right-pad `input_ids` with `text.pad_token_id`, set `attention_mask` to 1 on real tokens, and pass the `[L]` positions in `label_positions` (padded with 0).
 - **Probabilities:** softmax across a single-label task's logits, sigmoid on each logit of a multi-label task. A multi-label task selects the labels at or above its threshold (default `0.5`), or its most probable label when none is.
 
-The tokenizer is the checkpoint's SentencePiece Unigram `tokenizer.json`. `swift-transformers` 1.4.0 has no `DebertaV2Tokenizer` entry, so a Swift host loads it through its Unigram class (for example by setting `tokenizer_class` to `XLMRobertaTokenizer` in a copy of `tokenizer_config.json`); writing the markers by id, as above, also covers that tokenizer's lack of ids for added tokens. Done this way, Swift reproduces the token ids of all 25 accuracy requests below.
+The tokenizer is the checkpoint's SentencePiece Unigram `tokenizer.json`. `swift-transformers` 1.4.0 has no `DebertaV2Tokenizer` entry, so `CoreAIDecisionModels` loads it through its Unigram class (registered as `XLMRobertaTokenizer`); writing the markers by id, as above, also covers that tokenizer's lack of ids for added tokens. Done this way, Swift reproduces the token ids of all 25 accuracy requests below.
 
 ## Accuracy
 
@@ -82,5 +118,7 @@ Parity with the `gliner2` package (2.2.0, PyTorch float32 on CPU) on 25 requests
 | Core AI float16 bundle, GPU                    | 6.2e-3          | 2.1e-3      | 36/36            | 36/36                |
 | PyTorch iOS definition, float16 (CPU)          | 2.2e-2          | 3.5e-3      | 36/36            | 36/36                |
 | Core AI iOS bundle, Neural Engine              | 3.0e-2          | 8.3e-3      | 36/36            | 36/36                |
+
+`CoreAIDecisionModels` in Swift, from the text and the tasks, gives the same token ids on all 25 requests, max |Δ p| 2.1e-3 with the float16 bundle on the GPU and 8.3e-3 with the iOS bundle on the Neural Engine, and 36/36 selections on both.
 
 [^1]: [Paper](https://arxiv.org/abs/2507.18546) · [GitHub](https://github.com/fastino-ai/GLiNER2) · [HuggingFace](https://huggingface.co/fastino/GLiNER2.5-Decide)

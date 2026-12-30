@@ -253,17 +253,27 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             ))
 
         if referenceDescriptor.inputNames.contains(DualRoPEInputHandler.cosInputName) {
-            guard let rope = configuration.overrides?.rope else {
-                throw InferenceRuntimeError.invalidState(
-                    "Graph declares '\(DualRoPEInputHandler.cosInputName)' but the bundle config "
-                        + "has no `overrides.rope` block to build the table from")
+            switch try Self.ropeTable(
+                rope: configuration.overrides?.rope, mrope: configuration.overrides?.mrope,
+                hasVisionModel: visionModel != nil)
+            {
+            case .dual(let rope):
+                CLILogger.log("Input handler: precomputed dual-RoPE rows")
+                handlers.append(
+                    try DualRoPEInputHandler(
+                        rope: rope,
+                        cosDescriptors: .collect(DualRoPEInputHandler.cosInputName, from: functionsByKey),
+                        sinDescriptors: .collect(DualRoPEInputHandler.sinInputName, from: functionsByKey)))
+            case .multimodal(let mrope):
+                CLILogger.log(
+                    "Input handler: precomputed M-RoPE rows (rotary dim \(mrope.rotaryDim), "
+                        + "section \(mrope.mropeSection), interleaved \(mrope.mropeInterleaved))")
+                handlers.append(
+                    try MRoPEInputHandler(
+                        mrope: mrope,
+                        cosDescriptors: .collect(MRoPEInputHandler.cosInputName, from: functionsByKey),
+                        sinDescriptors: .collect(MRoPEInputHandler.sinInputName, from: functionsByKey)))
             }
-            CLILogger.log("Input handler: precomputed dual-RoPE rows")
-            handlers.append(
-                try DualRoPEInputHandler(
-                    rope: rope,
-                    cosDescriptors: .collect(DualRoPEInputHandler.cosInputName, from: functionsByKey),
-                    sinDescriptors: .collect(DualRoPEInputHandler.sinInputName, from: functionsByKey)))
         }
 
         let slidingMask = BucketedInputDescriptors.collect(
@@ -1401,3 +1411,45 @@ extension StaticShapeEngine.GenerationSequence {
 
 // The speculative primitives above are what the decoder verifies with on this engine.
 extension StaticShapeEngine: SpeculativeEngine {}
+
+// MARK: - Precomputed RoPE rows
+
+extension StaticShapeEngine {
+    /// The table a graph that takes `rope_cos` / `rope_sin` reads.
+    enum RoPETable: Equatable {
+        /// Gemma's dual (sliding and global) RoPE rows, from `overrides.rope`.
+        case dual(RoPEConfig)
+        /// Qwen3.5's `--host-rope` multimodal RoPE rows, from `overrides.mrope`.
+        case multimodal(MRoPEConfig)
+    }
+
+    /// Which RoPE table a graph that takes `rope_cos` follows, from the bundle's overrides.
+    ///
+    /// - Throws: `InferenceRuntimeError.invalidState` when the config declares both blocks or
+    ///   neither, or M-RoPE together with a vision model: image tokens need (t, h, w) grid
+    ///   positions, which the multimodal prefill does not pass yet, and text positions for them
+    ///   would give wrong logits with no error.
+    static func ropeTable(rope: RoPEConfig?, mrope: MRoPEConfig?, hasVisionModel: Bool) throws -> RoPETable {
+        let input = DualRoPEInputHandler.cosInputName
+        switch (rope, mrope) {
+        case (let rope?, nil):
+            return .dual(rope)
+        case (nil, let mrope?):
+            guard !hasVisionModel else {
+                throw InferenceRuntimeError.invalidState(
+                    "The bundle declares `overrides.mrope` and a vision model, but the multimodal "
+                        + "prefill does not pass image grid positions yet; '\(input)' would rotate "
+                        + "image tokens with text positions")
+            }
+            return .multimodal(mrope)
+        case (_?, _?):
+            throw InferenceRuntimeError.invalidState(
+                "The bundle config declares both `overrides.rope` and `overrides.mrope`; "
+                    + "'\(input)' can only follow one")
+        case (nil, nil):
+            throw InferenceRuntimeError.invalidState(
+                "Graph declares '\(input)' but the bundle config has no `overrides.rope` or "
+                    + "`overrides.mrope` block to build the table from")
+        }
+    }
+}

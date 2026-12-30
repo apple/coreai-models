@@ -10,6 +10,7 @@ Provides:
 - ``immutable_slice_update`` custom op (export-specific, non-mutating variant)
 - Custom MLIR lowerings for slice update, composite ops, and dequantization
 - ``remove_functionalization`` pass for replacing auto-functionalized ops
+- ``place_state_reads_first`` rewrite that keeps a graph's state reads at its start
 - ``register_custom_torch_lowering`` to register all lowerings on a converter
 """
 
@@ -20,7 +21,8 @@ from typing import Annotated
 import numpy as np
 import torch
 from coreai._compiler.dialects import coreai, coreaix
-from coreai._compiler.ir import Location, OpResultList, Value
+from coreai._compiler.ir import Block, Location, Operation, OpResultList, Value
+from coreai.authoring import AIProgram
 from coreai.authoring.types import AllocationType, HardwareConstraints, TensorSpec
 from coreai_torch._utils import generate_composite_decl
 from torch import Tensor, fx
@@ -442,6 +444,70 @@ def remove_functionalization(program: torch.export.ExportedProgram) -> None:
 
     # Recompile the program
     program.graph_module.recompile()
+
+
+# ---------------------------------------------------------------------------
+# Program rewrite: state reads ahead of constrained-input copies
+# ---------------------------------------------------------------------------
+
+_COPY_DISCARDING_CONSTRAINTS = "coreaix.copy_discarding_constraints"
+_CONSTANT = "coreai.constant"
+_CREATE_TOKEN = "coreai.create_token"
+_READ_HANDLE = "coreai.read_handle"
+
+
+def _is_block_argument(value: Value) -> bool:
+    return isinstance(value.owner, Block)
+
+
+def place_state_reads_first(coreai_program: AIProgram, entrypoint: str) -> None:
+    """Move the copies of constrained tensor inputs after the graph's leading state reads.
+
+    ``AIProgram.set_hardware_constraints`` emits a ``copy_discarding_constraints`` for each
+    constrained tensor input (for an LLM transformer graph, the embedding table) ahead of
+    the graph body, so it precedes the ``create_token`` / ``read_handle`` ops of the state
+    inputs. The compiled Neural Engine region then takes that input before the states
+    (``stateInputIndices`` ``[1, 2]`` rather than ``[0, 1]``), and the Neural Engine
+    compiler in Xcode 27.0 then disables its NDX execution path for the function. This
+    moves those copies to just after the leading state reads, the order the graph had
+    before constraints were applied.
+
+    Call it right after ``set_hardware_constraints`` for ``entrypoint``, before
+    ``set_static_shape_config`` renames the graph. A graph with no state reads is left
+    unchanged. Only op order changes: every op keeps its operands, so results are the same.
+    """
+    graph = coreai_program._get_graph(entrypoint)  # noqa: SLF001
+    if graph is None:
+        msg = f"graph '{entrypoint}' not found in program"
+        raise ValueError(msg)
+    block = graph.regions[0].blocks[0]
+
+    # Scan the prologue: constants, copies of constrained inputs, and the state reads
+    # (token, handle reads, and the copies that strip the handles' constraints).
+    input_copies: list[Operation] = []
+    anchor: Operation | None = None
+    for op_view in block.operations:
+        op = op_view.operation
+        if op.name == _CONSTANT:
+            continue
+        if op.name == _COPY_DISCARDING_CONSTRAINTS:
+            source = op.operands[0]
+            if _is_block_argument(source):
+                input_copies.append(op)
+                continue
+            if source.owner.operation.name == _READ_HANDLE:
+                anchor = op
+                continue
+        if op.name in (_CREATE_TOKEN, _READ_HANDLE):
+            anchor = op
+            continue
+        break
+
+    if anchor is None:
+        return
+    for op in input_copies:
+        op.move_after(anchor)
+        anchor = op
 
 
 # ---------------------------------------------------------------------------

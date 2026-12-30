@@ -55,7 +55,7 @@ package final class ConstrainedSessionHandle: @unchecked Sendable {
     /// Tokenize a string for jump-forward injection. Uses the stored tokenizer
     /// without adding special tokens.
     func tokenizeForJumpForward(_ string: String) -> [Int32] {
-        tokenizer.encode(text: string).map(Int32.init)
+        tokenizer.encode(text: string, addSpecialTokens: false).map(Int32.init)
     }
 }
 

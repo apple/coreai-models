@@ -87,6 +87,22 @@ struct EngineFactoryVLMTests {
         #expect(config.chunkThreshold == 256)
     }
 
+    @Test("makeVLMConfig applies an image strategy override and otherwise keeps the metadata's")
+    func appliesImageStrategyOverride() throws {
+        let metadata = Self.vlmMetadata.replacingOccurrences(
+            of: #""image_size": 448,"#, with: #""image_size": 448, "image_strategy": "pad","#)
+        let bundle = try LanguageModelBundle(at: try Self.tempBundle(metadata))
+        let mainURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
+        func strategy(_ options: EngineOptions) throws -> ImageStrategy {
+            try EngineFactory.makeVLMConfig(bundle: bundle, languageModelURL: mainURL, options: options)
+                .visionConfig.imageStrategy
+        }
+
+        #expect(try strategy(EngineOptions()) == .pad)
+        #expect(try strategy(EngineOptions(imageStrategy: .centerCrop)) == .centerCrop)
+        #expect(try strategy(EngineOptions(imageStrategy: .stretch)) == .stretch)
+    }
+
     @Test("a VLM runs on its token-merge engine and rejects other variants")
     func validatesVLMVariant() throws {
         let cases: [(VisionTokenMerge, String, [String])] = [

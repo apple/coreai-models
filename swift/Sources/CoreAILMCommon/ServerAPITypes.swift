@@ -235,6 +235,9 @@ public enum JSONValue: Codable, Sendable {
 // MARK: - Chat Message
 
 public struct ChatMessage: Decodable, Sendable {
+    /// The roles a chat request may use; the server refuses any other.
+    public static let roles: Set<String> = ["system", "developer", "user", "assistant", "tool"]
+
     public let role: String
     public let content: MessageContent
     public let toolCalls: [ToolCall]?
@@ -245,6 +248,13 @@ public struct ChatMessage: Decodable, Sendable {
         case role, content, name
         case toolCalls = "tool_calls"
         case toolCallId = "tool_call_id"
+    }
+
+    /// The role a chat template sees, in lower case. `developer` renders as `system` unless
+    /// `templateKnowsDeveloper`, for a template that handles `developer` itself.
+    public func templateRole(templateKnowsDeveloper: Bool = false) -> String {
+        let role = role.lowercased()
+        return role == "developer" && !templateKnowsDeveloper ? "system" : role
     }
 
     public init(from decoder: Decoder) throws {
@@ -264,7 +274,7 @@ public struct ChatMessage: Decodable, Sendable {
     }
 }
 
-public enum MessageContent: Sendable {
+public enum MessageContent: Sendable, Equatable {
     case text(String)
     case parts([ContentPart])
 
@@ -272,9 +282,11 @@ public enum MessageContent: Sendable {
         switch self {
         case .text(let s): return s
         case .parts(let parts):
-            return parts.compactMap {
-                if case .text(let t) = $0 { return t }
-                return nil
+            return parts.compactMap { part -> String? in
+                switch part {
+                case .text(let t): return t
+                case .imageURL, .unsupported: return nil
+                }
             }.joined(separator: " ")
         }
     }
@@ -283,17 +295,20 @@ public enum MessageContent: Sendable {
         switch self {
         case .text: return []
         case .parts(let parts):
-            return parts.compactMap {
-                if case .imageURL(let url) = $0 { return url }
-                return nil
+            return parts.compactMap { part -> String? in
+                switch part {
+                case .imageURL(let url): return url
+                case .text, .unsupported: return nil
+                }
             }
         }
     }
 }
 
-public enum ContentPart: Decodable, Sendable {
+public enum ContentPart: Decodable, Sendable, Equatable {
     case text(String)
     case imageURL(String)
+    case unsupported(type: String)
 
     enum CodingKeys: String, CodingKey {
         case type, text
@@ -320,7 +335,7 @@ public enum ContentPart: Decodable, Sendable {
                 self = .imageURL(try imageContainer.decode(String.self, forKey: .url))
             }
         default:
-            self = .text("")
+            self = .unsupported(type: type)
         }
     }
 }

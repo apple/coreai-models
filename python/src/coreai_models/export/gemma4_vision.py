@@ -121,6 +121,7 @@ def _write_vision_asset(
     vision_path: Path,
     hf_model_id: str,
     overwrite: bool,
+    mode: coreai_torch.TorchConverter.Mode = coreai_torch.TorchConverter.Mode.RELEASE,
 ) -> None:
     """Trace one static program per canvas size and save them as one multi-function asset.
 
@@ -129,7 +130,7 @@ def _write_vision_asset(
     pair per context bucket. A single ``to_coreai()`` + ``save_asset()`` then produces one asset
     that shares the (already palettized) weight tensors across every function.
     """
-    converter = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
+    converter = coreai_torch.TorchConverter(mode=mode)
     register_custom_torch_lowering(converter)
     decomp_table = coreai_torch.get_decomp_table()
 
@@ -138,12 +139,6 @@ def _write_vision_asset(
             encoder.resize_to(size)
         pixel_values = torch.zeros(1, 3, size, size, dtype=target_dtype)
         attn_mask = torch.zeros(1, encoder.num_patches, 1, encoder.num_patches, dtype=target_dtype)
-        with torch.no_grad():
-            out = export_module(pixel_values, attn_mask)
-        logger.info(
-            f"Vision encoder size {size}: input [1,3,{size},{size}] -> "
-            f"output {tuple(out.shape)} {out.dtype} ({encoder.num_soft_tokens} soft tokens)"
-        )
 
         entrypoint = encoder_function_name(size)
         logger.info(f"Tracing {entrypoint}...")
@@ -155,6 +150,14 @@ def _write_vision_asset(
                 dynamic_shapes=None,
             ).run_decompositions(decomp_table)
         remove_functionalization(exported)
+        # The output shape comes from the trace, not an eager run: float16 matmuls on the CPU
+        # take a slow single-threaded path, minutes per size for a full-size encoder.
+        (out,) = next(n for n in exported.graph.nodes if n.op == "output").args[0]
+        out = out.meta["val"]
+        logger.info(
+            f"Vision encoder size {size}: input [1,3,{size},{size}] -> "
+            f"output {tuple(out.shape)} {out.dtype} ({encoder.num_soft_tokens} soft tokens)"
+        )
         converter.add_exported_program(
             exported,
             input_names=["pixel_values", "attn_mask"],
@@ -289,6 +292,7 @@ def _patch_metadata(
     boi_token_id: int | None,
     eoi_token_id: int | None,
     pad_token_id: int | None,
+    token_merge: str = TOKEN_MERGE,
 ) -> None:
     """Upgrade the text bundle's metadata.json to a VLM manifest."""
     meta_path = bundle_path / "metadata.json"
@@ -316,7 +320,7 @@ def _patch_metadata(
         "image_std": list(_IMAGE_STD),
         "rescale_factor": _RESCALE_FACTOR,
         "image_sizes": list(image_sizes),
-        "token_merge": TOKEN_MERGE,
+        "token_merge": token_merge,
     }
     if boi_token_id is not None:
         vision["boi_token_id"] = boi_token_id

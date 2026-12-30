@@ -96,6 +96,90 @@ struct VocabProbeTests {
     }
 }
 
+@Suite("Thinking format probe: Gemma channel markers")
+struct ThinkingFormatProbeTests {
+    private static let channel = ["<|channel>": 1, "<channel|>": 2]
+
+    /// Whether the probe found no markers and gave its `<think>` fallback.
+    private static func isFallback(_ format: ThinkTagParser.Format) -> Bool {
+        guard case .tagPair(let open, let close) = format else { return false }
+        return open == "<think>" && close == "</think>"
+    }
+
+    @Test("Gemma's channel markers give the channel format, with the open marker's thought label")
+    func channelMarkersDetected() {
+        let tok = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0].merging(Self.channel) { $1 })
+        guard case .tagPair(let open, let close) = detectThinkingFormat(using: tok) else {
+            Issue.record("Expected the channel tag pair")
+            return
+        }
+        #expect(open == "<|channel>thought")
+        #expect(close == "<channel|>")
+    }
+
+    @Test("Harmony's <|channel|> is a different token and gives the <think> fallback")
+    func harmonyChannelNotDetected() {
+        let tok = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0, "<|channel|>": 1])
+        #expect(Self.isFallback(detectThinkingFormat(using: tok)))
+    }
+
+    @Test("Both channel markers are needed; one alone gives the <think> fallback")
+    func oneChannelMarkerNotEnough() {
+        let open = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0, "<|channel>": 1])
+        let close = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0, "<channel|>": 1])
+        #expect(Self.isFallback(detectThinkingFormat(using: open)))
+        #expect(Self.isFallback(detectThinkingFormat(using: close)))
+    }
+
+    @Test("<think> still wins over the channel markers")
+    func thinkTagsWinOverChannel() {
+        let tok = UnkFallbackTokenizer(
+            tokens: ["<|endoftext|>": 0, "<think>": 3, "</think>": 4].merging(Self.channel) {
+                $1
+            })
+        guard case .tagPair(let open, _) = detectThinkingFormat(using: tok) else {
+            Issue.record("Expected a tag pair")
+            return
+        }
+        #expect(open == "<think>")
+    }
+
+    @Test("Agentic tokens still win over the channel markers")
+    func agenticWinsOverChannel() {
+        let tok = UnkFallbackTokenizer(
+            tokens: ["<|endoftext|>": 0, "<|eom|>": 3, "<|eot|>": 4, "<|message|>": 5].merging(Self.channel) { $1 })
+        guard case .agentic = detectThinkingFormat(using: tok) else {
+            Issue.record("Expected agentic format")
+            return
+        }
+    }
+
+    @Test("supportsReasoning is true for the channel fixture, and false with no markers")
+    func libraryCapability() {
+        let channel = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0].merging(Self.channel) { $1 })
+        #expect(CoreAILanguageModel.reasoningSupported(detectThinkingFormat(using: channel), tokenizer: channel))
+        let plain = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0])
+        #expect(!CoreAILanguageModel.reasoningSupported(detectThinkingFormat(using: plain), tokenizer: plain))
+    }
+
+    @Test("supportsReasoning follows the passed format's open marker, so <think> without </think> reasons")
+    func libraryCapabilityOpenMarkerOnly() {
+        let think = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0, "<think>": 1])
+        #expect(CoreAILanguageModel.reasoningSupported(detectThinkingFormat(using: think), tokenizer: think))
+        #expect(
+            !CoreAILanguageModel.reasoningSupported(
+                .tagPair(open: "<|reasoning_start|>", close: "<|reasoning_end|>"), tokenizer: think))
+    }
+
+    @Test("An unk-only tokenizer gets the <think> fallback, which does not count as reasoning")
+    func unkOnlyHasNoFormat() {
+        let tok = UnkFallbackTokenizer(tokens: ["<|endoftext|>": 0])
+        let format = detectThinkingFormat(using: tok)
+        #expect(Self.isFallback(format))
+        #expect(!CoreAILanguageModel.reasoningSupported(format, tokenizer: tok))
+    }
+}
+
 @Suite("agenticEndOfTurnTokenId")
 struct AgenticEndOfTurnTokenIdTests {
     @Test("agentic format with present eot returns its id")

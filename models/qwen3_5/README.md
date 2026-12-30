@@ -64,6 +64,10 @@ uv run models/qwen3_5/export.py --model Qwen/Qwen3.5-2B
 
 # iOS variant with a smaller context cap, to reduce export time and program size
 uv run models/qwen3_5/export.py --model Qwen/Qwen3.5-2B --max-context-length 8192
+
+# iOS variant that takes multimodal-RoPE rope_cos/rope_sin inputs, built by the runner,
+# instead of position_ids
+uv run models/qwen3_5/export.py --model Qwen/Qwen3.5-2B --host-rope
 ```
 
 ## Run a Core AI Language Model

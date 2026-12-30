@@ -139,6 +139,63 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         self.adaptiveDraftCount = adaptiveDraftCount
     }
 
+    /// Throws when speculative decoding cannot apply `config`, naming every option it would drop.
+    ///
+    /// The target takes its argmax or samples with the temperature alone, so a filter, a penalty or a
+    /// bias would change the output. Options without effect pass: a filter under greedy decoding, a
+    /// top-p of 1, a penalty that is off.
+    package static func validateSamplingStrategy(_ config: SamplingConfiguration) throws {
+        var unsupported: [String] = []
+        if !config.isGreedy {
+            if config.topK != nil { unsupported.append("topK") }
+            if let topP = config.topP, topP < 1 { unsupported.append("topP") }
+            if config.minP != nil { unsupported.append("minP") }
+        }
+        if config.needsRepetitionPenalty { unsupported.append("repetitionPenalty") }
+        if (config.frequencyPenalty ?? 0) != 0 { unsupported.append("frequencyPenalty") }
+        if (config.presencePenalty ?? 0) != 0 { unsupported.append("presencePenalty") }
+        if config.needsLogitBias { unsupported.append("logitBias") }
+        switch config.backend {
+        case .default, .reference: break
+        case .bnns: unsupported.append("the 'bnns' sampler backend")
+        }
+        guard unsupported.isEmpty else {
+            throw InferenceRuntimeError.requestRefused(
+                "Speculative decoding does not support \(unsupported.joined(separator: ", ")) "
+                    + "(it decodes greedily or samples with the temperature alone).")
+        }
+    }
+
+    /// Run speculative decoding as `sampling` asks: greedy at temperature 0, else sampling at its
+    /// temperature, seeded when it has a seed.
+    ///
+    /// Throws before anything is prefilled when `sampling` holds an option that would be dropped (see
+    /// ``validateSamplingStrategy(_:)``), or when `constraint` is given without greedy decoding.
+    package func generate(
+        promptTokens: [Int32],
+        maxNewTokens: Int,
+        stopTokenIds: Set<Int32>,
+        sampling: SamplingConfiguration,
+        constraint: GrammarConstraint? = nil,
+        onPrefillReady: (() async throws -> Void)? = nil,
+        onToken: (Int32) -> Void
+    ) async throws -> Stats {
+        try Self.validateSamplingStrategy(sampling)
+        if sampling.isGreedy {
+            return try await generateGreedy(
+                promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
+                constraint: constraint, onPrefillReady: onPrefillReady, onToken: onToken)
+        }
+        guard constraint == nil else {
+            throw InferenceRuntimeError.requestRefused(
+                "Speculative decoding under a grammar needs greedy decoding (temperature 0).")
+        }
+        return try await generateSampling(
+            promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
+            temperature: sampling.temperature, seed: sampling.seed, onPrefillReady: onPrefillReady,
+            onToken: onToken)
+    }
+
     /// Run greedy speculative decoding (lossless; token-for-token identical to the
     /// target alone). See the type overview.
     ///
@@ -147,7 +204,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     ///   target. A proposed token the grammar forbids cannot match the constrained argmax: it ends
     ///   acceptance early, which costs speed and never emits an invalid token. The caller passes a
     ///   session at its initial state, and the decoder leaves it at the end of the emitted stream.
-    package func generateGreedy(
+    func generateGreedy(
         promptTokens: [Int32],
         maxNewTokens: Int,
         stopTokenIds: Set<Int32>,
@@ -170,7 +227,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     ///
     /// - Note: temperature-only (no top-k/top-p); those would have to be applied
     ///   consistently to both `p` and `q` to preserve the guarantee.
-    package func generateSampling(
+    func generateSampling(
         promptTokens: [Int32],
         maxNewTokens: Int,
         stopTokenIds: Set<Int32>,
@@ -188,7 +245,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     /// Run speculative sampling with a generator made once for the run: a
     /// ``SeededRandomNumberGenerator`` when `seed` is set, so the same seed, prompt and models
     /// reproduce the same tokens, else the system generator.
-    package func generateSampling(
+    func generateSampling(
         promptTokens: [Int32],
         maxNewTokens: Int,
         stopTokenIds: Set<Int32>,
