@@ -627,7 +627,7 @@ func prepareStreaming(
     {
         throw ServerError.badRequest(
             "chat_template_kwargs left the prompt inside a reasoning block, which is incompatible with "
-                + "schema-constrained output; disable thinking in chat_template_kwargs")
+                + "response_format or a forced tool_choice.")
     }
     let input: Input = .tokens(promptTokens)
 
@@ -670,28 +670,18 @@ private func isDisablingReasoningEffort(_ value: JSONValue) -> Bool {
 
 /// Whether rendering `chatRequest` without `chat_template_kwargs` already opens a reasoning block.
 ///
-/// Used for schema-constrained replies so unrelated custom `chat_template_kwargs` are not blamed
-/// when the template itself opens reasoning by default. Avoids re-encoding images on multimodal inputs.
+/// Used for `response_format` and forced `tool_choice` replies (neither of which accepts image input)
+/// so unrelated custom `chat_template_kwargs` are not blamed when the template itself opens reasoning
+/// by default.
 private func promptOpensReasoningWithoutTemplateKwargs(
     _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState
 ) throws -> Bool {
-    func opens(_ images: ImagePartRendering) throws -> Bool? {
-        let tokens = try tokenizeMessages(
-            chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
-            chatTemplateKwargs: nil, tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection,
-            images: images, templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
-        if case .parts = images, tokens.isEmpty { return nil }
-        return ThinkTagParser.promptOpensReasoning(
-            tokens, tokenizer: state.tokenizer, format: state.thinkingFormat)
-    }
-    guard chatRequest.hasImageInput else {
-        return try opens(.omitted) ?? false
-    }
-    if let opensForParts = try opens(.parts(infos: [])) {
-        return opensForParts
-    }
-    let imageCount = chatRequest.messages.reduce(0) { $0 + $1.content.imageDataURLs.count }
-    return try opens(.text(Array(repeating: "", count: imageCount))) ?? false
+    let tokens = try tokenizeMessages(
+        chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
+        chatTemplateKwargs: nil, tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection,
+        images: .omitted, templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
+    return ThinkTagParser.promptOpensReasoning(
+        tokens, tokenizer: state.tokenizer, format: state.thinkingFormat)
 }
 
 /// Token stream and start time of a streaming decode. On the batched lane the request is already in

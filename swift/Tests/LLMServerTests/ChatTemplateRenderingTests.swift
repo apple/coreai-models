@@ -675,6 +675,8 @@ struct ChatTemplateRenderingTests {
         }
         #expect(error?.isBadRequest == true)
         #expect(error?.localizedDescription.contains("chat_template_kwargs") == true)
+        #expect(error?.localizedDescription.contains("response_format") == true)
+        #expect(error?.localizedDescription.contains("tool_choice") == true)
 
         let disabledBody = #"""
             {"messages":[{"role":"user","content":"Hi"}],
@@ -772,5 +774,69 @@ struct ChatTemplateRenderingTests {
         let prompt = state.tokenizer.decode(tokens: prepared.promptTokensInt32.map(Int.init))
         #expect(prompt == "[user]Hi|thinking=False|custom=ok|effort=none")
         #expect(!prepared.promptOpensReasoning)
+    }
+
+    @Test("Forced tool_choice rejects chat_template_kwargs that open reasoning with HTTP 400")
+    func forcedToolChoiceRejectsReasoningOpeningKwargs() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}\
+            |thinking={{ thinking }}|custom={{ custom }}\
+            {%- if thinking %}<think>\n{% endif -%}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: template, additionalSpecialTokens: ["<think>", "</think>"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let tool = #"""
+            {"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}
+            """#
+        let forcedChoices = [
+            #""required""#,
+            #"{"type":"function","function":{"name":"get_weather"}}"#,
+        ]
+        for choice in forcedChoices {
+            let rejectedBody = #"""
+                {"messages":[{"role":"user","content":"Weather?"}],
+                 "tools":[\#(tool)],
+                 "tool_choice":\#(choice),
+                 "chat_template_kwargs":{"thinking":true,"custom":"ok"}}
+                """#
+            let response = try await handleChatCompletionsFromBody(
+                body: ByteBuffer(string: rejectedBody), state: state)
+            #expect(response.status == .badRequest)
+            let rejectedRequest = try ChatCompletionRequest(json: Data(rejectedBody.utf8))
+            let error = await #expect(throws: ServerError.self) {
+                _ = try await prepareStreaming(chatRequest: rejectedRequest, state: state, streaming: false)
+            }
+            let thrown = try #require(error)
+            #expect(thrown.isBadRequest)
+            let detail = try errorDetail(thrown)
+            #expect(detail["type"] as? String == "invalid_request_error")
+            let message = try #require(detail["message"] as? String)
+            #expect(message.contains("chat_template_kwargs"))
+            #expect(message.contains("response_format"))
+            #expect(message.contains("tool_choice"))
+        }
+
+        let disabledBody = #"""
+            {"messages":[{"role":"user","content":"Weather?"}],
+             "tools":[\#(tool)],
+             "tool_choice":"required",
+             "chat_template_kwargs":{"thinking":false,"custom":"ok"}}
+            """#
+        let disabledRequest = try ChatCompletionRequest(json: Data(disabledBody.utf8))
+        let disabledPrepared = try await prepareStreaming(
+            chatRequest: disabledRequest, state: state, streaming: false)
+        let disabledPrompt = state.tokenizer.decode(tokens: disabledPrepared.promptTokensInt32.map(Int.init))
+        #expect(disabledPrompt == "[user]Weather?|thinking=False|custom=ok")
+        #expect(!disabledPrepared.promptOpensReasoning)
+        #expect(disabledPrepared.outputSchema != nil)
     }
 }
