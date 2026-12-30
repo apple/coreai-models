@@ -465,8 +465,10 @@ extension OnDeviceEngineTests {
                     samplingConfiguration: .greedy,
                     inferenceOptions: InferenceOptions(maxTokens: n)))
 
-            // Prefix reuse must have kicked in on the continue (at least the prompt). A hybrid
-            // model extends its cache without a reported hit, so it reports 0.
+            // A non-hybrid model must reuse at least the prompt on the continue. A hybrid model
+            // reports 0 whether it extends its cache or resets and replays, so the count cannot
+            // tell the two apart; prefixResetPlan's hybrid cases above pin that choice, and the
+            // token parity below is what this test checks.
             if session.hasNonTruncatableStates {
                 #expect(engine.lastPrefixHitCount == 0)
             } else {
