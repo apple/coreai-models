@@ -32,7 +32,6 @@ from .._tiny_muse_glimmer import (
     spec_unpack,
     swift_schedule,
     tiny_int4_config,
-    use_local_checkpoints,
 )
 
 
@@ -96,12 +95,12 @@ def test_buffers_accept_an_all_zero_scale_and_refuse_a_negative_one():
         fractional_q4_buffers(packed, -scale, offset, torch.float16)
 
 
-def test_loader_imports_the_codes_and_matches_the_dense_model(tmp_path, monkeypatch):
+def test_loader_imports_the_codes_and_matches_the_dense_model(tmp_path):
     """The float32 import against plain Linear weights holding the exact products, over a prompt
     of 2 * window + 1 tokens (the 32-key ring wraps twice) and three decode steps after it."""
     config = tiny_int4_config()
     tensors = save_tiny_int4_checkpoint(tmp_path, config)
-    model = load_int4_model(tmp_path, monkeypatch, torch.float32)
+    model = load_int4_model(tmp_path, torch.float32)
     imported = [
         m for m in model.modules() if isinstance(m, (FractionalQ4Linear, FractionalQ4Embedding))
     ]
@@ -122,12 +121,11 @@ def test_loader_imports_the_codes_and_matches_the_dense_model(tmp_path, monkeypa
     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
 
 
-def test_loader_maps_its_weights_from_mmap_path(tmp_path, monkeypatch):
+def test_loader_maps_its_weights_from_mmap_path(tmp_path):
     """With an mmap_path every loaded tensor is a view of a file the loader wrote there (an
     external, non-resizable storage), equal to the tensor a load without it gives."""
     config = tiny_int4_config()
     save_tiny_int4_checkpoint(tmp_path / "ckpt", config)
-    use_local_checkpoints(monkeypatch)
     kwargs = {"target_dtype": torch.float32, "checkpoint_quantization": "fractional_q4"}
     in_ram = MuseGlimmerForCausalLM.from_hf_memory_efficient(str(tmp_path / "ckpt"), **kwargs)
     mapped = MuseGlimmerForCausalLM.from_hf_memory_efficient(

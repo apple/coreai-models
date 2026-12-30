@@ -59,9 +59,13 @@ def test_int4_preset_imports_the_checkpoint_unchanged(monkeypatch):
     assert resolved.max_context_length == 131072
 
 
-@pytest.mark.parametrize("hf_model_id", [None, "/mirrors/Muse-Glimmer-30B-copy"])
+@pytest.mark.parametrize("local_copy", [False, True], ids=["hub-id", "local-copy"])
 @pytest.mark.parametrize("release", ["1.0", "1.5"])
-def test_drafter_follows_the_checkpoint_config(monkeypatch, release, hf_model_id):
+def test_drafter_follows_the_checkpoint_config(monkeypatch, tmp_path, release, local_copy):
+    hf_model_id = None
+    if local_copy:  # a local copy under another name, read in place
+        hf_model_id = str(tmp_path / "Muse-Glimmer-30B-copy")
+        (tmp_path / "Muse-Glimmer-30B-copy").mkdir()
     if release == "1.5":
         with pytest.raises(ValueError, match="does not apply to a Muse Glimmer 1.5 checkpoint"):
             _resolve(monkeypatch, release, hf_model_id=hf_model_id, with_drafter=True)

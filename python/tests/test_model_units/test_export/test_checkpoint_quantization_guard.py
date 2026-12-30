@@ -25,7 +25,6 @@ from coreai_models.vlm.export import load_model_from_safetensors
 from ..test_models._tiny_muse_glimmer import (
     save_tiny_int4_checkpoint,
     tiny_int4_config,
-    use_local_checkpoints,
 )
 
 _INT4 = {"quant_method": "fractional_q4", "format": "packed", "bits": 4, "group_size": 256}
@@ -97,9 +96,8 @@ def test_native_quantized_resolves_and_hands_the_import_to_the_loader(monkeypatc
     ],
     ids=["text", "vl-safetensors"],
 )
-def test_loaders_refuse_a_packed_checkpoint(tmp_path, monkeypatch, load, match):
+def test_loaders_refuse_a_packed_checkpoint(tmp_path, load, match):
     save_tiny_int4_checkpoint(tmp_path, tiny_int4_config())
-    use_local_checkpoints(monkeypatch)
     with pytest.raises(ValueError, match=match):
         load(str(tmp_path))
 

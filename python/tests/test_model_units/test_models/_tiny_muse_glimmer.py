@@ -31,7 +31,6 @@ from coreai_models._constants import (
     SLIDING_VALUE_CACHE_NAME,
     VALUE_CACHE_NAME,
 )
-from coreai_models.models.macos import muse_glimmer
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLM
 from coreai_models.primitives.macos.fractional_q4 import unpack_fractional_q4
 from tests._runner_infra.testing_utils import uses_os_coreai
@@ -288,21 +287,8 @@ def save_tiny_int4_checkpoint(
     return tensors
 
 
-class _LocalBackend:
-    def snapshot(self, model_id: str, *, allow_patterns=None) -> str:
-        return model_id
-
-
-def use_local_checkpoints(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make the Muse Glimmer text loaders read a local directory instead of downloading."""
-    monkeypatch.setattr(muse_glimmer, "get_backend", lambda _name: _LocalBackend())
-
-
-def load_int4_model(
-    path: Path, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
-) -> MuseGlimmerForCausalLM:
+def load_int4_model(path: Path, dtype: torch.dtype) -> MuseGlimmerForCausalLM:
     """The model the ``native_quantized`` export loads from the checkpoint at ``path``."""
-    use_local_checkpoints(monkeypatch)
     return MuseGlimmerForCausalLM.from_hf_memory_efficient(
         str(path), target_dtype=dtype, checkpoint_quantization="fractional_q4"
     ).eval()
@@ -348,12 +334,12 @@ def dense_reference_model(
     return model
 
 
-def xfail_on_os_coreai() -> None:
-    """End the calling test as an expected failure on the macOS Core AI framework, before it loads a
-    graph: there, compiling a float16 state update with a dynamic row count for the Neural Engine
-    can crash or hang the process (#719). The bundled runtime still runs the test."""
+def skip_on_os_coreai() -> None:
+    """Skip the calling test on the macOS Core AI framework, before it loads a graph: on some
+    machines, compiling a float16 state update with a dynamic row count for the Neural Engine
+    crashes or hangs the process there (#719). The bundled runtime still runs the test."""
     if uses_os_coreai():
-        pytest.xfail("the macOS Core AI framework can crash compiling this graph (#719)")
+        pytest.skip("the macOS Core AI framework can crash compiling this graph (#719)")
 
 
 def assert_within_float16_drift(got, want32, want16) -> None:  # type: ignore[no-untyped-def]
