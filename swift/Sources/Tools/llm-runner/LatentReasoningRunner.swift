@@ -134,6 +134,10 @@ extension LLMRunner {
             return
                 "--seed applies to speculative decoding (--draft-model, --prompt-lookup or --speculative) and latent reasoning"
         }
+        if topK == 0 {
+            // validate() lets 0 through for latent-reasoning bundles, where it means "no top-k".
+            return "--top-k must be > 0 (0 means no top-k only on latent-reasoning bundles)"
+        }
         return nil
     }
 

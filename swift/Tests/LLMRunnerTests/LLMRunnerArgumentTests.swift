@@ -168,9 +168,6 @@ struct LLMRunnerArgumentTests {
             (["--prompt", "q", "--stop-tokens", "x"], "--stop-tokens"),
             (["--prompt", "q", "--inference-engine-variant", "static-shape"], "--inference-engine-variant"),
             (["--prompt", "q", "--inference-engine-variant", "default"], "--inference-engine-variant"),
-            (["--prompt", "q", "--temperature=-1"], "--temperature must be >= 0"),
-            (["--prompt", "q", "--top-k=-1"], "--top-k must be >= 0"),
-            (["--prompt", "q", "--top-p", "1.5"], "--top-p must be in (0, 1]"),
             (["--prompt", "q", "--warmup", "off"], "--warmup"),
             (["--prompt", "q", "--measure-peak-memory"], "memory measurement"),
             (["--prompt", "q", "--prefill-graph", "off"], "--prefill-graph off"),
@@ -394,5 +391,32 @@ struct LLMRunnerArgumentTests {
         let draft = runner.speculativeDecodingProblem(target: plain, draft: ngram)
         #expect(draft?.contains("draft ngram") == true)
         #expect(draft?.contains("ngram_hash") == true)
+    }
+
+    @Test("sampling flags a SamplingConfiguration would trap on are refused at parse time, naming the flag")
+    func refusesOutOfRangeSamplingFlags() throws {
+        let cases: [(flags: [String], flag: String)] = [
+            (["--temperature=-1"], "--temperature"),
+            (["--top-k=-1"], "--top-k"),
+            (["--top-p", "1.5"], "--top-p"),
+            (["--min-p", "0"], "--min-p"),
+            (["--repetition-penalty", "1.2", "--repetition-penalty-window", "0"], "--repetition-penalty-window"),
+        ]
+        for (flags, flag) in cases {
+            do {
+                _ = try LLMRunner.parse(["--model", "bundle", "--prompt", "q"] + flags)
+                Issue.record("\(flags) should be refused")
+            } catch {
+                #expect("\(error)".contains(flag), "\(flags) should name \(flag), got \(error)")
+            }
+        }
+        #expect(throws: Never.self) {
+            try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--temperature", "0", "--top-p", "1"])
+        }
+
+        // 0 means "no top-k" on a latent-reasoning bundle, so it parses and only a plain bundle refuses it.
+        let noTopK = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--top-k", "0"])
+        #expect(noTopK.latentReasoningRunProblem(speculating: false) == nil)
+        #expect(noTopK.plainDecodingProblem(speculating: false)?.contains("--top-k must be > 0") == true)
     }
 }

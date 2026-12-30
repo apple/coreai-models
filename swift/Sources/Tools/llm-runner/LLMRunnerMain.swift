@@ -567,6 +567,22 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if repetitionPenaltyWindow != nil && repetitionPenalty == nil {
             throw ValidationError("--repetition-penalty-window requires --repetition-penalty")
         }
+        // Refuse the values parseSamplingStrategy() passes to SamplingConfiguration, which traps on
+        // them. It passes no seed: only speculative runs do, and they refuse --sampler. `--top-k 0`
+        // means "no top-k" on a latent-reasoning bundle, so plainDecodingProblem() refuses it once
+        // the bundle is read.
+        let greedy = samplingStrategy.lowercased() == "greedy"
+        if let error = SamplingConfiguration.parameterError(
+            greedy ? 0 : temperature,
+            greedy || topK == 0 ? nil : topK,
+            greedy ? nil : topP,
+            greedy ? nil : minP,
+            repetitionPenalty,
+            repetitionPenaltyWindow,
+            backend: sampler)
+        {
+            throw ValidationError(error.message(naming: error.parameter.commandLineFlag))
+        }
         if ignoreEos {
             // --ignore-eos only reaches plain text generation; every other path keeps its stops.
             let conflicting = [
@@ -2166,6 +2182,24 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             CLILogger.log(
                 "Warmup completed in \(String(format: "%.1f", warmupStats.totalSeconds * 1000))ms",
                 component: "Main")
+        }
+    }
+}
+
+extension SamplingParameterError.Parameter {
+    /// The `llm-runner` flag that sets this parameter. The frequency and presence penalties have
+    /// no flag here, and `validate()` never passes them, so their names are never shown.
+    fileprivate var commandLineFlag: String {
+        switch self {
+        case .temperature: "--temperature"
+        case .topK: "--top-k"
+        case .topP: "--top-p"
+        case .minP: "--min-p"
+        case .repetitionPenalty: "--repetition-penalty"
+        case .repetitionPenaltyWindow: "--repetition-penalty-window"
+        case .frequencyPenalty: "--frequency-penalty"
+        case .presencePenalty: "--presence-penalty"
+        case .backend: "--sampler"
         }
     }
 }

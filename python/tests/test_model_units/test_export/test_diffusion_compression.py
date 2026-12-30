@@ -702,3 +702,12 @@ def test_embedding_subclass_matches_the_base_class_default(name: str, scale_shap
     scale = subclass.embed_tokens.parametrizations["weight"][0].scale
     assert tuple(scale.shape) == scale_shape
     assert torch.equal(scale, base.embed_tokens.parametrizations["weight"][0].scale)
+
+
+def test_compression_help_names_every_diffusion_preset() -> None:
+    """The help lists the presets `--compression` accepts, not the LLM ones."""
+    from coreai_models.diffusion.export import build_parser
+
+    (action,) = (a for a in build_parser()._actions if "--compression" in a.option_strings)
+    assert all(name in action.help for name in PRESETS)
+    assert "coreai.llm.export" not in action.help
