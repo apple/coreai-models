@@ -341,7 +341,12 @@ class TestLoadEmbedWeight:
 
 class TestWriteFastVLMTokenizer:
     @staticmethod
-    def _save_source(path, added_tokens: tuple[str, ...] = ()) -> int:
+    def _save_source(
+        path,
+        added_tokens: tuple[str, ...] = (),
+        # `call` is a name Swift's Jinja parser reserves, so the writer must rename it.
+        chat_template: str = "{% for call in x %}{{ call }}{% endfor %}",
+    ) -> int:
         """Save a tiny byte-level BPE tokenizer and return its vocabulary size."""
         vocab = {token: i for i, token in enumerate(["<|endoftext|>", "x", "y", "\u0120"])}
         bpe = Tokenizer(models.BPE(vocab=vocab, merges=[]))
@@ -352,8 +357,7 @@ class TestWriteFastVLMTokenizer:
         )
         if added_tokens:
             tokenizer.add_special_tokens({"additional_special_tokens": list(added_tokens)})
-        # `call` is a name Swift's Jinja parser reserves, so the writer must rename it.
-        tokenizer.chat_template = "{% for call in x %}{{ call }}{% endfor %}"
+        tokenizer.chat_template = chat_template
         tokenizer.save_pretrained(path)
         return len(tokenizer)
 
@@ -361,9 +365,8 @@ class TestWriteFastVLMTokenizer:
         new_id = self._save_source(tmp_path / "source")
         dest = tmp_path / "bundle" / "tokenizer"
 
-        image_token_id = _write_fastvlm_tokenizer(dest, str(tmp_path / "source"), new_id)
+        _write_fastvlm_tokenizer(dest, str(tmp_path / "source"), new_id)
 
-        assert image_token_id == new_id
         saved = json.loads((dest / "tokenizer.json").read_text())
         (added,) = [token for token in saved["added_tokens"] if token["content"] == "<image>"]
         assert added["id"] == new_id
@@ -383,25 +386,40 @@ class TestWriteFastVLMTokenizer:
         template = AutoTokenizer.from_pretrained(dest).chat_template
         assert template == "{% for call_ in x %}{{ call_ }}{% endfor %}"
 
-    def test_unexpected_id_warns_and_returns_the_assigned_one(self, tmp_path, caplog):
-        new_id = self._save_source(tmp_path / "source")
-        with caplog.at_level("WARNING"):
-            image_token_id = _write_fastvlm_tokenizer(
-                tmp_path / "bundle", str(tmp_path / "source"), 151646
-            )
-        assert image_token_id == new_id
-        assert f"ID {new_id}, but VLMSpec.image_token_id is 151646" in caplog.text
+    @pytest.mark.parametrize(
+        "template",
+        [
+            # As in the 7B: Qwen2.5's prompt where there are tools and where there are none.
+            "{%- if tools %}{{- 'You are Qwen, created by Alibaba Cloud. You are a helpful "
+            "assistant.' }}{{- tools }}{%- else %}{{- '<|im_start|>system\\nYou are Qwen, created "
+            "by Alibaba Cloud. You are a helpful assistant.<|im_end|>\\n' }}{%- endif %}",
+            # As in the 0.5B and 1.5B: already the reference prompt.
+            "{%- if tools %}{{- 'You are a helpful assistant.' }}{{- tools }}{%- else %}"
+            "{{- '<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n' }}{%- endif %}",
+        ],
+        ids=["qwen2.5", "reference"],
+    )
+    def test_default_system_prompt_is_the_reference_one(self, tmp_path, template):
+        new_id = self._save_source(tmp_path / "source", chat_template=template)
+        _write_fastvlm_tokenizer(tmp_path / "bundle", str(tmp_path / "source"), new_id)
+        # The prompt changes in both branches, and nothing else does.
+        assert AutoTokenizer.from_pretrained(tmp_path / "bundle").chat_template == (
+            "{%- if tools %}{{- 'You are a helpful assistant.' }}{{- tools }}{%- else %}"
+            "{{- '<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n' }}{%- endif %}"
+        )
 
-    def test_existing_image_token_keeps_its_id(self, tmp_path, caplog):
+    def test_unexpected_id_raises_and_saves_nothing(self, tmp_path):
+        new_id = self._save_source(tmp_path / "source")
+        with pytest.raises(ValueError, match=f"ID {new_id}, but VLMSpec.image_token_id is 151646"):
+            _write_fastvlm_tokenizer(tmp_path / "bundle", str(tmp_path / "source"), 151646)
+        assert not (tmp_path / "bundle").exists()
+
+    def test_existing_image_token_keeps_its_id(self, tmp_path):
         size = self._save_source(tmp_path / "source", added_tokens=("<image>", "<|later|>"))
-        existing_id = size - 2
-        with caplog.at_level("WARNING"):
-            image_token_id = _write_fastvlm_tokenizer(
-                tmp_path / "bundle", str(tmp_path / "source"), existing_id
-            )
-        assert image_token_id == existing_id
-        assert "VLMSpec.image_token_id" not in caplog.text
-        assert len(AutoTokenizer.from_pretrained(tmp_path / "bundle")) == size
+        _write_fastvlm_tokenizer(tmp_path / "bundle", str(tmp_path / "source"), size - 2)
+        reloaded = AutoTokenizer.from_pretrained(tmp_path / "bundle")
+        assert reloaded.convert_tokens_to_ids("<image>") == size - 2
+        assert len(reloaded) == size
 
 
 class TestFastVLMSpecs:

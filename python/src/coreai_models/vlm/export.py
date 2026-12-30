@@ -379,29 +379,38 @@ def _load_embed_weight(model_dir: str) -> torch.Tensor:
 
 _FASTVLM_IMAGE_TOKEN = "<image>"
 
+# The 7B's chat template falls back to Qwen2.5's system prompt. ml-fastvlm's ``conv_qwen_2`` and
+# the 0.5B and 1.5B templates use the shorter one.
+_QWEN2_5_SYSTEM_PROMPT = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+_FASTVLM_SYSTEM_PROMPT = "You are a helpful assistant."
 
-def _write_fastvlm_tokenizer(dest: Path, model_dir: str, expected_image_token_id: int) -> int:
-    """Save FastVLM's tokenizer with ``<image>`` registered and return that token's ID.
+
+def _write_fastvlm_tokenizer(dest: Path, model_dir: str, image_token_id: int) -> None:
+    """Save FastVLM's tokenizer with ``<image>`` registered as ``image_token_id``.
 
     FastVLM's HF tokenizer does not register ``<image>`` as a special token. Without it the
     runner never finds the image injection point and the model gets no image context. The
-    assigned ID depends on the base vocabulary (151646 for 0.5B/1.5B, 151665 for 7B), so it
-    is read back rather than trusted from the spec. Loads ``Qwen2TokenizerFast`` directly to
-    avoid ``trust_remote_code``; otherwise mirrors ``write_tokenizer``.
+    assigned ID depends on the base vocabulary (151646 for 0.5B/1.5B, 151665 for 7B); an ID
+    other than the spec's raises, because ``metadata.json`` gives the runner the spec's. The
+    chat template's default system prompt is set to the reference one. Loads
+    ``Qwen2TokenizerFast`` directly to avoid ``trust_remote_code``; otherwise mirrors
+    ``write_tokenizer``.
     """
     logging.info(f"Saving FastVLM tokenizer from {model_dir}...")
     tokenizer = Qwen2TokenizerFast.from_pretrained(model_dir)
     if _FASTVLM_IMAGE_TOKEN not in tokenizer.get_vocab():
         tokenizer.add_special_tokens({"additional_special_tokens": [_FASTVLM_IMAGE_TOKEN]})
-    image_token_id = tokenizer.convert_tokens_to_ids(_FASTVLM_IMAGE_TOKEN)
-    if image_token_id != expected_image_token_id:
-        logging.warning(
-            f"FastVLM tokenizer assigned {_FASTVLM_IMAGE_TOKEN!r} ID {image_token_id}, "
-            f"but VLMSpec.image_token_id is {expected_image_token_id}; using {image_token_id}."
+    assigned_id = tokenizer.convert_tokens_to_ids(_FASTVLM_IMAGE_TOKEN)
+    if assigned_id != image_token_id:
+        raise ValueError(
+            f"FastVLM tokenizer assigned {_FASTVLM_IMAGE_TOKEN!r} ID {assigned_id}, "
+            f"but VLMSpec.image_token_id is {image_token_id}"
         )
+    tokenizer.chat_template = tokenizer.chat_template.replace(
+        _QWEN2_5_SYSTEM_PROMPT, _FASTVLM_SYSTEM_PROMPT
+    )
     make_chat_template_swift_safe(tokenizer)
     tokenizer.save_pretrained(str(dest))
-    return image_token_id
 
 
 async def export_embed_model(
@@ -595,12 +604,9 @@ async def export_text_bundle(
 
     # ---- 7. Tokenizer ----
     if spec.short_name.startswith("fastvlm-"):
-        effective_image_token_id = _write_fastvlm_tokenizer(
-            bundle_path / "tokenizer", str(model_dir), spec.image_token_id
-        )
+        _write_fastvlm_tokenizer(bundle_path / "tokenizer", str(model_dir), spec.image_token_id)
     else:
         write_tokenizer(bundle_path / "tokenizer", str(model_dir))
-        effective_image_token_id = spec.image_token_id
 
     # ---- 8. metadata.json ----
     # Asset roles match Swift ModelBundle.ComponentKey: `main` (decoder),
@@ -625,7 +631,7 @@ async def export_text_bundle(
             "image_size": spec.image_size,
             "patch_size": spec.patch_size,
             "image_token_count": spec.num_visual_tokens,
-            "image_token_id": effective_image_token_id,
+            "image_token_id": spec.image_token_id,
             "image_mean": list(spec.image_mean),
             "image_std": list(spec.image_std),
             "rescale_factor": spec.rescale_factor,
