@@ -395,7 +395,7 @@ _METADATA: dict[str, AIModelMetadataFields] = {
     # ---- VLMs ----
     "apple/FastVLM-0.5B": AIModelMetadataFields(
         author="Apple",
-        license="apple-amlr",
+        license="Apple Machine Learning Research Model License Agreement",
         model_description=(
             "FastVLM 0.5B is a 0.5B-parameter vision-language model from Apple "
             "using a FastViTHD image encoder optimized for efficient on-device "
@@ -405,7 +405,7 @@ _METADATA: dict[str, AIModelMetadataFields] = {
     ),
     "apple/FastVLM-1.5B": AIModelMetadataFields(
         author="Apple",
-        license="apple-amlr",
+        license="Apple Machine Learning Research Model License Agreement",
         model_description=(
             "FastVLM 1.5B is a 1.5B-parameter vision-language model from Apple "
             "using a FastViTHD image encoder optimized for efficient on-device "
@@ -415,7 +415,7 @@ _METADATA: dict[str, AIModelMetadataFields] = {
     ),
     "apple/FastVLM-7B": AIModelMetadataFields(
         author="Apple",
-        license="apple-amlr",
+        license="Apple Machine Learning Research Model License Agreement",
         model_description=(
             "FastVLM 7B is a 7B-parameter vision-language model from Apple "
             "using a FastViTHD image encoder optimized for efficient on-device "

@@ -16,6 +16,14 @@ Export recipes for vision-language models, exposed through the
 | `fastvlm-1.5b` | `apple/FastVLM-1.5B` | FastViTHD (hybrid convolution and attention) vision encoder, f16 text decoder, 1024×1024 pad |
 | `fastvlm-7b`   | `apple/FastVLM-7B`   | FastViTHD (hybrid convolution and attention) vision encoder, f16 text decoder, 1024×1024 pad |
 
+**FastVLM license:** the export recipe in this repository is licensed under the
+[BSD-3-Clause license](../../LICENSE). The FastVLM model weights are subject to the Apple Machine
+Learning Research Model License Agreement (Apple AMLR), which limits their use to non-commercial
+research. Review it on the model's Hugging Face page
+([0.5B](https://huggingface.co/apple/FastVLM-0.5B),
+[1.5B](https://huggingface.co/apple/FastVLM-1.5B),
+[7B](https://huggingface.co/apple/FastVLM-7B)) before exporting.
+
 ## Exporting
 
 ```bash
