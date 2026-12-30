@@ -5,7 +5,7 @@
 
 import CoreAILMCommon
 import Foundation
-import Hummingbird
+import NIOCore
 import TestUtilities
 import Testing
 import Tokenizers
@@ -47,6 +47,14 @@ struct CompletionTokenIdTests {
     func outOfRangeTokenIdIsBadRequestOverHTTP(prompt: String) async throws {
         let body = ByteBuffer(string: #"{"model": "m", "prompt": \#(prompt), "echo": true}"#)
         let response = try await handleCompletionsFromBody(body: body, state: try await makeState())
-        #expect(response.status == .badRequest)
+        #expect(response.status.code == 400)
+    }
+
+    @Test("An in-range token ID is accepted: the last ID in the vocabulary is a 200")
+    func lastInRangeTokenIdIsAccepted() async throws {
+        // One token, so nothing is scored and the engine is never called.
+        let body = ByteBuffer(string: #"{"model": "m", "prompt": [299], "echo": true}"#)
+        let response = try await handleCompletionsFromBody(body: body, state: try await makeState())
+        #expect(response.status.code == 200)
     }
 }
