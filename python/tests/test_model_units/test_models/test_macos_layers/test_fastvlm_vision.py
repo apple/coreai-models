@@ -5,11 +5,14 @@
 
 """Tests for FastVLM's vision tower and projector.
 
-They use a narrow, one-block-per-stage ``fastvit_mci3`` with random weights: no downloads.
+They use a narrow, one-block-per-stage ``fastvit_mci3`` with random weights, and a checked-in list
+of the real checkpoints' key names and shapes: no downloads.
 """
 
 import copy
+import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +35,7 @@ from coreai_models.models.macos.fastvlm_vision import (
 
 _HIDDEN = 48
 _MM_HIDDEN = 256  # twice the last stage's width
+_CHECKPOINT_KEYS = Path(__file__).parents[1] / "data" / "fastvlm_vision_keys.json"
 _create_model = timm.create_model  # the real one, for the test that replaces it
 
 
@@ -183,6 +187,24 @@ class TestProjector:
 
 
 class TestLoading:
+    def test_checkpoint_keys_map_exactly_onto_timm(self):
+        """The real checkpoints' names and shapes against the full-size ``fastvit_mci3``, on the
+        meta device: nothing missing, extra, misshapen or mapped twice."""
+        with torch.device("meta"):
+            tower = _create_model(
+                "fastvit_mci3", pretrained=False, inference_mode=True, num_classes=0
+            )
+            shapes = json.loads(_CHECKPOINT_KEYS.read_text())["shapes"]
+            checkpoint = {key: torch.empty(shape) for key, shape in shapes.items()}
+
+        remapped = _remap_vision_keys(checkpoint, tower)
+
+        assert {key: tuple(t.shape) for key, t in remapped.items()} == {
+            key: tuple(t.shape) for key, t in tower.state_dict().items()
+        }
+        # Only the CLIP head is dropped, so no two checkpoint keys share a timm key.
+        assert len(remapped) == len(checkpoint) - 1
+
     def test_remapped_checkpoint_loads_strictly(self):
         source = _randomize(_tiny_tower())
         checkpoint = _tower_checkpoint(source)
