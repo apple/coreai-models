@@ -81,3 +81,55 @@ def test_smollm3_mixed_compression_yaml_loads_untie_word_embeddings() -> None:
     assert isinstance(config_obj, dict)
     assert config_obj.get("untie_word_embeddings") is True
     assert "lm_head" in config_obj["module_name_configs"]
+
+
+@pytest.mark.parametrize("preset_name", ["4bit", "4bit_weights_8bit_kv_cache"])
+def test_4bit_presets_leave_the_shared_expert_gate_unquantized(preset_name: str) -> None:
+    """The gate stays bfloat16 under the INT4 presets; an attention projection is still INT4.
+
+    The export hands the preset's torch config to coreai-opt, which resolves each module's config
+    by name first. A tiny Qwen3.5 MoE (full attention in layer 1, so that projection exists) goes
+    through the same resolution.
+    """
+    pytest.importorskip("coreai_opt")
+    import torch
+    from coreai_opt.quantization import QuantizerConfig
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+
+    from coreai_models.export.presets import get_preset
+    from coreai_models.models.macos.qwen3_5 import Qwen3_5ForCausalLM
+
+    hf_config = Qwen3_5MoeTextConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=2,
+        vocab_size=100,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+    )
+    hf_config.layer_types = ["linear_attention", "full_attention"]
+    model = Qwen3_5ForCausalLM(hf_config).eval()
+    modules = dict(model.named_modules())
+
+    # The export pops this flag before it builds the coreai-opt config; name resolution ignores it.
+    torch_config = dict(get_preset(preset_name)["torch_quantization_config"])
+    torch_config.pop("calibrate_activations", None)
+    resolver = QuantizerConfig.from_dict({"quantization_config": torch_config})
+
+    def weight_spec(name: str):
+        config = resolver.get_module_config(name, modules[name])
+        return (config.op_state_spec or {}).get("weight")
+
+    assert weight_spec("model.layers.0.mlp.shared_expert_gate") is None
+    attention_spec = weight_spec("model.layers.1.self_attn.qkv_gate_proj")
+    assert attention_spec is not None
+    assert attention_spec.dtype == torch.int4
