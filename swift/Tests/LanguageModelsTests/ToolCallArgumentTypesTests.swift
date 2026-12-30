@@ -165,12 +165,13 @@ struct ToolCallArgumentTypesTests {
         #expect(edit["old_string"] as? String == "foo")
         #expect(edit["new_string"] as? String == "bar")
         #expect(edit["replace_all"] as? Bool == true)
-        // With a </parameter> later, the parameter runs to it, as it did before missing closes were read.
+        // A </parameter> later does not pull the next parameter in: a closed value stops before a line that
+        // starts with <parameter=, as vLLM's parser does.
         let closedLater = try onlyCall(
             in: "<tool_call>\n<function=Edit>\n<parameter=old_string>\nfoo\n<parameter=new_string>\nbar\n"
                 + "</parameter>\n</function>\n</tool_call>")
-        #expect(closedLater["old_string"] as? String == "foo\n<parameter=new_string>\nbar")
-        #expect(closedLater["new_string"] == nil)
+        #expect(closedLater["old_string"] as? String == "foo")
+        #expect(closedLater["new_string"] as? String == "bar")
     }
 
     @Test("A closed value keeps parameter tag text it holds, in XML and ATEM")
@@ -271,6 +272,28 @@ struct ToolCallArgumentTypesTests {
         #expect(wrong["o"] as? String == "[1]")
         #expect(wrong["n"] as? String == "1.5")
         #expect(wrong["x"] as? String == "1e400")
+        // Hex is text for a number, as Python's float leaves it.
+        let hex = try onlyCall(in: qwen3CoderCall("t", [("x", "0x10")]), types: types)
+        #expect(hex["x"] as? String == "0x10")
+    }
+
+    @Test("Type names are read as vLLM reads them: trimmed, any case, with its aliases")
+    func schemaTypeAliases() throws {
+        let schema = #"""
+            {"type":"object","properties":{"s":{"type":"str"},"i":{"type":" INT64 "},"f":{"type":"double"},
+              "b":{"type":"bool"},"d":{"type":"dict"},"l":{"type":["list","null"]},"u":{"type":"uuid"}}}
+            """#
+        let types = ToolArgumentTypes(schemas: [(name: "t", parameters: jsonObject(schema))])
+        #expect(types.types(ofParameter: "s", inTool: "t") == [.string])
+        #expect(types.types(ofParameter: "i", inTool: "t") == [.integer])
+        #expect(types.types(ofParameter: "f", inTool: "t") == [.number])
+        #expect(types.types(ofParameter: "b", inTool: "t") == [.boolean])
+        #expect(types.types(ofParameter: "d", inTool: "t") == [.object])
+        #expect(types.types(ofParameter: "l", inTool: "t") == [.array, .null])
+        #expect(types.types(ofParameter: "u", inTool: "t") == nil)
+        let args = try onlyCall(in: qwen3CoderCall("t", [("s", "42"), ("b", "False")]), types: types)
+        #expect(args["s"] as? String == "42")
+        #expect(args["b"] as? Bool == false)
     }
 
     @Test("ATEM arguments follow the same rules")
@@ -338,6 +361,26 @@ struct ToolCallArgumentTypesTests {
         }
         #expect(name == "Write")
         #expect(argsJSON == #"{"content":"7"}"#)
+        #expect(blocks[1].text == cut)
+        #expect(!blocks[1].isClosed)
+        #expect(blocks[1].calls.isEmpty)
+    }
+
+    @Test("onBlock sees a bare <function=…> call, closed by </tool_call> or cut off by the end of the stream")
+    func blockObserverBareFunction() throws {
+        let seen = Mutex<[ToolCallParser.Block]>([])
+        var parser = ToolCallParser(
+            format: .xmlFunction, argumentTypes: claudeCodeTypes,
+            onBlock: { block in seen.withLock { $0.append(block) } })
+        let first = "<function=Write>\n<parameter=content>\n7\n</parameter>\n</function>\n"
+        let cut = "<function=Bash>\n<parameter=command>\nls"
+        _ = parser.consume("text\n" + first + "</tool_call>\n" + cut)
+        _ = parser.flush()
+        let blocks = seen.withLock { $0 }
+        try #require(blocks.count == 2)
+        #expect(blocks[0].text == first)
+        #expect(blocks[0].isClosed)
+        #expect(blocks[0].calls.count == 1)
         #expect(blocks[1].text == cut)
         #expect(!blocks[1].isClosed)
         #expect(blocks[1].calls.isEmpty)

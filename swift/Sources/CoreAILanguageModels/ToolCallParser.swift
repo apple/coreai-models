@@ -171,6 +171,7 @@ public struct ToolCallParser: Sendable {
             let calls =
                 body.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</function>")
                 ? readCalls(from: body) : []
+            reportBlock(body, isClosed: true, calls: calls)
             if calls.isEmpty {
                 // The close marker shows the model meant a call, so it counts as an unread block.
                 unparsedBlockCount += 1
@@ -202,6 +203,7 @@ public struct ToolCallParser: Sendable {
     private mutating func processRemainder(of events: inout [Event], isFinal: Bool) {
         if isInsideBareFunction {
             guard isFinal else { return }
+            reportBlock(buffer, isClosed: false, calls: [])
             events.append(.text(buffer))
             buffer = ""
             isInsideBareFunction = false
@@ -227,13 +229,19 @@ public struct ToolCallParser: Sendable {
     /// `onBlock`.
     private mutating func blockEvents(_ body: String, close: String?) -> [Event] {
         let events = readBlock(body, close: close)
-        if let onBlock {
+        if onBlock != nil {
             let calls = events.filter {
                 if case .toolCall = $0 { true } else { false }
             }
-            onBlock(Block(text: body, isClosed: close?.isEmpty == false, calls: calls))
+            reportBlock(body, isClosed: close?.isEmpty == false, calls: calls)
         }
         return events
+    }
+
+    /// Passes a block to `onBlock`: one between the markers, or a bare `<function=…>` call that the close
+    /// marker ends (closed) or the stream ends inside (not closed).
+    private func reportBlock(_ body: String, isClosed: Bool, calls: [Event]) {
+        onBlock?(Block(text: body, isClosed: isClosed, calls: calls))
     }
 
     /// A block with no call the format reads, or that never closed, is text exactly as written, markers
@@ -447,11 +455,12 @@ public struct ToolCallParser: Sendable {
         }
     }
 
-    /// A parameter ends at the first `</parameter>` after it, so its value may hold `<parameter=` text, and a
-    /// parameter missing its `</parameter>` before a later one's runs to that one, as before. One with no
-    /// `</parameter>` after it ends at the next `<parameter=` or at `</function>`, as in vLLM's Qwen3-Coder parser.
+    /// A parameter ends at the first `</parameter>` after it, so its value may hold `<parameter=` text, unless a
+    /// `<parameter=` starts a line before it: the template writes each tag on its own line, so a parameter missing
+    /// its `</parameter>` ends at the next one, as in vLLM's Qwen3-Coder parser. One with no `</parameter>` after
+    /// it ends at the next `<parameter=` or at `</function>`.
     private func parseXMLFunctionParameters(from body: String, tool: String) -> [String: Any] {
-        let paramPattern = "<parameter=([^>]+)>(?:(.*?)</parameter>|(.*?)(?=<parameter=|\\z))"
+        let paramPattern = "<parameter=([^>]+)>(?:((?:(?!\\n<parameter=).)*?)</parameter>|(.*?)(?=<parameter=|\\z))"
         guard let paramRegex = try? NSRegularExpression(pattern: paramPattern, options: .dotMatchesLineSeparators)
         else { return [:] }
 
@@ -536,9 +545,11 @@ public struct ToolCallParser: Sendable {
     }
 
     /// A value too large for Double parses as infinity, which JSONSerialization rejects by raising an
-    /// Objective-C exception that `try?` can't catch, so only a finite one is a number.
+    /// Objective-C exception that `try?` can't catch, so only a finite one is a number. Hex (`0x10`) is not
+    /// one: Swift's `Double` reads it, but Python's `float` does not, so vLLM keeps it as text.
     private static func finiteDouble(_ text: String) -> Double? {
-        guard let double = Double(text), double.isFinite else { return nil }
+        guard !text.contains(where: { $0 == "x" || $0 == "X" }), let double = Double(text), double.isFinite
+        else { return nil }
         return double
     }
 
@@ -573,6 +584,22 @@ public struct ToolArgumentTypes: Sendable, Equatable {
 
         /// The order a value is tried in when a parameter allows several types, as vLLM tries them.
         static let conversionOrder: [ValueType] = [.null, .integer, .number, .boolean, .object, .array, .string]
+
+        /// The type a schema `type` name means, read as vLLM reads it: trimmed, any case, and with vLLM's aliases
+        /// (`str`, `int`, `float`, `bool`, `dict`, `list`, ...).
+        init?(schemaName name: String) {
+            let name = name.trimmingCharacters(in: .whitespaces).lowercased()
+            self.init(rawValue: Self.aliases[name] ?? name)
+        }
+
+        /// vLLM's `_TYPE_ALIASES`.
+        private static let aliases: [String: String] = [
+            "str": "string", "text": "string", "varchar": "string", "char": "string", "enum": "string",
+            "int": "integer", "int32": "integer", "int64": "integer", "uint": "integer", "uint32": "integer",
+            "uint64": "integer", "long": "integer", "short": "integer", "unsigned": "integer",
+            "float": "number", "float32": "number", "float64": "number", "double": "number",
+            "bool": "boolean", "dict": "object", "arr": "array", "list": "array", "sequence": "array",
+        ]
     }
 
     private var byTool: [String: [String: Set<ValueType>]]
@@ -610,9 +637,9 @@ public struct ToolArgumentTypes: Sendable, Equatable {
         var types = Set<ValueType>()
         switch schema["type"] {
         case let name as String:
-            if let type = ValueType(rawValue: name.lowercased()) { types.insert(type) }
+            if let type = ValueType(schemaName: name) { types.insert(type) }
         case let names as [Any]:
-            types.formUnion(names.compactMap { ($0 as? String).flatMap { ValueType(rawValue: $0.lowercased()) } })
+            types.formUnion(names.compactMap { ($0 as? String).flatMap(ValueType.init(schemaName:)) })
         default:
             break
         }
