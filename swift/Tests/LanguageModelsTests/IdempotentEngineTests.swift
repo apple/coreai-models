@@ -837,24 +837,52 @@ extension OnDeviceEngineTests {
             return tokens
         }
 
-        @Test("immediate cancel does not count the unwritten prompt as cached")
-        func immediateCancelDoesNotCountPrompt() async throws {
+        /// Hold every gate slot so the generation's next step parks as a waiter,
+        /// deterministically, instead of racing the generation task.
+        private func holdGateSlots(_ engine: CoreAIPipelinedEngine) async throws {
+            for _ in 0..<engine.engine.inFlightGate._capacityForTesting {
+                try await engine.engine.inFlightGate.acquire()
+            }
+        }
+
+        private func releaseGateSlots(_ engine: CoreAIPipelinedEngine) {
+            for _ in 0..<engine.engine.inFlightGate._capacityForTesting {
+                engine.engine.inFlightGate.release()
+            }
+        }
+
+        private func waitForGateWaiter(_ engine: CoreAIPipelinedEngine) async throws {
+            for _ in 0..<10_000 {
+                if engine.engine.inFlightGate._waitersForTesting == 1 { return }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            Issue.record("generation never parked at the gate")
+        }
+
+        @Test("gate-cancelled step does not count the unwritten prompt as cached")
+        func gateCancelDoesNotCountPrompt() async throws {
             let engine = try await makePipelinedEngine()
             let options = InferenceOptions(maxTokens: ParityFixture.halfTokens)
 
-            // Cancel before generation can finish: prefill does not check for
-            // cancellation and history already holds the prompt, so the final
-            // prefill step's acquire() throws from its entry check. That step
-            // encoded nothing and must not be counted.
+            // Hold all gate slots: prefill runs, then the final prefill step
+            // parks at the gate as a waiter. Cancelling there is the
+            // parked-waiter path, with no race against the generation task.
+            try await holdGateSlots(engine)
             let sequence = try await engine.generate(
                 with: ParityFixture.prompt, samplingConfiguration: .greedy,
                 inferenceOptions: InferenceOptions(maxTokens: 512))
+            try await waitForGateWaiter(engine)
+
+            // Legitimately encoded prefill chunks may count; the parked final
+            // step may not. Its count must not move across the cancel.
+            let countWhileParked = engine.processedTokenCount
+            #expect(countWhileParked < ParityFixture.prompt.count)
+
             try await engine.cancel()
+            releaseGateSlots(engine)
             _ = try await collect(sequence)
 
-            // Legitimately encoded prefill chunks may count; the final step may
-            // not. Pre-fix, the whole prompt was counted as cached.
-            #expect(engine.processedTokenCount < ParityFixture.prompt.count)
+            #expect(engine.processedTokenCount == countWhileParked)
 
             // Re-sending the same prompt replays the unwritten tail instead of
             // reusing it as cached KV: greedy output matches a fresh engine.
@@ -871,6 +899,30 @@ extension OnDeviceEngineTests {
 
             #expect(reusedTokens == freshTokens)
             #expect(!reusedTokens.isEmpty)
+        }
+
+        @Test("GPU error recorded before a gate cancel outranks the cancellation")
+        func gpuErrorOutranksGateCancel() async throws {
+            let engine = try await makePipelinedEngine()
+
+            try await holdGateSlots(engine)
+            let sequence = try await engine.generate(
+                with: ParityFixture.prompt, samplingConfiguration: .greedy,
+                inferenceOptions: InferenceOptions(maxTokens: 512))
+            try await waitForGateWaiter(engine)
+
+            // A step already submitted failed on the GPU. Cancelling must not
+            // swallow that error and keep the failed step's KV for reuse:
+            // the recorded error propagates and generate() resets.
+            let recorded = NSError(domain: "GPUErrorRecordingTests", code: 1)
+            engine.engine.gpuErrors.record(recorded)
+            try await engine.cancel()
+            releaseGateSlots(engine)
+
+            await #expect(throws: recorded) {
+                _ = try await collect(sequence)
+            }
+            #expect(engine.processedTokenCount == 0)
         }
 
         @Test("cancel during decode drains the sentinel before returning")

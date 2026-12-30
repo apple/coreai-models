@@ -288,8 +288,9 @@ final class CoreAIPipelinedEngine: InferenceEngine, ConstrainedGenerationCapable
                     self.history.truncate(to: resumeAt)
                     self.forgetPublished(beyond: resumeAt)
                 } else {
-                    // A failed step still counts its tokens, so the cache may not hold what the history
-                    // says: start over rather than reuse or publish any of it.
+                    // A step that failed on the GPU still counts its tokens, so the cache may not hold
+                    // what the history says: start over rather than reuse or publish any of it. (A step
+                    // refused before its encode, e.g. cancelled at the gate, counts nothing.)
                     await self.engine.resetWhenIdle()
                     self.history.clear()
                     self.forgetPublished(beyond: 0)
@@ -704,6 +705,8 @@ final class PipelineGate: Sendable {
     var _waitersForTesting: Int {
         state.withLock { $0.waiters.count }
     }
+
+    var _capacityForTesting: Int { capacity }
 }
 
 // MARK: - Engine Implementation
@@ -1569,8 +1572,11 @@ struct EngineImpl: ~Copyable {
         } catch is CancellationError {
             // The gate threw before the sentinel below could run. Drain the
             // steps already submitted so cancel() returns only once they have
-            // finished, then rethrow.
+            // finished, then rethrow. A GPU failure drained here outranks the
+            // cancellation: throwing it sends generate() down its reset path
+            // instead of keeping a failed step's KV for reuse.
             await drainSentinel()
+            if let error = gpuErrors.error { throw error }
             throw CancellationError()
         }
 
