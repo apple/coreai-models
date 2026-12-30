@@ -133,13 +133,20 @@ final class ModelResources: ResourceManaging {
     private static let registry =
         Mutex<[CoreAILanguageModel.CoreAIExecutor.Configuration: WeakBox]>([:])
 
+    /// `toolHistory` only shapes the prompts, which the model resolves on its own. Models that differ only in it
+    /// share one engine, so it is left out of the key.
+    private static func registryKey(
+        for configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
+    ) -> CoreAILanguageModel.CoreAIExecutor.Configuration {
+        var key = configuration
+        key.toolHistory = .auto
+        return key
+    }
+
     static func shared(
         for configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
     ) -> ModelResources {
-        // `toolHistory` only shapes the prompts, which the model resolves on its own. Models that differ only in it
-        // share one engine, so it is left out of the key.
-        var key = configuration
-        key.toolHistory = .auto
+        let key = registryKey(for: configuration)
         return registry.withLock { table in
             if let existing = table[key]?.value { return existing }
             let resources = ModelResources(configuration: configuration)
@@ -155,7 +162,7 @@ final class ModelResources: ResourceManaging {
     static func register(
         _ resources: ModelResources, for configuration: CoreAILanguageModel.CoreAIExecutor.Configuration
     ) {
-        registry.withLock { $0[configuration] = WeakBox(resources) }
+        registry.withLock { $0[registryKey(for: configuration)] = WeakBox(resources) }
     }
 
     private static func loadEngine(

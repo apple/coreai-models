@@ -50,7 +50,7 @@ struct ChatTemplateRenderingTests {
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = try tokenizeMessages(
             request.messages, tools: request.tools, reasoningEffort: reasoningEffort, tokenizer: tokenizer,
-            toolCallDetection: nil, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
+            toolCallDetection: nil, toolHistory: .template, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
         return tokenizer.decode(tokens: tokens)
     }
 
@@ -101,7 +101,8 @@ struct ChatTemplateRenderingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = try tokenizeMessages(
-            request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
+            request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil,
+            toolHistory: .template)
         // swift-jinja 3 prints a boolean as Python Jinja does.
         #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=False")
     }
@@ -330,11 +331,14 @@ struct ChatTemplateRenderingTests {
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
 
         let rendered = try tokenizeMessages(
-            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil)
+            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil,
+            toolHistory: .template)
         #expect(tokenizer.decode(tokens: rendered) == "[user]Hi")
 
         let error = #expect(throws: ServerError.self) {
-            try tokenizeMessages(request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil)
+            try tokenizeMessages(
+                request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil,
+                toolHistory: .template)
         }
         #expect(error?.isBadRequest == true)
         #expect(error?.localizedDescription == "the chat template refused the request: Unknown reasoning_effort: off")
@@ -370,7 +374,8 @@ struct ChatTemplateRenderingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
-        let tokens = try tokenizeMessages(request.messages, tokenizer: tokenizer, toolCallDetection: mistral)
+        let tokens = try tokenizeMessages(
+            request.messages, tokenizer: tokenizer, toolCallDetection: mistral, toolHistory: .template)
         #expect(tokenizer.decode(tokens: tokens) == "[user]Weather?[CALL lab12cd34][RESULT lab12cd34]sunny")
     }
 
@@ -460,19 +465,24 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
-    @Test("The template mode gives the same tokens as a request without the parameter")
-    func templateModeIsUnchanged() async throws {
-        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(Self.weatherHistory.utf8))
-        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: Self.dropsCalls)
+    @Test("makeChatPrompt applies the server's resolved tool history")
+    func makeChatPromptAppliesToolHistory() async throws {
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: Self.dropsCalls,
+            additionalSpecialTokens: [
+                "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+            ])
         defer { try? FileManager.default.removeItem(at: directory) }
-        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1, toolHistory: .auto)
+        let state = ServerState(
+            engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(Self.weatherHistory.utf8))
 
-        let withoutParameter = try tokenizeMessages(
-            request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection)
-        let withTemplate = try tokenizeMessages(
-            request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection,
-            toolHistory: .template)
-        #expect(withTemplate == withoutParameter)
+        let prompt = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: "s")
+        let text = state.tokenizer.decode(tokens: prompt.tokens)
+        #expect(text.contains("<tool_call>") && text.contains("<tool_response>"))
     }
 }

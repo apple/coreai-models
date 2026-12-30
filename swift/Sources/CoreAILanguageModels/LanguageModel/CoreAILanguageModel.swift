@@ -834,7 +834,7 @@ public struct CoreAILanguageModel: LanguageModel {
             using tokenizer: any Tokenizer,
             tools: [Transcript.ToolDefinition] = [],
             toolCallDetection: ToolCallDetection? = nil,
-            toolHistory: ToolHistoryRendering = .template,
+            toolHistory: ToolHistoryRendering,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
         ) throws(LanguageModelError) -> [Int] {

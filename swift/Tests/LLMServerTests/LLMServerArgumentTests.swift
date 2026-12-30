@@ -51,6 +51,7 @@ struct LLMServerArgumentTests {
             #expect(
                 try LLMServer.parse(["--model", "bundle", "--tool-history", both]).toolHistory == .markersAndResponse)
         }
+        #expect(try LLMServer.parse(["--model", "bundle", "--tool-history", "Template"]).toolHistory == .template)
         for bad in ["foo", "markers+response", "markers,template", "markers,markers", "auto,response"] {
             #expect(throws: (any Error).self) {
                 try LLMServer.parse(["--model", "bundle", "--tool-history", bad])

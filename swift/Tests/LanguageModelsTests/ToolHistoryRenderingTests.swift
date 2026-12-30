@@ -18,6 +18,20 @@ enum ToolHistoryTemplates {
         + "{% if m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
         + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
 
+    /// Drops `tool_calls` like `dropsCalls`, but wraps each tool result itself.
+    static let dropsCallsWrapsResults =
+        "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
+        + "{% if m.role == 'user' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
+        + "{% elif m.role == 'tool' %}<|im_start|>user\n<tool_response>\n{{ c }}\n</tool_response><|im_end|>\n"
+        + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// `dropsCalls` plus a system turn, for dialects that inject tools into the system message.
+    static let dropsCallsWithSystem =
+        "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
+        + "{% if m.role == 'system' %}<|im_start|>system\n{{ c }}<|im_end|>\n"
+        + "{% elif m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
+        + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
+
     /// Renders each past call and wraps each tool result, as Qwen's template does.
     static let rendersHistory =
         "{% for m in messages %}{% if m.role == 'assistant' and m.tool_calls %}<|im_start|>assistant\n"
@@ -232,6 +246,35 @@ struct ToolHistoryRenderingTests {
         #expect(ToolHistoryRendering(callMarkers: callPair, responseMarkers: nil, summary: "").mode == .markers)
         #expect(ToolHistoryRendering(callMarkers: nil, responseMarkers: responsePair, summary: "").mode == .response)
         #expect(rendering.mode == .markersAndResponse)
+    }
+
+    @Test("auto on a template that drops calls but wraps results itself is the template")
+    func autoWrappedResultsIsTemplate() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCallsWrapsResults,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(!resolved.rewritesAnything)
+        #expect(resolved.summary.contains("template wraps tool results"))
+    }
+
+    @Test("Mistral-style and missing JSON call markers are never written, in auto or explicit markers")
+    func noCallMarkersWithoutJSONPair() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
+        let atem = ToolCallDetection(openMarker: "<atem:invoke", closeMarker: "</atem:invoke>", format: .atem)
+        let detections: [ToolCallDetection?] = [mistral, atem, nil]
+        for detection in detections {
+            for mode in [ToolHistoryMode.auto, .markers] {
+                let resolved = ToolHistoryRendering.resolve(mode: mode, tokenizer: tokenizer, detection: detection)
+                #expect(resolved.callMarkers == nil)
+            }
+            let markers = ToolHistoryRendering.resolve(mode: .markers, tokenizer: tokenizer, detection: detection)
+            #expect(markers.summary.contains("no JSON tool-call markers"))
+        }
     }
 
     @Test("auto on a template that renders history itself (Qwen style) is the template")

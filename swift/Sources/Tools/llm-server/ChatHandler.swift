@@ -1082,7 +1082,7 @@ enum ImagePartRendering {
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
-    toolHistory: ToolHistoryRendering = .template, images: ImagePartRendering = .omitted,
+    toolHistory: ToolHistoryRendering, images: ImagePartRendering = .omitted,
     templateKnowsDeveloperRole: Bool = false
 ) throws -> [Int] {
     var imageIndex = 0

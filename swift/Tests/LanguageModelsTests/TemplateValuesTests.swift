@@ -92,7 +92,7 @@ struct TemplateValuesTests {
         let call = Transcript.ToolCall(
             id: "c1", toolName: "lookup", arguments: try GeneratedContent(json: #"{"q":"swift"}"#))
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-            from: [.toolCalls(Transcript.ToolCalls([call]))], using: tokenizer)
+            from: [.toolCalls(Transcript.ToolCalls([call]))], using: tokenizer, toolHistory: .template)
 
         let assistant = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "assistant" })
         let calls = try #require(assistant["tool_calls"] as? [any Sendable])
@@ -120,7 +120,7 @@ struct TemplateValuesTests {
             let arguments = try GeneratedContent(json: #"{"zeta":"z","alpha":2,"mid":{"b":true,"a":null}}"#)
             let call = Transcript.ToolCall(id: "c1", toolName: "lookup", arguments: arguments)
             let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-                from: [.toolCalls(Transcript.ToolCalls([call]))], using: tokenizer)
+                from: [.toolCalls(Transcript.ToolCalls([call]))], using: tokenizer, toolHistory: .template)
             renderings.insert(tokenizer.decode(tokens: tokens))
         }
         #expect(
@@ -146,7 +146,8 @@ struct TemplateValuesTests {
         let output = Transcript.ToolOutput(
             id: "c1", toolName: "list_items",
             segments: [.structure(.init(schemaName: "Item", content: content))])
-        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [.toolOutput(output)], using: tokenizer, toolHistory: .template)
 
         let tool = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "tool" })
         let text = try #require(tool["content"] as? String)
@@ -160,7 +161,8 @@ struct TemplateValuesTests {
         let content = try GeneratedContent(json: #"{"title":"Alpha"}"#)
         let response = Transcript.Response(
             assetIDs: [], segments: [.structure(.init(schemaName: "Item", content: content))])
-        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.response(response)], using: tokenizer)
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [.response(response)], using: tokenizer, toolHistory: .template)
 
         let assistant = try #require(tokenizer.capturedMessages.first { ($0["role"] as? String) == "assistant" })
         #expect(assistant["content"] as? String == #"{"title":"Alpha"}"#)
@@ -175,7 +177,8 @@ struct TemplateValuesTests {
             let content = try GeneratedContent(json: #"{"zeta":"z","alpha":2,"mid":{"b":true,"a":null}}"#)
             let output = Transcript.ToolOutput(
                 id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: content))])
-            _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+            _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+                from: [.toolOutput(output)], using: tokenizer, toolHistory: .template)
             renderings.insert(tokenizer.capturedMessages.last?["content"] as? String ?? "")
         }
         #expect(renderings == [#"{"alpha":2,"mid":{"a":null,"b":true},"zeta":"z"}"#])
@@ -227,7 +230,7 @@ struct TemplateValuesTests {
             id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: deep))])
         #expect(throws: LanguageModelError.self) {
             try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-                from: [.toolOutput(output)], using: CapturingTokenizer())
+                from: [.toolOutput(output)], using: CapturingTokenizer(), toolHistory: .template)
         }
     }
 
@@ -237,7 +240,8 @@ struct TemplateValuesTests {
         let content = try GeneratedContent(json: #"{"id":9007199254740992}"#)
         let output = Transcript.ToolOutput(
             id: "c1", toolName: "t", segments: [.structure(.init(schemaName: "T", content: content))])
-        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [.toolOutput(output)], using: tokenizer)
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [.toolOutput(output)], using: tokenizer, toolHistory: .template)
         #expect(tokenizer.capturedMessages.last?["content"] as? String == #"{"id":9007199254740992}"#)
     }
 
