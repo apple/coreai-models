@@ -33,6 +33,7 @@ struct CoreAISegmentationEngineTests {
 
     // MARK: - Input name discovery
 
+    @Test("findImageInputName: matches pixel and image variants")
     func findImageInputName() {
         #expect(ModelIONameResolver.findImageInputName(in: ["pixel_values", "input_ids"]) == "pixel_values")
         #expect(ModelIONameResolver.findImageInputName(in: ["text_tokens", "image_input"]) == "image_input")
