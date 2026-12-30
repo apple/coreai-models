@@ -245,21 +245,30 @@ class TestmacOSGemma3ForCausalLM:
 
         torch.testing.assert_close(our_out, hf_out.logits, atol=1e-5, rtol=1e-5)
 
-    def test_unsupported_rope_type_is_refused(self) -> None:
-        llama3 = {
-            "rope_type": "llama3",
-            "factor": 8.0,
-            "low_freq_factor": 1.0,
-            "high_freq_factor": 4.0,
-            "original_max_position_embeddings": 8,
-        }
-        config = _make_gemma3_config(num_hidden_layers=2, rope_scaling=llama3)
-        with pytest.raises(ValueError, match="Unsupported RoPE type llama3"):
+    @pytest.mark.parametrize(
+        "rope_scaling",
+        [
+            pytest.param(
+                {
+                    "rope_type": "llama3",
+                    "factor": 8.0,
+                    "low_freq_factor": 1.0,
+                    "high_freq_factor": 4.0,
+                    "original_max_position_embeddings": 8,
+                },
+                id="llama3",
+            ),
+            pytest.param({"rope_type": "dynamic", "factor": 2.0}, id="dynamic"),
+        ],
+    )
+    def test_unsupported_rope_type_is_refused(self, rope_scaling: dict[str, Any]) -> None:
+        config = _make_gemma3_config(num_hidden_layers=2, rope_scaling=rope_scaling)
+        with pytest.raises(ValueError, match=f"Unsupported RoPE type {rope_scaling['rope_type']}"):
             Gemma3ForCausalLM(config, model_device="cpu")
 
     def test_unsupported_layer_type_is_refused(self) -> None:
         config = _make_gemma3_config(layer_types=["chunked_attention"])
-        with pytest.raises(ValueError, match="unsupported layer type: chunked_attention"):
+        with pytest.raises(ValueError, match="Unsupported layer type 'chunked_attention'"):
             Gemma3ForCausalLM(config, model_device="cpu")
 
 

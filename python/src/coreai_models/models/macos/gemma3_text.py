@@ -9,7 +9,6 @@ from transformers import Gemma3ForCausalLM as HFGemma3ForCausalLM
 from transformers.models.gemma3.configuration_gemma3 import Gemma3TextConfig
 from typing_extensions import Self, override
 
-from coreai_models._hf import resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.primitives.macos.rms_norm import RMSNormPlusOne as Gemma3RMSNorm
@@ -63,7 +62,10 @@ class Attention(nn.Module):
         # from `_sliding_window_pattern`, which falls back to 6 when the config leaves it out.
         layer_type = config.layer_types[layer_idx]
         if layer_type not in ("sliding_attention", "full_attention"):
-            raise ValueError(f"unsupported layer type: {layer_type}")
+            raise ValueError(
+                f"Unsupported layer type {layer_type!r}; "
+                "expected 'sliding_attention' or 'full_attention'"
+            )
         is_local = layer_type == "sliding_attention"
         self.sdpa = SDPA(
             scale=config.query_pre_attn_scalar**-0.5,
@@ -71,27 +73,15 @@ class Attention(nn.Module):
             is_causal=True,
         )
 
-        # Gemma-3 rope. Transformers ≥ 4.x moved both `rope_theta` /
-        # `rope_local_base_freq` and `rope_scaling` into nested per-attention
-        # dicts under `config.rope_parameters` (keyed by `sliding_attention`
-        # and `full_attention`). Read from the nested layout first, fall back
-        # to the legacy flat attributes.
-        nested = getattr(config, "rope_parameters", None) or {}
-        nested_attn = nested.get(layer_type) if isinstance(nested, dict) else None
-        if isinstance(nested_attn, dict):
-            base = nested_attn.get("rope_theta")
-            scaling = nested_attn
-        else:
-            legacy_attr = "rope_local_base_freq" if is_local else "rope_theta"
-            base = getattr(config, legacy_attr, None) or resolve_rope_theta(config)
-            # The flat `rope_scaling` applies to the global layers only.
-            scaling = None if is_local else getattr(config, "rope_scaling", None)
+        # Transformers merges `rope_theta`, `rope_local_base_freq` and `rope_scaling` into one
+        # dict per layer type.
+        scaling = config.rope_parameters[layer_type]
 
         # Only YaRN needs `dims`. The other types leave it out, so their exported RoPE op does not
         # change.
-        is_yarn = scaling is not None and scaling.get("rope_type") == "yarn"
+        is_yarn = scaling["rope_type"] == "yarn"
         self.rope = initialize_rope(
-            dims=head_dim if is_yarn else None, base=base, scaling_config=scaling
+            dims=head_dim if is_yarn else None, base=scaling["rope_theta"], scaling_config=scaling
         )
 
         self.qkv_proj = nn.Linear(
