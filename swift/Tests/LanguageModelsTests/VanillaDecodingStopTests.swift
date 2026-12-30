@@ -68,6 +68,55 @@ struct VanillaDecodingStopTests {
         #expect(engine.inferenceCallCount == 3)
     }
 
+    @Test("A multi-token stop contributes no text, even when split across UTF-8 bytes", arguments: ["END", "é"])
+    func multiTokenStop(_ marker: String) async throws {
+        let stop = marker.utf8.map(Int32.init)
+        let tokens = [104, 105] + stop
+        let engine = MockEngine(tokens: tokens + [33])
+        let stream = try await decode(engine, maxTokens: 100, stops: [stop], recordTokenIds: true)
+        let iterator = stream.makeAsyncIterator()
+        #expect(try await iterator.next()?.text == "h")
+        #expect(engine.inferenceCallCount == 1)
+        #expect(try await iterator.next()?.text == "i")
+        #expect(try await iterator.next() == nil)
+        #expect(stream.stopReason == .stopSequence(marker))
+        #expect(stream.generatedTokenIds == tokens)
+        #expect(stream.tokensGenerated == tokens.count)
+        #expect(engine.inferenceCallCount == tokens.count)
+    }
+
+    @Test("A failed prefix can end in the start of a different stop")
+    func overlappingStops() async throws {
+        // "abc" starts like "abd" but ends in "bc".
+        let stream = try await decode(
+            MockEngine(tokens: [97, 98, 99]), maxTokens: 3, stops: [[97, 98, 100], [98, 99]], recordTokenIds: true)
+        let iterator = stream.makeAsyncIterator()
+        #expect(try await iterator.next()?.text == "a")
+        #expect(stream.generatedTokenIds == [97])
+        #expect(stream.stopReason == nil)
+        #expect(try await iterator.next() == nil)
+        #expect(stream.generatedTokenIds(from: 1) == [98, 99])
+        #expect(stream.stopReason == .stopSequence("bc"))
+    }
+
+    @Test("A mismatch and the token limit release held tokens with their own logits")
+    func incompleteStops() async throws {
+        let tokens: [Int32] = [65, 66, 88, 65, 66]  // "ABXAB"
+        let stream = try await VanillaDecodingStrategy().decode(
+            from: .tokens([1]), tokenizer: MockTokenizer(), inferenceEngine: MockEngine(tokens: tokens),
+            samplingConfiguration: .greedy, options: .sampleWithLogits(maxTokens: tokens.count),
+            decoderOptions: DecoderOptions(stopSequences: StopSequences(sequences: [[65, 66, 67]])))
+        var results: [GenerationResult] = []
+        for try await result in stream { results.append(result) }
+        #expect(results.map(\.text).joined() == "ABXAB")
+        #expect(results.map(\.tokenId) == tokens)
+        for result in results {
+            let logits = try #require(result.rawLogits)
+            #expect(logits[Int(result.tokenId)] == logits.max())
+        }
+        #expect(stream.stopReason == .maxTokens)
+    }
+
     @Test("Token IDs are recorded only when asked for")
     func tokenIdsOnlyWhenAsked() async throws {
         let stream = try await decode(MockEngine(tokens: [104, 105, 33]), maxTokens: 100, stops: [[33]])
@@ -114,11 +163,12 @@ struct VanillaDecodingStopTests {
     @Test("Ids with no token, several in a row, fail the stream instead of running silently to the limit")
     func stuckOnUnknownIdsThrows() async throws {
         let engine = MockEngine(tokens: [300])
-        let stream = try await decode(engine, maxTokens: 100)
+        let stream = try await decode(engine, maxTokens: 100, recordTokenIds: true)
         await #expect(throws: InferenceRuntimeError.self) {
             _ = try await read(stream)
         }
         #expect(stream.stopReason == .error)
+        #expect(stream.generatedTokenIds?.count == stream.tokensGenerated)
         #expect(
             engine.inferenceCallCount
                 == VanillaDecodingStrategy.VanillaDecodedSequence.Iterator.maxConsecutiveUnknownIds)

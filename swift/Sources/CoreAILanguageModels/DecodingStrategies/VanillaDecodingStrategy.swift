@@ -161,7 +161,6 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
         public typealias Failure = Error
 
         private let tokenizer: any Tokenizer
-        private let stopSequences: StopSequences
 
         // The engine sequence is retained alongside its iterator so the decoder can record *why* generation ended
         // (e.g. a matched stop sequence) on the shared `stopReason` slot — see `InferenceOutputSequence`.
@@ -170,14 +169,12 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
         private let initialInputTokenCount: Int
         private let outcome: StopReasonStore
         private let tokenCount: TokenCountStore
-        private let tokenIds: TokenIdStore?
 
         // Decoding state
         private var generatedTokenCount: Int = 0
-        private var textDecoder: StreamingTextDecoder
-        private var recentTokens: [Int32] = []
+        private var textDecoder: StopSequenceDecoder
         private var inferenceSpan: ProfileSpan?
-        private var stopped: Bool = false
+        private var endReason: StopReason?
         private var flushed: Bool = false
         /// Ids in a row that the tokenizer has no token for; see ``maxConsecutiveUnknownIds``.
         private var consecutiveUnknownIds = 0
@@ -193,12 +190,11 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
             stopSequences: StopSequences
         ) {
             self.tokenizer = tokenizer
-            self.stopSequences = stopSequences
-            self.textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
+            self.textDecoder = StopSequenceDecoder(
+                tokenizer: tokenizer, stops: stopSequences, tokenIds: prepared.tokenIds)
             self.initialInputTokenCount = prepared.initialInputTokenCount
             self.outcome = prepared.outcome
             self.tokenCount = prepared.tokenCount
-            self.tokenIds = prepared.tokenIds
             self.engineSequence = prepared.engineSequence.take()
             self.upstreamIterator = prepared.upstreamIterator.take()
             self.inferenceSpan = InstrumentsProfiler.beginPrompt(tokens: prepared.initialInputTokenCount)
@@ -211,6 +207,7 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                 span.end()
             }
             if !flushed {
+                textDecoder.recordRemainingIds()
                 let count = generatedTokenCount
                 // Metrics recording is async; fire-and-forget on the abandon path.
                 Task { await PerformanceMetrics.shared.recordGeneratedTokens(count) }
@@ -218,12 +215,30 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
         }
 
         public func next() async throws -> GenerationResult? {
-            guard !stopped, var iterator = upstreamIterator else {
-                return try await flushTrailingText()
+            guard !flushed else { return nil }
+            do {
+                try Task.checkCancellation()
+                return try await nextDelta()
+            } catch {
+                textDecoder.recordRemainingIds()
+                engineSequence = nil
+                upstreamIterator = nil
+                endInferenceSpan()
+                flushed = true
+                outcome.setIfUnset(.error)
+                await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
+                throw error
+            }
+        }
+
+        private func nextDelta() async throws -> GenerationResult? {
+            if let result = textDecoder.nextResult() { return result }
+            guard var iterator = upstreamIterator else {
+                return await flushTrailingText()
             }
 
             // Drive the upstream engine iterator until we have a non-empty text delta to emit.
-            while let output = try await nextOutput(&iterator) {
+            while let output = try await iterator.next() {
                 try Task.checkCancellation()
                 let step = generatedTokenCount
 
@@ -234,22 +249,14 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                 let decodingSpan = InstrumentsProfiler.beginDecode(step: step)
                 generatedTokenCount += 1
                 tokenCount.set(generatedTokenCount)
-                tokenIds?.append(output.tokenId)
-
-                recentTokens.append(output.tokenId)
-                if recentTokens.count > stopSequences.maxLength {
-                    recentTokens.removeFirst()
-                }
-
-                if let matched = stopSequences.matchedSequence(recentTokens: recentTokens) {
-                    CLILogger.log("✅ Stop sequence detected at tokens: \(recentTokens)", level: 2)
+                if let matched = textDecoder.append(output) {
+                    CLILogger.log("Stop sequence detected at tokens: \(matched)", level: 2)
                     decodingSpan.end()
-                    stopped = true
 
                     // Record why the engine stream ended before abandoning it.
                     let matchedText = tokenizer.decode(tokens: matched.map(Int.init))
                     engineSequence?.setStopReason(.stopSequence(matchedText))
-                    outcome.set(.stopSequence(matchedText))
+                    endReason = .stopSequence(matchedText)
 
                     // Release the engine stream instead of draining it. Draining waited for every
                     // remaining token up to maxTokens, full forward passes whose output was thrown
@@ -263,9 +270,7 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                     engineSequence = nil
                     upstreamIterator = nil
 
-                    // Flush any buffered text and record metrics — flushTrailingText()
-                    // sets `flushed`, so subsequent next() calls return nil.
-                    return try await flushTrailingText()
+                    return await flushTrailingText()
                 }
 
                 // An id with no token adds no text, though it still counts and can end a stop sequence.
@@ -275,48 +280,34 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                 consecutiveUnknownIds = known ? 0 : consecutiveUnknownIds + 1
                 if consecutiveUnknownIds >= Self.maxConsecutiveUnknownIds {
                     decodingSpan.end()
-                    outcome.setIfUnset(.error)
                     throw InferenceRuntimeError.invalidState(
                         "the sampler returned \(consecutiveUnknownIds) ids in a row that are no token in this "
                             + "tokenizer (last \(output.tokenId)), after \(generatedTokenCount) token(s)")
                 }
 
-                let newText = textDecoder.append(output.tokenId) ?? ""
+                let result = textDecoder.nextResult()
 
                 decodingSpan.end()
-                InstrumentsProfiler.logTokenGeneration(tokenIndex: step, token: newText)
+                InstrumentsProfiler.logTokenGeneration(tokenIndex: step, token: result?.text ?? "")
 
                 inferenceSpan = InstrumentsProfiler.beginExtend(
                     step: step + 1,
                     tokens: initialInputTokenCount + generatedTokenCount
                 )
 
-                if !newText.isEmpty {
+                if let result {
                     upstreamIterator = iterator
-                    return GenerationResult(text: newText, tokenId: output.tokenId, rawLogits: output.logits)
+                    return result
                 }
-                CLILogger.log("✅ Generated newText: \(newText)", level: 2)
             }
 
             // Engine stream exhausted naturally — its iterator already recorded `.maxTokens` (or `.cancelled`/`.error`
             // if it threw above).
-            outcome.setIfUnset(engineSequence?.stopReason ?? .maxTokens)
+            endReason = engineSequence?.stopReason ?? .maxTokens
             engineSequence = nil
             upstreamIterator = nil
             endInferenceSpan()
-            return try await flushTrailingText()
-        }
-
-        /// The engine's next output, recording `.error` as the stream's stop reason if it throws.
-        private func nextOutput(
-            _ iterator: inout any AsyncIteratorProtocol<InferenceOutput, Error>
-        ) async throws -> InferenceOutput? {
-            do {
-                return try await iterator.next()
-            } catch {
-                outcome.setIfUnset(.error)
-                throw error
-            }
+            return await flushTrailingText()
         }
 
         private func endInferenceSpan() {
@@ -325,18 +316,12 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
             }
         }
 
-        private func flushTrailingText() async throws -> GenerationResult? {
-            guard !flushed else {
-                return nil
-            }
+        private func flushTrailingText() async -> GenerationResult? {
+            if let result = textDecoder.flush() { return result }
             flushed = true
-
-            // Text held back because it ended in U+FFFD.
-            let remaining = textDecoder.flush()
-            let trailing = remaining.isEmpty ? nil : GenerationResult(text: remaining, tokenId: 0, rawLogits: nil)
-
+            if let endReason { outcome.setIfUnset(endReason) }
             await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
-            return trailing
+            return nil
         }
     }
 }

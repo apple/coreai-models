@@ -163,6 +163,78 @@ public struct StopSequences: Sendable {
     }
 }
 
+/// A stop can span several tokens, including the bytes of one character. Only pass tokens to
+/// the detokenizer once they cannot be part of a stop. Keep each token's logits for a mismatch.
+struct StopSequenceDecoder {
+    private let stops: StopSequences
+    private let tokenIds: TokenIdStore?
+    private var decoder: StreamingTextDecoder
+    private var pending: [Int32] = []
+    private var outputs: [InferenceOutput] = []
+    private var matched: [Int32]?
+
+    init(tokenizer: any Tokenizer, stops: StopSequences, tokenIds: TokenIdStore?) {
+        self.stops = stops
+        self.tokenIds = tokenIds
+        self.decoder = StreamingTextDecoder(tokenizer: tokenizer)
+    }
+
+    mutating func append(_ output: InferenceOutput) -> [Int32]? {
+        outputs.append(output)
+        if pending.isEmpty && !stops.sequences.contains(where: { $0.isEmpty || $0.first == output.tokenId }) {
+            return nil
+        }
+
+        pending.append(output.tokenId)
+        if let stop = stops.matchedSequence(recentTokens: pending) {
+            matched = stop.isEmpty ? pending : stop
+            outputs.removeLast(max(1, stop.count))
+            pending.removeAll(keepingCapacity: true)
+            return stop
+        }
+
+        // A mismatch can still leave a shorter prefix, e.g. "aab" ends in "ab" for stop "abc".
+        let start = pending.indices.first { i in
+            stops.sequences.contains { $0.count > pending.count - i && $0.starts(with: pending[i...]) }
+        }
+        pending.removeFirst(start ?? pending.count)
+        return nil
+    }
+
+    /// Drain the safe tokens before asking the engine for another one.
+    mutating func nextResult() -> GenerationResult? {
+        while outputs.count > pending.count {
+            let output = outputs.removeFirst()
+            tokenIds?.append(output.tokenId)
+            if let text = decoder.append(output.tokenId), !text.isEmpty {
+                return GenerationResult(text: text, tokenId: output.tokenId, rawLogits: output.logits)
+            }
+        }
+        return nil
+    }
+
+    /// At the limit an unfinished prefix is ordinary text. Report the stop IDs only after
+    /// the last text result so they travel with the finish chunk.
+    mutating func flush() -> GenerationResult? {
+        pending.removeAll()
+        if let result = nextResult() { return result }
+        let text = decoder.flush()
+        if !text.isEmpty { return GenerationResult(text: text, tokenId: 0, rawLogits: nil) }
+        recordRemainingIds()
+        return nil
+    }
+
+    /// An error or an early exit can leave sampled tokens whose text was never emitted.
+    mutating func recordRemainingIds() {
+        guard let tokenIds else { return }
+        for output in outputs { tokenIds.append(output.tokenId) }
+        outputs.removeAll()
+        if let stop = matched.take() {
+            for id in stop { tokenIds.append(id) }
+        }
+    }
+}
+
 // MARK: - Decoding Strategy Protocol
 
 /// A decoded stream that reports, once it has ended, why it ended and how many tokens it took.
