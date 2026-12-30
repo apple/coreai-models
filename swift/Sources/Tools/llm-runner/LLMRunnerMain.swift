@@ -567,11 +567,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if repetitionPenaltyWindow != nil && repetitionPenalty == nil {
             throw ValidationError("--repetition-penalty-window requires --repetition-penalty")
         }
-        // The values parseSamplingStrategy() passes to SamplingConfiguration, which traps on these.
+        // Refuse the values SamplingConfiguration traps on. `--top-k 0` means "no top-k" on a
+        // latent-reasoning bundle, so plainDecodingProblem() refuses it once the bundle is read.
         let greedy = samplingStrategy.lowercased() == "greedy"
         if let error = SamplingConfiguration.parameterError(
             greedy ? 0 : temperature,
-            greedy ? nil : topK,
+            greedy || topK == 0 ? nil : topK,
             greedy ? nil : topP,
             greedy ? nil : minP,
             repetitionPenalty,
@@ -2185,8 +2186,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 }
 
 extension SamplingParameterError.Parameter {
-    /// The `llm-runner` flag that sets this parameter. The penalties have no flag here, and
-    /// `validate()` never passes them, so their names are never shown.
+    /// The `llm-runner` flag that sets this parameter. The frequency and presence penalties have
+    /// no flag here, and `validate()` never passes them, so their names are never shown.
     fileprivate var commandLineFlag: String {
         switch self {
         case .temperature: "--temperature"

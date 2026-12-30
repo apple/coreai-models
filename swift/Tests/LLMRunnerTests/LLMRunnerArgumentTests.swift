@@ -397,7 +397,7 @@ struct LLMRunnerArgumentTests {
     func refusesOutOfRangeSamplingFlags() throws {
         let cases: [(flags: [String], flag: String)] = [
             (["--temperature=-1"], "--temperature"),
-            (["--top-k", "0"], "--top-k"),
+            (["--top-k=-1"], "--top-k"),
             (["--top-p", "1.5"], "--top-p"),
             (["--min-p", "0"], "--min-p"),
             (["--repetition-penalty", "1.2", "--repetition-penalty-window", "0"], "--repetition-penalty-window"),
@@ -414,5 +414,10 @@ struct LLMRunnerArgumentTests {
         #expect(throws: Never.self) {
             try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--temperature", "0", "--top-p", "1"])
         }
+
+        // 0 means "no top-k" on a latent-reasoning bundle, so it parses and only a plain bundle refuses it.
+        let noTopK = try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--top-k", "0"])
+        #expect(noTopK.latentReasoningRunProblem(speculating: false) == nil)
+        #expect(noTopK.plainDecodingProblem(speculating: false)?.contains("--top-k must be > 0") == true)
     }
 }
