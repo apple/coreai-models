@@ -26,9 +26,9 @@ import Tokenizers
 /// evals; `auto` applies a rewrite only where one was measured.
 public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
     /// Decide per model from the chat template and vocabulary (`ToolHistoryRendering.resolve`). Applies
-    /// `markers,response` only to the measured case: the template drops `tool_calls`, renders role `tool` as a user
-    /// turn, and the vocabulary has a one-token `<tool_response>` pair (SmolLM3). Every other model resolves to
-    /// `template`, so its prompts are unchanged.
+    /// `markers,response` only to the measured case: the model writes JSON tool calls between markers, and the
+    /// template drops `tool_calls`, renders role `tool` as a plain user turn, and the vocabulary has a one-token
+    /// `<tool_response>` pair (SmolLM3). Every other model resolves to `template`, so its prompts are unchanged.
     case auto
     /// No rewrite: pass `tool_calls` and role `tool` messages to the chat template as the client sent them.
     case template
@@ -128,13 +128,19 @@ public struct ToolHistoryRendering: Sendable, Equatable {
             probeFailure = "\(error)"
         }
 
-        // Explicit modes: write what the flags say, whatever the template does.
+        // Explicit modes: write what the flags say, except a result wrap the template already writes, which would
+        // wrap each result twice.
         func explicit(writesCalls: Bool, writesResults: Bool) -> ToolHistoryRendering {
+            let templateWrapsResults = probe?.templateWrapsResults ?? false
             let callMarkers = writesCalls ? callPair : nil
-            let responseMarkers = writesResults ? (resultPair ?? responsePairs[0]) : nil
+            let responseMarkers = writesResults && !templateWrapsResults ? (resultPair ?? responsePairs[0]) : nil
             var reason = "explicit"
             if writesCalls && callPair == nil { reason += "; no JSON tool-call markers, calls stay in the template" }
-            if writesResults && resultPair == nil { reason += "; no one-token <tool_response>, written as text" }
+            if writesResults && templateWrapsResults {
+                reason += "; the template already wraps tool results, left to it"
+            } else if writesResults && resultPair == nil {
+                reason += "; no one-token <tool_response>, written as text"
+            }
             if let probe, callMarkers != nil, probe.templateRendersCalls {
                 reason += "; warning: the template also renders tool_calls, they are dropped"
             }

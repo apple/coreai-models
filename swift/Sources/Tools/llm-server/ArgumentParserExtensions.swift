@@ -59,8 +59,9 @@ extension ToolHistoryMode: ExpressibleByArgument {
     public static var allValueDescriptions: [String: String] {
         [
             ToolHistoryMode.auto.rawValue:
-                "markers,response for templates that drop past tool calls and have a one-token "
-                + "<tool_response> (SmolLM3); template for every other model. The startup log prints the choice.",
+                "markers,response when the model writes JSON tool calls between markers, its template drops "
+                + "past tool calls and renders tool results as plain user turns, and <tool_response> is one token "
+                + "(SmolLM3); template otherwise. The startup log prints the choice.",
             ToolHistoryMode.template.rawValue:
                 "No rewrite: the chat template renders tool_calls and role tool messages as the client sent them.",
         ]

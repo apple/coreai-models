@@ -63,7 +63,7 @@ struct LLMServerArgumentTests {
     func toolHistoryHelpListsPublicValues() {
         let help = LLMServer.helpMessage(columns: 1000).replacingOccurrences(
             of: " +", with: " ", options: .regularExpression)
-        #expect(help.contains("auto - markers,response for templates that drop past tool calls"))
+        #expect(help.contains("auto - markers,response when the model writes JSON tool calls between markers"))
         #expect(help.contains("template - No rewrite"))
         #expect(!help.contains("markers -"))
         #expect(!help.contains("response -"))

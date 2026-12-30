@@ -338,4 +338,15 @@ struct ToolHistoryRenderingTests {
         #expect(resolved.callMarkers == callPair)
         #expect(resolved.summary.contains("warning: the template also renders tool_calls"))
     }
+
+    @Test("An explicit response mode leaves results to a template that already wraps them")
+    func explicitResponseOnWrappingTemplate() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.rendersHistory,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let resolved = ToolHistoryRendering.resolve(
+            mode: .response, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(resolved.responseMarkers == nil)
+        #expect(resolved.summary.contains("the template already wraps tool results"))
+    }
 }
