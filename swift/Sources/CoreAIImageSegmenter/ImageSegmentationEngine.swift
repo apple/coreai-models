@@ -943,7 +943,7 @@ public struct CoreAISegmentationEngine {
         var hasher = Hasher()
         hasher.combine(imageArray.shape)
         hasher.combine(String(describing: imageArray.scalarType))
-        imageArray.rawView().withUnsafeBytes { bytes, _, _ in
+        imageArray.rawView().bytes.withUnsafeBytes { bytes in
             hasher.combine(bytes.count)
             for byte in bytes {
                 hasher.combine(byte)
