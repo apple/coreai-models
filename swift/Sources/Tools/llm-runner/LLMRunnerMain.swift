@@ -2085,8 +2085,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             case .auto: visionConfig.includeImageInfo
             }
         guard shouldIncludeInfo,
-            let ciImage = CIImage(
-                contentsOf: URL(fileURLWithPath: imagePath), options: [.applyOrientationProperty: true])
+            let ciImage = ImagePreprocessor.loadCIImage(contentsOf: URL(fileURLWithPath: imagePath))
         else { return displayPrompt }
         let w = Int(ciImage.extent.width)
         let h = Int(ciImage.extent.height)
