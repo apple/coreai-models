@@ -1070,31 +1070,16 @@ public final class CoreAISequentialEngine: MultimodalInferenceEngine, Idempotent
         precondition(
             tokenIndex >= 0 && tokenIndex <= session.processedTokenCount,
             "reset(to: \(tokenIndex)) out of range [0, \(session.processedTokenCount)]")
-        if let refusal = Self.resetRefusal(
-            to: tokenIndex, processed: session.processedTokenCount,
-            hasNonTruncatableStates: session.hasNonTruncatableStates, ringCapacity: slidingRingCapacity)
-        {
-            throw refusal
+        guard session.store.canRewind(from: session.processedTokenCount, to: tokenIndex, alignment: 1) else {
+            throw InferenceRuntimeError.invalidState(
+                session.hasNonTruncatableStates
+                    ? "Partial reset is not supported for hybrid models with recurrent state. "
+                        + "Use reset(to: 0) and replay the prefix."
+                    : "Partial reset to \(tokenIndex) would read sliding-ring slots that have been "
+                        + "overwritten. Use reset(to: 0) and replay the prefix.")
         }
         session.tokenBox.cancelActive()
         internalReset(to: tokenIndex, sessionState: session)
-    }
-
-    /// Why `reset(to: target)` refuses, or nil when it can rewind there.
-    static func resetRefusal(
-        to target: Int, processed: Int, hasNonTruncatableStates: Bool, ringCapacity: Int?
-    ) -> InferenceRuntimeError? {
-        if target != 0 && hasNonTruncatableStates {
-            return .invalidState(
-                "Partial reset is not supported for hybrid models with recurrent state. "
-                    + "Use reset(to: 0) and replay the prefix.")
-        }
-        if !StateHandlerFactory.ringRewindIsSafe(from: processed, to: target, ringCapacity: ringCapacity) {
-            return .invalidState(
-                "Partial reset to \(target) would read sliding-ring slots that have been "
-                    + "overwritten. Use reset(to: 0) and replay the prefix.")
-        }
-        return nil
     }
 
     /// Internal reset without cancelling the active generation token.

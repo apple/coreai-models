@@ -65,26 +65,6 @@ struct GenerationSessionStateTests {
                 "hybrid=\(hybrid) ring=\(String(describing: ring)) processed=\(processed) target=\(target)")
         }
     }
-
-    @Test("canRewind agrees with reset(to:)")
-    func canRewindMatchesReset() {
-        for hybrid in [false, true] {
-            for ring in [nil, 4] as [Int?] {
-                let store = makeSessionState(hasNonTruncatableStates: hybrid, ringCapacity: ring).store
-                for processed in 0...8 {
-                    for target in 0...processed {
-                        let resets =
-                            CoreAISequentialEngine.resetRefusal(
-                                to: target, processed: processed, hasNonTruncatableStates: hybrid,
-                                ringCapacity: ring) == nil
-                        #expect(
-                            store.canRewind(from: processed, to: target, alignment: 1) == resets,
-                            "hybrid=\(hybrid) ring=\(String(describing: ring)) \(processed)->\(target)")
-                    }
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Single-Active-Generation Contract (model-free)

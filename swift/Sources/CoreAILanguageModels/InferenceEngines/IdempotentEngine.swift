@@ -10,7 +10,8 @@ package protocol SessionStateStore: AnyObject {
     /// Whether the store holds recurrent state that cannot be rewound partway.
     var hasNonTruncatableStates: Bool { get }
     /// Whether the states, with `processed` positions written, can be rewound to `target`, when the
-    /// forward that restarts there runs in batches of `alignment` positions.
+    /// forward that restarts there runs in batches of `alignment` positions. Ask only when
+    /// `target < processed`: an extension is no rewind, yet a hybrid store answers false for it.
     func canRewind(from processed: Int, to target: Int, alignment: Int) -> Bool
     /// Clears every state, as for a restart at position 0.
     func reset()
