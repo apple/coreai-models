@@ -109,8 +109,8 @@ struct LLMServer: AsyncParsableCommand {
             "How the model's earlier tool calls and their results are written into the prompt.",
             discussion:
                 "Some chat templates drop earlier tool calls or render tool results as user turns, so the model "
-                + "repeats a call instead of answering. markers and response write that history in the model's "
-                + "own format.",
+                + "repeats a call instead of answering. auto writes that history in the model's own format "
+                + "where that was measured to help.",
             valueName: "mode"))
     var toolHistory: ToolHistoryMode = .auto
 

@@ -21,6 +21,9 @@ import Tokenizers
 ///   from a user message.
 ///
 /// `markers,response` applies both.
+///
+/// `markers`, `response` and `markers,response` force a rendering on any model. They are for measuring campaigns and
+/// evals; `auto` applies a rewrite only where one was measured.
 public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
     /// Decide per model from the chat template and vocabulary (`ToolHistoryRendering.resolve`). Applies
     /// `markers,response` only to the measured case: the template drops `tool_calls`, renders role `tool` as a user

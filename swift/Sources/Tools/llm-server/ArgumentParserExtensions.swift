@@ -50,6 +50,12 @@ extension ToolHistoryMode: ExpressibleByArgument {
         }
     }
 
+    // markers, response and markers,response still parse but stay out of --help: they force one rendering on
+    // any model, for measuring campaigns and evals that A/B it against auto and template.
+    public static var allValueStrings: [String] {
+        [ToolHistoryMode.auto.rawValue, ToolHistoryMode.template.rawValue]
+    }
+
     public static var allValueDescriptions: [String: String] {
         [
             ToolHistoryMode.auto.rawValue:
@@ -57,12 +63,6 @@ extension ToolHistoryMode: ExpressibleByArgument {
                 + "<tool_response> (SmolLM3); template for every other model. The startup log prints the choice.",
             ToolHistoryMode.template.rawValue:
                 "No rewrite: the chat template renders tool_calls and role tool messages as the client sent them.",
-            ToolHistoryMode.markers.rawValue:
-                "Write each past tool call into the assistant text between the model's tool-call markers "
-                + "(e.g. <tool_call>...</tool_call>), as the model wrote it. JSON tool-call dialects only.",
-            ToolHistoryMode.response.rawValue:
-                "Wrap each tool result in <tool_response>...</tool_response> so it is not read as a user turn.",
-            ToolHistoryMode.markersAndResponse.rawValue: "Both markers and response.",
         ]
     }
 }

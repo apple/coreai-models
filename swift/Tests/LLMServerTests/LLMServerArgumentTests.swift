@@ -58,12 +58,13 @@ struct LLMServerArgumentTests {
         }
     }
 
-    @Test("--help describes every --tool-history value")
-    func toolHistoryHelpListsEachValue() {
-        let help = LLMServer.helpMessage()
-        for mode in ToolHistoryMode.allCases {
-            #expect(help.contains(mode.rawValue))
-            #expect(ToolHistoryMode.allValueDescriptions[mode.rawValue] != nil)
-        }
+    @Test("--help lists auto and template, and leaves the forcing modes out")
+    func toolHistoryHelpListsPublicValues() {
+        let help = LLMServer.helpMessage(columns: 1000).replacingOccurrences(
+            of: " +", with: " ", options: .regularExpression)
+        #expect(help.contains("auto - markers,response for templates that drop past tool calls"))
+        #expect(help.contains("template - No rewrite"))
+        #expect(!help.contains("markers -"))
+        #expect(!help.contains("response -"))
     }
 }
