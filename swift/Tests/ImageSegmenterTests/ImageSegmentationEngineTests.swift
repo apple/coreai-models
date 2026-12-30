@@ -13,9 +13,26 @@ import Testing
 
 @Suite("CoreAISegmentationEngine")
 struct CoreAISegmentationEngineTests {
+    @Test("image feature cache keys include shape and values")
+    func imageFeatureCacheKey() {
+        var first = NDArray(shape: [1, 2], scalarType: .float32)
+        fillFloatNDArray(&first, with: [1, 2])
+        var same = NDArray(shape: [1, 2], scalarType: .float32)
+        fillFloatNDArray(&same, with: [1, 2])
+        var different = NDArray(shape: [1, 2], scalarType: .float32)
+        fillFloatNDArray(&different, with: [1, 3])
+        let cache = CoreAISegmentationEngine.ImageFeatureCache()
+        let firstKey = CoreAISegmentationEngine.imageCacheKey(first)
+        #expect(firstKey == CoreAISegmentationEngine.imageCacheKey(same))
+        #expect(firstKey != CoreAISegmentationEngine.imageCacheKey(different))
+        #expect(cache.get(firstKey) == nil)
+        cache.set(firstKey, features: first)
+        #expect(cache.get(firstKey) != nil)
+        #expect(cache.get(CoreAISegmentationEngine.imageCacheKey(different)) == nil)
+    }
+
     // MARK: - Input name discovery
 
-    @Test("findImageInputName: matches 'pixel' and 'image' variants")
     func findImageInputName() {
         #expect(ModelIONameResolver.findImageInputName(in: ["pixel_values", "input_ids"]) == "pixel_values")
         #expect(ModelIONameResolver.findImageInputName(in: ["text_tokens", "image_input"]) == "image_input")
