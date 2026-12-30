@@ -387,6 +387,29 @@ def concat_window_causal_mask(
     return torch.cat([ring_mask, new_mask], dim=-1)
 
 
+def linear_window_causal_mask(
+    query_len: int,
+    key_len: int,
+    offset: int,
+    window_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Sliding-window causal mask for a linear KV cache that holds positions ``0..key_len-1``.
+
+    Companion to :class:`KVCache` reads, where SDPA's own ``window_size`` is not used: row ``i``
+    is the query at ``offset + i`` and it attends key ``p`` iff ``0 <= q - p < window_size`` (the
+    window includes the query). Every operand is a tensor (one ``arange`` and a ``narrow``): the
+    bundled runtime's sub kernel rejects a tensor minus a sym int, which SDPA's window builds.
+
+    Returns a bool mask ``[query_len, key_len]`` (True = attend).
+    """
+    positions = torch.arange(key_len, device=device)
+    q_pos = positions.narrow(0, offset, query_len).unsqueeze(-1)  # (query_len, 1)
+    k_pos = positions.unsqueeze(0)  # (1, key_len)
+    diff = q_pos - k_pos
+    return (diff >= 0) & (diff < window_size)
+
+
 class RingKVCache:
     """Fixed-size ring KV cache for sliding-window layers; writes at position % capacity.
 

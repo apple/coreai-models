@@ -14,42 +14,43 @@ Covers the VLM-specific classes added for vision-language support:
 All tests use small configs with random weights — no HF downloads.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from coreai_models.models.macos.muse_glimmer import MuseGlimmerForCausalLMEmbeddings
-from coreai_models.models.macos.muse_glimmer_vision import MuseGlimmerVisionModel
+from coreai_models.models.macos.muse_glimmer_vision import (
+    MuseGlimmerVisionModel,
+    VisionPatchEmbedder,
+    _check_supported_vision_config,
+)
 from coreai_models.primitives.macos.cache import KVCache
 from coreai_models.vlm.export import EmbedTokensNormed
 
+from .._tiny_muse_glimmer import (
+    LONG_TURNS,
+    muse_caches,
+    normed_embeddings,
+    published_config,
+    random_tiny_muse_glimmer,
+    run_embeds_schedule_eager,
+    run_schedule_eager,
+    swift_schedule,
+    tiny_muse_glimmer_1_5_config,
+)
+
 
 def _make_glimmer_config(**overrides) -> SimpleNamespace:
-    """Minimal Muse Glimmer config for fast unit tests (tiny dims)."""
-    defaults = dict(
-        hidden_size=64,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+    """The tiny published-1.5 config with two layers: one sliding, one NoPE full attention."""
+    two_layers = dict(
         num_hidden_layers=2,
-        intermediate_size=128,
-        vocab_size=200,
-        max_position_embeddings=32,
-        head_dim=16,
-        attention_bias=False,
-        hidden_activation="silu",
-        rms_norm_eps=1e-5,
-        sliding_window=8,
-        final_logit_softcapping=20.0,
-        tie_word_embeddings=False,
-        output_multiplier=0.196,
-        post_norm_eps=1e-8,
-        qk_scale_factor=3.87,
         layer_types=["sliding_attention", "full_attention"],
         layer_rope_theta=[500000, 0],
     )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
+    return tiny_muse_glimmer_1_5_config(**(two_layers | overrides))
 
 
 class TestMuseGlimmerForCausalLMEmbeddings:
@@ -62,7 +63,8 @@ class TestMuseGlimmerForCausalLMEmbeddings:
         config = _make_glimmer_config(
             num_hidden_layers=1,
             layer_types=[layer_type],
-            layer_rope_theta=[500000],
+            # Full-attention layers are NoPE in the published checkpoint.
+            layer_rope_theta=[0 if layer_type == "full_attention" else 500000],
         )
         model = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu").float().eval()
         for parameter in model.parameters():
@@ -124,7 +126,12 @@ class TestMuseGlimmerForCausalLMEmbeddings:
 
     def test_mutate_state_dict_drops_embed_tokens(self):
         """_mutate_state_dict should remove embed_tokens keys (they belong in embed.aimodel)."""
-        config = _make_glimmer_config(num_hidden_layers=1, tie_word_embeddings=False)
+        config = _make_glimmer_config(
+            num_hidden_layers=1,
+            tie_word_embeddings=False,
+            layer_types=["sliding_attention"],
+            layer_rope_theta=[500000],
+        )
         model = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu")
 
         sd = {
@@ -140,7 +147,12 @@ class TestMuseGlimmerForCausalLMEmbeddings:
 
     def test_mutate_state_dict_promotes_embed_when_tied(self):
         """With tie_word_embeddings, embed_tokens should become lm_head.weight."""
-        config = _make_glimmer_config(num_hidden_layers=1, tie_word_embeddings=True)
+        config = _make_glimmer_config(
+            num_hidden_layers=1,
+            tie_word_embeddings=True,
+            layer_types=["sliding_attention"],
+            layer_rope_theta=[500000],
+        )
         model = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu")
 
         sd = {
@@ -153,34 +165,33 @@ class TestMuseGlimmerForCausalLMEmbeddings:
         assert all("embed_tokens" not in k for k in sd)
 
 
+def _tiny_vision_model() -> MuseGlimmerVisionModel:
+    """A small vision model (4x4 position table, 14-pixel patches) with random weights."""
+    return MuseGlimmerVisionModel(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        patch_size=14,
+        patch_temporal=2,
+        merge_size=2,
+        pos_emb_height=4,
+        pos_emb_width=4,
+        layer_norm_eps=1e-5,
+        rope_theta=10000.0,
+        out_hidden_size=32 * 4,  # hidden_size * merge_size^2
+        projector_hidden_size=32,
+        text_hidden_size=64,
+        rms_norm_eps=1e-5,
+    ).eval()
+
+
 class TestMuseGlimmerVisionModel:
     """Test the ViT-G/14 vision encoder + multi-modal projector."""
 
-    def _make_tiny_vision_model(self) -> MuseGlimmerVisionModel:
-        """Create a small vision model with random weights for testing."""
-        return MuseGlimmerVisionModel(
-            # Tiny encoder config
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            patch_size=14,
-            patch_temporal=2,
-            merge_size=2,
-            pos_emb_height=4,
-            pos_emb_width=4,
-            layer_norm_eps=1e-5,
-            rope_theta=10000.0,
-            # Tiny projector config
-            out_hidden_size=32 * 4,  # hidden_size * merge_size^2 = 32 * 4
-            projector_hidden_size=32,
-            text_hidden_size=64,
-            rms_norm_eps=1e-5,
-        ).eval()
-
     def test_forward_produces_finite_output(self):
         """Forward with random pixel_values should produce finite image features."""
-        model = self._make_tiny_vision_model()
+        model = _tiny_vision_model()
         # Image size must match the grid: pos_emb_height * patch_size = 4 * 14 = 56
         image_size = 4 * 14  # 56x56
         pixel_values = torch.randn(1, 3, image_size, image_size)
@@ -195,7 +206,7 @@ class TestMuseGlimmerVisionModel:
 
     def test_patchify_shape(self):
         """Patchify should produce the right number of patches."""
-        model = self._make_tiny_vision_model()
+        model = _tiny_vision_model()
         image_size = 4 * 14  # 56
         pixel_values = torch.randn(1, 3, image_size, image_size)
 
@@ -209,7 +220,7 @@ class TestMuseGlimmerVisionModel:
 
     def test_output_is_normalized(self):
         """Vision output should be RMSNorm'd (perception norm) with controlled magnitude."""
-        model = self._make_tiny_vision_model()
+        model = _tiny_vision_model()
         image_size = 4 * 14
         pixel_values = torch.randn(1, 3, image_size, image_size)
 
@@ -316,3 +327,95 @@ class TestBuildReferenceInputs:
         )
         assert k.shape == expected
         assert v.shape == expected
+
+
+def test_embeddings_decoder_matches_the_ring_decoder_past_4096_positions():
+    """Long context: the VL decoder's SDPA window over one linear cache, on the unaligned
+    2048-token chunks Swift uses for a long VL prompt (one chunk spans 32 windows), against the
+    text decoder's ring on ring-aligned chunks, through 4197 positions with a 64-key window."""
+    config = tiny_muse_glimmer_1_5_config()
+    text = random_tiny_muse_glimmer(config)
+    vl = MuseGlimmerForCausalLMEmbeddings(config, model_device="cpu").float().eval()
+    vl.load_state_dict({k: v for k, v in text.state_dict().items() if "embed_tokens" not in k})
+    ring_steps = swift_schedule(LONG_TURNS, ring=config.sliding_window)
+    total = ring_steps[-1].end
+    generator = torch.Generator().manual_seed(1)
+    input_ids = torch.randint(0, config.vocab_size, (1, total), generator=generator).int()
+    caches = muse_caches(text, config, total, torch.float32)
+    want = run_schedule_eager(text, input_ids, ring_steps, caches)
+    embeds = normed_embeddings(text, input_ids, config.rms_norm_eps)
+    got = run_embeds_schedule_eager(
+        vl, config, embeds, swift_schedule(LONG_TURNS, ring=None), total
+    )
+    assert total > 4096 and torch.isfinite(want).all()
+    torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
+
+def _grid_sample_positions(table, side, grid_h, grid_w, ij):  # type: ignore[no-untyped-def]
+    """HF's position rows: ``F.grid_sample`` (bilinear, align_corners=False, zero padding) of the
+    ``side x side`` table, token ``t`` at ``(pos_w[t % grid_w], pos_h[t // grid_w])`` with ij
+    encoding (1.5) and at the transposed ``(pos_h[t % grid_h], pos_w[t // grid_h])`` without it
+    (1.0), as the mlx and llama.cpp ports do."""
+    pos_h = torch.linspace(-1 + 1 / grid_h, 1 - 1 / grid_h, grid_h)
+    pos_w = torch.linspace(-1 + 1 / grid_w, 1 - 1 / grid_w, grid_w)
+    t = torch.arange(grid_h * grid_w)
+    if ij:
+        x, y = pos_w[t % grid_w], pos_h[t // grid_w]
+    else:
+        x, y = pos_h[t % grid_h], pos_w[t // grid_h]
+    image = table.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0)
+    grid = torch.stack([x, y], dim=-1)[None, None]
+    sampled = F.grid_sample(image, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+    return sampled[0, :, 0].T
+
+
+@pytest.mark.parametrize("use_ij", [True, False], ids=["ij-1.5", "legacy-1.0"])
+@pytest.mark.parametrize("grid", [(2, 6), (5, 3)])
+def test_vision_positions_match_grid_sample_on_non_square_grids(use_ij, grid):
+    torch.manual_seed(0)
+    side, hidden = 4, 8
+    embedder = VisionPatchEmbedder(hidden, 14, 2, side, side, use_ij_pos_encoding=use_ij)
+    grid_h, grid_w = grid
+    patches = torch.zeros(grid_h * grid_w, 2 * 3 * 14 * 14)
+    with torch.no_grad():
+        got = embedder(patches, grid_h, grid_w)  # zero patches: only the position rows
+    table = embedder.position_embedding_table.weight.detach()
+    want = _grid_sample_positions(table, side, grid_h, grid_w, use_ij)
+    torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+def test_vision_refuses_a_grid_larger_than_one_window():
+    with pytest.raises(NotImplementedError, match="Window attention is not implemented"):
+        _tiny_vision_model()(torch.randn(1, 3, 8 * 14, 4 * 14))
+
+
+@pytest.mark.parametrize("release", ["1.5", "1.0"])
+def test_vision_config_check_accepts_the_published_configs(release):
+    _check_supported_vision_config(published_config(release))
+
+
+@pytest.mark.parametrize(
+    "path, value, match",
+    [
+        (("vision_config", "hidden_act"), "gelu_pytorch_tanh", "vision_config.hidden_act"),
+        (("projector_hidden_act",), "silu", "projector_hidden_act"),
+        (
+            ("vision_config", "rope_parameters", "rope_type"),
+            "yarn",
+            "vision_config.rope_parameters.rope_type",
+        ),
+        (("vision_config", "layer_types", 3), "chunked_attention", "layer_types"),
+    ],
+    ids=["hidden_act", "projector_hidden_act", "rope_type", "layer_types"],
+)
+def test_vision_from_pretrained_refuses_a_mutated_published_config(tmp_path, path, value, match):
+    """``from_pretrained`` checks the config before it reads any weights."""
+    raw = published_config("1.5")
+    target = raw
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match=match) as info:
+        MuseGlimmerVisionModel.from_pretrained(str(tmp_path))
+    assert repr(value) in str(info.value)

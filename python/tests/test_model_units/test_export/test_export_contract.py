@@ -553,7 +553,12 @@ class TestRegisteredModelsSatisfyTheContract:
                 if entry.hf_config_attr and hasattr(raw, entry.hf_config_attr)
                 else raw
             )
-            cfg.num_hidden_layers = 2
+            if hasattr(cfg, "layer_rope_theta"):
+                # Muse Glimmer's per-layer lists must follow num_hidden_layers, so the 2-layer
+                # trace goes through its own --num-layers override.
+                cfg = entry.macos_class._get_reauthored_config(cfg, num_layers=2)
+            else:
+                cfg.num_hidden_layers = 2
             cfg.max_position_embeddings = MAX_CONTEXT_LENGTH
             m = entry.macos_class(cfg, model_device="meta")
 

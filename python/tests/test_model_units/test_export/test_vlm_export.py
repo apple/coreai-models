@@ -5,11 +5,15 @@
 
 """Tests for StaticVisionEncoder grid_t / num_frames handling."""
 
+import json
+
 import pytest
 import torch
 import torch.nn as nn
 
-from coreai_models.vlm.export import StaticVisionEncoder
+from coreai_models.vlm.export import SUPPORTED_MODELS, StaticVisionEncoder
+
+from ..test_models._tiny_muse_glimmer import MUSE_GLIMMER_1_5_DIR
 
 
 class _FakeVisualModel(nn.Module):
@@ -73,3 +77,18 @@ class TestStaticVisionEncoderGridT:
         pixels = torch.randn(1, 3 * 4, 32, 32)
         patches = enc._patchify(pixels)
         assert patches.shape == (enc.num_patches, enc.patch_dim)
+
+
+def test_muse_glimmer_1_5_vl_preset_matches_the_published_config():
+    spec = SUPPORTED_MODELS["muse-glimmer-1.5-vl"]
+    config = json.loads((MUSE_GLIMMER_1_5_DIR / "config.json").read_text())
+    vision = config["vision_config"]
+    assert spec.family == "muse_glimmer"
+    assert spec.image_token_id == config["image_token_id"]
+    assert spec.patch_size == vision["patch_size"]
+    assert (spec.spatial_merge_size, spec.temporal_patch_size) == (
+        vision["merge_size"],
+        vision["patch_temporal"],
+    )
+    # One attention window: the vision export has no window partitioning.
+    assert spec.image_size == vision["pos_emb_height"] * vision["patch_size"]
