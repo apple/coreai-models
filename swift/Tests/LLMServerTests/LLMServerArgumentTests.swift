@@ -52,7 +52,10 @@ struct LLMServerArgumentTests {
                 try LLMServer.parse(["--model", "bundle", "--tool-history", both]).toolHistory == .markersAndResponse)
         }
         #expect(try LLMServer.parse(["--model", "bundle", "--tool-history", "Template"]).toolHistory == .template)
-        for bad in ["foo", "markers+response", "markers,template", "markers,markers", "auto,response"] {
+        for bad in [
+            "foo", "markers+response", "markers,template", "markers,markers", "auto,response", "auto,", ",template",
+            "a u t o",
+        ] {
             #expect(throws: (any Error).self) {
                 try LLMServer.parse(["--model", "bundle", "--tool-history", bad])
             }
@@ -63,7 +66,7 @@ struct LLMServerArgumentTests {
     func toolHistoryHelpListsPublicValues() {
         let help = LLMServer.helpMessage(columns: 1000).replacingOccurrences(
             of: " +", with: " ", options: .regularExpression)
-        #expect(help.contains("auto - markers,response when the model writes JSON tool calls between markers"))
+        #expect(help.contains("auto - Writes past calls in the model's tool-call markers"))
         #expect(help.contains("template - No rewrite"))
         #expect(!help.contains("markers -"))
         #expect(!help.contains("response -"))

@@ -18,12 +18,24 @@ enum ToolHistoryTemplates {
         + "{% if m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
         + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
 
-    /// Drops `tool_calls` like `dropsCalls`, but wraps each tool result itself.
-    static let dropsCallsWrapsResults =
+    /// Renders each past call but renders role `tool` as a plain user turn.
+    static let rendersCallsToolAsUser =
+        "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
+        + "{% if m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
+        + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}"
+        + "{% for tc in m.tool_calls or [] %}<tool_call>\n{{ tc.function | tojson }}\n</tool_call>{% endfor %}"
+        + "<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// Drops `tool_calls` and renders role `tool` as its own turn.
+    static let dropsCallsToolTurn =
         "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
         + "{% if m.role == 'user' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
-        + "{% elif m.role == 'tool' %}<|im_start|>user\n<tool_response>\n{{ c }}\n</tool_response><|im_end|>\n"
+        + "{% elif m.role == 'tool' %}<|im_start|>tool\n{{ c }}<|im_end|>\n"
         + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// `dropsCalls` with `<tool_response>` in fixed text, which is not a wrap.
+    static let dropsCallsMarkerInPreamble =
+        "Results arrive as <tool_response>...</tool_response>.\n" + dropsCalls
 
     /// `dropsCalls` plus a system turn, for dialects that inject tools into the system message.
     static let dropsCallsWithSystem =
@@ -166,6 +178,15 @@ struct ToolHistoryRenderingTests {
         #expect(out[0]["tool_call_id"] as? String == "c1")
     }
 
+    @Test("apply wraps a tool result whose content is a parts array")
+    func applyWrapsPartsResult() throws {
+        let parts: [[String: any Sendable]] = [["type": "text", "text": "18C"]]
+        let messages: [[String: any Sendable]] = [["role": "tool", "tool_call_id": "c1", "content": parts]]
+        let out = rendering.apply(messages, calls: [:])
+        let content = try #require(out[0]["content"] as? [[String: any Sendable]])
+        #expect(content.map { $0["text"] as? String } == ["<tool_response>\n", "18C", "\n</tool_response>"])
+    }
+
     @Test("apply keeps consecutive tool results as separate turns, each wrapped")
     func applyKeepsConsecutiveResults() {
         let messages: [[String: any Sendable]] = [
@@ -212,32 +233,29 @@ struct ToolHistoryRenderingTests {
     }
 
     // Only the measured case rewrites: a template that drops calls is not enough without the one-token pair.
-    @Test("auto on a template that drops calls, without the response pair, is the template")
+    @Test("auto without the measured case is the template")
     func autoSmolWithoutPair() async throws {
-        let tokenizer = try await ToolHistoryTemplates.tokenizer(
-            ToolHistoryTemplates.dropsCalls, tokens: ToolHistoryTemplates.callMarkers)
-        let resolved = ToolHistoryRendering.resolve(
-            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
-        #expect(!resolved.rewritesAnything)
-        #expect(resolved.summary.hasPrefix("auto -> template ("))
-    }
+        // The second case is the Phi-4-mini shape: drops calls, `<|tool_call|>` markers, no one-token response pair.
+        let cases: [(tokens: [String], detection: ToolCallDetection)] = [
+            (ToolHistoryTemplates.callMarkers, ToolHistoryTemplates.detection),
+            (
+                ["<|tool_call|>", "<|/tool_call|>", "<|tool_response|>"],
+                ToolCallDetection(
+                    openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json,
+                    toolsInSystemMessage: true)
+            ),
+        ]
+        for (tokens, detection) in cases {
+            let tokenizer = try await ToolHistoryTemplates.tokenizer(ToolHistoryTemplates.dropsCalls, tokens: tokens)
+            let resolved = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: detection)
+            #expect(!resolved.rewritesAnything)
+            #expect(resolved.summary.hasPrefix("auto -> template ("))
+            #expect(resolved.summary.contains("no one-token <tool_response>"))
 
-    // Phi-4-mini shape: drops calls and has `<|tool_call|>` markers, but no one-token `<tool_response>` pair.
-    // Under the earlier rule (drops calls alone) this resolved to markers, which was never measured.
-    @Test("auto on a Phi-4-mini shape (drops calls, no one-token response pair) is the template")
-    func autoPhiShapeIsTemplate() async throws {
-        let tokenizer = try await ToolHistoryTemplates.tokenizer(
-            ToolHistoryTemplates.dropsCalls, tokens: ["<|tool_call|>", "<|/tool_call|>", "<|tool_response|>"])
-        let phi = ToolCallDetection(
-            openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json, toolsInSystemMessage: true)
-        let resolved = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: phi)
-        #expect(!resolved.rewritesAnything)
-        #expect(resolved.summary.hasPrefix("auto -> template ("))
-        #expect(resolved.summary.contains("no one-token <tool_response>"))
-
-        // The explicit mode still writes the Phi markers, for a measurement.
-        let markers = ToolHistoryRendering.resolve(mode: .markers, tokenizer: tokenizer, detection: phi)
-        #expect(markers.mode == .markers)
+            // The explicit mode still writes the model's markers, for a measurement.
+            let markers = ToolHistoryRendering.resolve(mode: .markers, tokenizer: tokenizer, detection: detection)
+            #expect(markers.mode == .markers)
+        }
     }
 
     @Test("mode is the resolved mode, never auto")
@@ -248,15 +266,28 @@ struct ToolHistoryRenderingTests {
         #expect(rendering.mode == .markersAndResponse)
     }
 
-    @Test("auto on a template that drops calls but wraps results itself is the template")
-    func autoWrappedResultsIsTemplate() async throws {
+    @Test(
+        "auto stays template when any one guard fails",
+        arguments: [ToolHistoryTemplates.rendersCallsToolAsUser, ToolHistoryTemplates.dropsCallsToolTurn])
+    func autoStaysTemplate(template: String) async throws {
         let tokenizer = try await ToolHistoryTemplates.tokenizer(
-            ToolHistoryTemplates.dropsCallsWrapsResults,
-            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+            template, tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
         let resolved = ToolHistoryRendering.resolve(
             mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
         #expect(!resolved.rewritesAnything)
-        #expect(resolved.summary.contains("template wraps tool results"))
+    }
+
+    @Test("A <tool_response> in fixed template text is not a wrap")
+    func fixedMarkerTextIsNotAWrap() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCallsMarkerInPreamble,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let auto = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(auto.callMarkers == callPair && auto.responseMarkers == responsePair)
+        let response = ToolHistoryRendering.resolve(
+            mode: .response, tokenizer: tokenizer, detection: ToolHistoryTemplates.detection)
+        #expect(response.responseMarkers == responsePair)
     }
 
     @Test("Mistral-style and missing JSON call markers are never written, in auto or explicit markers")
@@ -308,7 +339,7 @@ struct ToolHistoryRenderingTests {
         #expect(!resolved.rewritesAnything)
     }
 
-    @Test("Explicit modes write what they name, whatever the template does")
+    @Test("Explicit modes write what they name")
     func explicitModes() async throws {
         let tokenizer = try await ToolHistoryTemplates.tokenizer(
             ToolHistoryTemplates.dropsCalls,

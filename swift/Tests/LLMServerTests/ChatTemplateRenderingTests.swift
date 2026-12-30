@@ -50,7 +50,7 @@ struct ChatTemplateRenderingTests {
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = try tokenizeMessages(
             request.messages, tools: request.tools, reasoningEffort: reasoningEffort, tokenizer: tokenizer,
-            toolCallDetection: nil, toolHistory: .template, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
+            toolCallDetection: nil, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
         return tokenizer.decode(tokens: tokens)
     }
 
@@ -101,8 +101,7 @@ struct ChatTemplateRenderingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = try tokenizeMessages(
-            request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil,
-            toolHistory: .template)
+            request.messages, reasoningEffort: "none", tokenizer: tokenizer, toolCallDetection: nil)
         // swift-jinja 3 prints a boolean as Python Jinja does.
         #expect(tokenizer.decode(tokens: tokens) == expectedMessages + "thinking=False")
     }
@@ -331,14 +330,11 @@ struct ChatTemplateRenderingTests {
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
 
         let rendered = try tokenizeMessages(
-            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil,
-            toolHistory: .template)
+            request.messages, reasoningEffort: "low", tokenizer: tokenizer, toolCallDetection: nil)
         #expect(tokenizer.decode(tokens: rendered) == "[user]Hi")
 
         let error = #expect(throws: ServerError.self) {
-            try tokenizeMessages(
-                request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil,
-                toolHistory: .template)
+            try tokenizeMessages(request.messages, reasoningEffort: "off", tokenizer: tokenizer, toolCallDetection: nil)
         }
         #expect(error?.isBadRequest == true)
         #expect(error?.localizedDescription == "the chat template refused the request: Unknown reasoning_effort: off")
@@ -374,8 +370,7 @@ struct ChatTemplateRenderingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let mistral = ToolCallDetection(openMarker: "[TOOL_CALLS]", closeMarker: "\n", format: .json)
-        let tokens = try tokenizeMessages(
-            request.messages, tokenizer: tokenizer, toolCallDetection: mistral, toolHistory: .template)
+        let tokens = try tokenizeMessages(request.messages, tokenizer: tokenizer, toolCallDetection: mistral)
         #expect(tokenizer.decode(tokens: tokens) == "[user]Weather?[CALL lab12cd34][RESULT lab12cd34]sunny")
     }
 
@@ -395,6 +390,13 @@ struct ChatTemplateRenderingTests {
         "{% for m in messages %}{% set c = m.content if m.content is string else '' %}"
         + "{% if m.role == 'user' or m.role == 'tool' %}<|im_start|>user\n{{ c }}<|im_end|>\n"
         + "{% elif m.role == 'assistant' %}<|im_start|>assistant\n{{ c }}<|im_end|>\n{% endif %}{% endfor %}"
+
+    /// Renders each past call in its own markers, as Qwen's template does.
+    private static let rendersCalls =
+        "{% for m in messages %}{% if m.role == 'assistant' and m.tool_calls %}<|im_start|>assistant\n"
+        + "{% for tc in m.tool_calls %}<tool_call>\n{{ tc.function | tojson }}\n</tool_call>{% endfor %}<|im_end|>\n"
+        + "{% elif m.role == 'tool' %}<|im_start|>user\n<tool_response>\n{{ m.content }}\n</tool_response><|im_end|>\n"
+        + "{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}"
 
     /// A weather call and its result, as an agent sends them back.
     private static let weatherHistory = #"""
@@ -431,58 +433,39 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
-    @Test("Mixed-case roles and a developer message keep the past call in markers")
-    func mixedCaseRolesKeepPastCallInMarkers() async throws {
-        let mixedCase = #"""
-            {"model": "m",
-             "messages": [
-               {"role": "developer", "content": "Be terse."},
-               {"role": "user", "content": "What's the weather in Paris?"},
-               {"role": "Assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
-                 "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
-               {"role": "Tool", "tool_call_id": "c1", "content": "18C, sunny"}]}
-            """#
-        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(mixedCase.utf8))
-        let directory = try ByteLevelTokenizerFixture.directory(
-            chatTemplate: Self.dropsCalls,
-            additionalSpecialTokens: [
-                "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
-            ])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
-        let detection = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
-        let toolHistory = ToolHistoryRendering.resolve(mode: .auto, tokenizer: tokenizer, detection: detection)
-
-        let prompt = tokenizer.decode(
-            tokens: try tokenizeMessages(
-                request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: detection,
-                toolHistory: toolHistory))
-        #expect(
-            prompt == """
-                <|im_start|>user\nWhat's the weather in Paris?<|im_end|>\n\
-                <|im_start|>assistant\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>\
-                <|im_end|>\n<|im_start|>user\n<tool_response>\n18C, sunny\n</tool_response><|im_end|>\n
-                """)
-    }
-
     @Test("makeChatPrompt applies the server's resolved tool history")
     func makeChatPromptAppliesToolHistory() async throws {
-        let directory = try ByteLevelTokenizerFixture.directory(
-            chatTemplate: Self.dropsCalls,
-            additionalSpecialTokens: [
-                "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
-            ])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let config = ServerConfig(
-            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
-            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
-            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1, toolHistory: .auto)
-        let state = ServerState(
-            engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+        let state = try await makeToolHistoryState(template: Self.dropsCalls, toolHistory: .auto)
         let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(Self.weatherHistory.utf8))
 
         let prompt = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: "s")
         let text = state.tokenizer.decode(tokens: prompt.tokens)
         #expect(text.contains("<tool_call>") && text.contains("<tool_response>"))
+    }
+
+    /// The fingerprint changes with the rewrite, and not for a template that renders the calls itself.
+    @Test("system_fingerprint changes only when the tool history rewrites the prompts")
+    func fingerprintTracksToolHistory() async throws {
+        let rewritten = try await makeToolHistoryState(template: Self.dropsCalls, toolHistory: .auto)
+        let plain = try await makeToolHistoryState(template: Self.dropsCalls, toolHistory: .template)
+        #expect(rewritten.systemFingerprint != plain.systemFingerprint)
+
+        let renders = try await makeToolHistoryState(template: Self.rendersCalls, toolHistory: .auto)
+        let rendersPlain = try await makeToolHistoryState(template: Self.rendersCalls, toolHistory: .template)
+        #expect(renders.systemFingerprint == rendersPlain.systemFingerprint)
+    }
+
+    /// A server state on `template` with the four tool markers in its vocabulary.
+    private func makeToolHistoryState(template: String, toolHistory: ToolHistoryMode) async throws -> ServerState {
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: template,
+            additionalSpecialTokens: ["<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1, toolHistory: toolHistory)
+        return ServerState(
+            engine: StubImageEngine(), tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
     }
 }

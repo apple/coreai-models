@@ -28,7 +28,7 @@ struct ToolCallingModeTests {
     private static func renderedToolNames(_ tools: [Transcript.ToolDefinition]) throws -> [String] {
         let tokenizer = CapturingTokenizer()
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-            from: [prompt("hi")], using: tokenizer, tools: tools, toolHistory: .template)
+            from: [prompt("hi")], using: tokenizer, tools: tools)
         return (tokenizer.capturedTools ?? []).compactMap { spec in
             ((spec["function"] as? [String: Any])?["name"] as? String) ?? (spec["name"] as? String)
         }

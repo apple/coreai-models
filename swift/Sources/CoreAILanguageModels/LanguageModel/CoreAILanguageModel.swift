@@ -49,9 +49,8 @@ public struct CoreAILanguageModel: LanguageModel {
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
     fileprivate let toolCallDetection: ToolCallDetection?
-    /// How past tool calls and results reach the template: the requested mode, and what it resolved to.
-    fileprivate let toolHistoryMode: ToolHistoryMode
-    fileprivate let toolHistory: ToolHistoryRendering
+    /// How past tool calls and results reach the chat template.
+    let toolHistory: ToolHistoryRendering
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
     fileprivate let resources: ModelResources
@@ -86,8 +85,7 @@ public struct CoreAILanguageModel: LanguageModel {
             samplingConfig: samplingConfig,
             vocabSize: bundle.vocabSize,
             prefillChunkSize: prefillChunkSizeConfig,
-            prefillChunkThreshold: prefillChunkThresholdConfig,
-            toolHistory: toolHistoryMode
+            prefillChunkThreshold: prefillChunkThresholdConfig
         )
     }
 
@@ -117,8 +115,6 @@ public struct CoreAILanguageModel: LanguageModel {
     ///   ``ConstrainedGenerationSession/defaultMaxWhitespaceCount``; `nil` for no limit. The limit
     ///   ends a model that keeps choosing whitespace after the last value, and does not change
     ///   output that stays within it.
-    /// - Parameter toolHistory: How past tool calls and results reach the chat template, as `llm-server`'s
-    ///   `--tool-history`. Defaults to `.auto`; `.template` leaves the template's own rendering.
     /// - Throws: If the asset bundle is invalid or the tokenizer fails to load.
     ///   With `.eager`, also throws on engine-creation failure.
     public init(
@@ -128,8 +124,7 @@ public struct CoreAILanguageModel: LanguageModel {
         kvCacheStrategy: KVCacheStrategy = .auto,
         prefillChunkSize: Int? = nil,
         prefillChunkThreshold: Int? = nil,
-        maxWhitespaceCount: Int? = ConstrainedGenerationSession.defaultMaxWhitespaceCount,
-        toolHistory: ToolHistoryMode = .auto
+        maxWhitespaceCount: Int? = ConstrainedGenerationSession.defaultMaxWhitespaceCount
     ) async throws {
         let bundle = try LanguageModelBundle(at: url)
         let configuration = CoreAIExecutor.Configuration(
@@ -140,8 +135,7 @@ public struct CoreAILanguageModel: LanguageModel {
             samplingConfig: .greedy,
             vocabSize: bundle.vocabSize,
             prefillChunkSize: prefillChunkSize,
-            prefillChunkThreshold: prefillChunkThreshold,
-            toolHistory: toolHistory
+            prefillChunkThreshold: prefillChunkThreshold
         )
         let resources = ModelResources.shared(for: configuration)
 
@@ -172,7 +166,7 @@ public struct CoreAILanguageModel: LanguageModel {
     ) {
         let toolCallDetection = detectToolCallFormat(using: tokenizer)
         let toolHistory = ToolHistoryRendering.resolve(
-            mode: configuration.toolHistory, tokenizer: tokenizer, detection: toolCallDetection)
+            mode: .auto, tokenizer: tokenizer, detection: toolCallDetection)
         let thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.url = configuration.url
         self.variant = configuration.variant
@@ -184,7 +178,6 @@ public struct CoreAILanguageModel: LanguageModel {
         self.tokenizer = tokenizer
         self.thinkingFormat = thinkingFormat
         self.toolCallDetection = toolCallDetection
-        self.toolHistoryMode = configuration.toolHistory
         self.toolHistory = toolHistory
         self.supportsToolCalling = toolCallDetection != nil
         self.supportsReasoning = Self.reasoningSupported(thinkingFormat, tokenizer: tokenizer)
@@ -256,8 +249,6 @@ public struct CoreAILanguageModel: LanguageModel {
             let vocabSize: Int?
             let prefillChunkSize: Int?
             let prefillChunkThreshold: Int?
-            /// How past tool calls and results reach the chat template. Prompts only: the engine does not depend on it.
-            var toolHistory: ToolHistoryMode = .auto
         }
 
         // MARK: - Properties
@@ -771,7 +762,6 @@ public struct CoreAILanguageModel: LanguageModel {
             from entries: [Transcript.Entry]
         ) throws(LanguageModelError) -> (messages: [Message], pastCalls: [Int: [(name: String, arguments: String)]]) {
             var messages: [Message] = []
-            // The raw (name, arguments) of each past call, by the index of its assistant message.
             var pastCalls: [Int: [(name: String, arguments: String)]] = [:]
 
             for entry in entries {
@@ -834,7 +824,7 @@ public struct CoreAILanguageModel: LanguageModel {
             using tokenizer: any Tokenizer,
             tools: [Transcript.ToolDefinition] = [],
             toolCallDetection: ToolCallDetection? = nil,
-            toolHistory: ToolHistoryRendering,
+            toolHistory: ToolHistoryRendering = .template,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
         ) throws(LanguageModelError) -> [Int] {

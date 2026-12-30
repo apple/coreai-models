@@ -167,36 +167,4 @@ struct ModelResourcesTests {
         try await borrow
         #expect(resources.isLoaded == false)
     }
-
-    private static func makeConfiguration(
-        _ toolHistory: ToolHistoryMode, modelIdentifier: String = "test-model"
-    ) -> CoreAILanguageModel.CoreAIExecutor.Configuration {
-        CoreAILanguageModel.CoreAIExecutor.Configuration(
-            url: URL(fileURLWithPath: "/nonexistent/model.aimodel"),
-            variant: nil,
-            kvCacheStrategy: .auto,
-            modelIdentifier: modelIdentifier,
-            samplingConfig: .greedy,
-            vocabSize: 100,
-            prefillChunkSize: nil,
-            prefillChunkThreshold: nil,
-            toolHistory: toolHistory)
-    }
-
-    @Test("shared(for:) shares one instance across configurations that differ only in toolHistory")
-    func sharedIgnoresToolHistory() {
-        // Hold the first instance so the weak registry entry stays alive for the second lookup.
-        let first = ModelResources.shared(for: Self.makeConfiguration(.template))
-        let second = ModelResources.shared(for: Self.makeConfiguration(.auto))
-        #expect(first === second)
-    }
-
-    @Test("register(_:for:) is found by shared(for:) whatever toolHistory each side uses")
-    func registeredIgnoresToolHistory() {
-        let registered = ModelResources(loader: { MockEngine() })
-        ModelResources.register(
-            registered, for: Self.makeConfiguration(.template, modelIdentifier: "test-model-register"))
-        let found = ModelResources.shared(for: Self.makeConfiguration(.auto, modelIdentifier: "test-model-register"))
-        #expect(found === registered)
-    }
 }

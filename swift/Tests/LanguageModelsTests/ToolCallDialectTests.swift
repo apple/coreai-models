@@ -16,6 +16,21 @@ private func firstToolCall(_ events: [ToolCallParser.Event]) -> (name: String, a
     return nil
 }
 
+/// A mock engine that keeps the prompt of each generation.
+private final class PromptRecordingEngine: MockEngine, @unchecked Sendable {
+    var prompts: [[TokenId]] = []
+
+    override func generate(
+        with input: [TokenId],
+        samplingConfiguration: SamplingConfiguration,
+        inferenceOptions: InferenceOptions
+    ) async throws -> GenerationSequence {
+        prompts.append(input)
+        return try await super.generate(
+            with: input, samplingConfiguration: samplingConfiguration, inferenceOptions: inferenceOptions)
+    }
+}
+
 private func runParser(_ input: String, open: String, close: String, format: ToolCallParser.Format)
     -> [ToolCallParser.Event]
 {
@@ -294,7 +309,7 @@ struct ToolCallDialectTests {
         #expect(call?.args == #"{"a":1}"#)
     }
 
-    // A string `arguments` passes through decoded, as before, and a call with none gets `{}`.
+    // A string `arguments` passes through decoded, and a call with none gets `{}`.
     @Test("A string arguments value passes through decoded, and missing arguments are {}")
     func nonObjectArguments() {
         let none = #"<tool_call>{"name":"ls"}</tool_call>"#
@@ -326,8 +341,7 @@ struct ToolCallDialectTests {
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
-            toolCallDetection: detection,
-            toolHistory: .template)
+            toolCallDetection: detection)
         let system = tok.capturedMessages.first { ($0["role"] as? String) == "system" }
         #expect(system != nil)
         #expect((system?["tools"] as? String) == toolsJSONForSystemMessage(tok.capturedTools ?? []))
@@ -345,8 +359,7 @@ struct ToolCallDialectTests {
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
-            toolCallDetection: detection,
-            toolHistory: .template)
+            toolCallDetection: detection)
         let system = tok.capturedMessages.first { ($0["role"] as? String) == "system" }
         #expect(system == nil)
         #expect(tok.capturedTools?.isEmpty == false)
@@ -359,7 +372,6 @@ struct ToolCallDialectTests {
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
-            toolHistory: .template,
             reasoningEffort: "high")
         #expect((tok.capturedAdditionalContext?["reasoning_effort"] as? String) == "high")
         #expect((tok.capturedAdditionalContext?["enable_thinking"] as? Bool) == true)
@@ -372,7 +384,6 @@ struct ToolCallDialectTests {
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
-            toolHistory: .template,
             reasoningEffort: "none")
         #expect((tok.capturedAdditionalContext?["enable_thinking"] as? Bool) == false)
         #expect(tok.capturedAdditionalContext?["reasoning_effort"] == nil)
@@ -384,8 +395,7 @@ struct ToolCallDialectTests {
         let tok = CapturingTokenizer()
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
-            using: tok,
-            toolHistory: .template)
+            using: tok)
         #expect(tok.capturedAdditionalContext == nil)
     }
 
@@ -417,7 +427,49 @@ struct ToolCallDialectTests {
                 """)
     }
 
-    // FM's off switch: `.template` leaves a past call and its result to the template, as before.
+    // FM wiring: the model's resolved rendering reaches the session's prompt.
+    @Test("An FM session writes a past call in markers with the model's tool history")
+    func fmSessionUsesModelToolHistory() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCalls,
+            tokens: ToolHistoryTemplates.callMarkers + ToolHistoryTemplates.responseMarkers)
+        let directory = FileManager.default.temporaryDirectory.appending(
+            path: "ToolCallDialectTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let metadata = """
+            {"metadata_version": "0.2", "kind": "llm", "name": "scripted", "assets": {"main": "model.aimodel"},
+             "language": {"tokenizer": "scripted", "vocab_size": 1000, "max_context_length": 4096}}
+            """
+        try metadata.write(to: directory.appending(path: "metadata.json"), atomically: true, encoding: .utf8)
+        let bundle = try LanguageModelBundle(at: directory)
+        let configuration = CoreAILanguageModel.CoreAIExecutor.Configuration(
+            url: directory, variant: nil, kvCacheStrategy: .auto, modelIdentifier: bundle.name,
+            samplingConfig: .greedy, vocabSize: bundle.vocabSize, prefillChunkSize: nil,
+            prefillChunkThreshold: nil)
+        let engine = PromptRecordingEngine(tokens: [49], vocabSize: nil)
+        let resources = ModelResources { engine }
+        ModelResources.register(resources, for: configuration)
+        let model = CoreAILanguageModel(
+            configuration: configuration, bundle: bundle, tokenizer: tokenizer, resources: resources,
+            maxWhitespaceCount: nil)
+        #expect(model.toolHistory.mode == .markersAndResponse)
+
+        let call = Transcript.ToolCall(
+            id: "c1", toolName: "get_weather", arguments: try GeneratedContent(json: #"{"city":"Paris"}"#))
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "get_weather", segments: [.text(Transcript.TextSegment(content: "18C, sunny"))])
+        let transcript = Transcript(entries: [
+            .prompt(makePrompt("What's the weather in Paris?")), .toolCalls(Transcript.ToolCalls([call])),
+            .toolOutput(output),
+        ])
+        let session = LanguageModelSession(model: model, transcript: transcript)
+        _ = try await session.respond(to: "Thanks", options: GenerationOptions(maximumResponseTokens: 1))
+        let prompt = tokenizer.decode(tokens: (engine.prompts.last ?? []).map { Int($0) })
+        #expect(prompt.contains("<tool_call>") && prompt.contains("<tool_response>"))
+    }
+
+    // FM's off switch: `.template` leaves a past call and its result to the template.
     @Test("FM makeTokens with the template rendering leaves past calls and results to the template")
     func fmToolHistoryOff() async throws {
         let tokenizer = try await ToolHistoryTemplates.tokenizer(

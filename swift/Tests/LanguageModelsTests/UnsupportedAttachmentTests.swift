@@ -73,8 +73,7 @@ struct UnsupportedAttachmentTests {
         }
 
         do {
-            let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-                from: entries, using: MockTokenizer(), toolHistory: .template)
+            let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: entries, using: MockTokenizer())
             Issue.record("expected unsupportedTranscriptContent, got \(tokens.count) tokens")
         } catch {
             guard case .unsupportedTranscriptContent(let unsupported) = error else {
@@ -101,8 +100,7 @@ struct UnsupportedAttachmentTests {
             Transcript.ToolOutput(id: "call-1", toolName: "camera", segments: [attachment]))
 
         do {
-            _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-                from: [prompt, toolOutput], using: MockTokenizer(), toolHistory: .template)
+            _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: [prompt, toolOutput], using: MockTokenizer())
             Issue.record("expected unsupportedTranscriptContent")
         } catch {
             guard case .unsupportedTranscriptContent(let unsupported) = error else {
@@ -133,8 +131,7 @@ struct UnsupportedAttachmentTests {
                 ])),
         ]
 
-        let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
-            from: entries, using: MockTokenizer(), toolHistory: .template)
+        let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(from: entries, using: MockTokenizer())
 
         // MockTokenizer joins the message contents with a space and encodes them as UTF-8 bytes:
         // instruction segments are joined with "\n", the segments of every other entry with "".

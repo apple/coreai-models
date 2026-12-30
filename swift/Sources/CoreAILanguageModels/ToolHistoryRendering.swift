@@ -6,15 +6,15 @@
 import Foundation
 import Tokenizers
 
-/// How past tool calls and tool results reach the chat template. `--tool-history` in llm-server.
+/// How past tool calls and tool results reach the chat template.
 ///
 /// In an agentic loop the client sends back the model's earlier calls (`tool_calls` on an assistant message) and
 /// their results (role `tool` messages). Some chat templates drop the calls or render the results as plain user
 /// turns, so the model never sees what it already called and calls it again. The two rewrites put that history
 /// into the prompt in the model's own format:
 ///
-/// - `markers` writes each past call into the assistant message's text between the model's tool-call markers, as
-///   the model wrote it, e.g. `<tool_call>{"name": "get_weather", "arguments": {...}}</tool_call>`, and removes
+/// - `markers` writes each past call into the assistant message's text between the model's tool-call markers, in
+///   the model's own format, e.g. `<tool_call>{"name": "get_weather", "arguments": {...}}</tool_call>`, and removes
 ///   `tool_calls` from that message so the template cannot render the call twice. JSON tool-call dialects only;
 ///   the others keep the template's rendering.
 /// - `response` wraps each tool result in `<tool_response>` ... `</tool_response>`, so the model can tell a result
@@ -22,13 +22,11 @@ import Tokenizers
 ///
 /// `markers,response` applies both.
 ///
-/// `markers`, `response` and `markers,response` force a rendering on any model. They are for measuring campaigns and
-/// evals; `auto` applies a rewrite only where one was measured.
-public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
-    /// Decide per model from the chat template and vocabulary (`ToolHistoryRendering.resolve`). Applies
-    /// `markers,response` only to the measured case: the model writes JSON tool calls between markers, and the
-    /// template drops `tool_calls`, renders role `tool` as a plain user turn, and the vocabulary has a one-token
-    /// `<tool_response>` pair (SmolLM3). Every other model resolves to `template`, so its prompts are unchanged.
+/// `markers`, `response` and `markers,response` are for measuring campaigns and evals; `auto` rewrites only where a
+/// rewrite was measured.
+package enum ToolHistoryMode: String, Sendable, CaseIterable {
+    /// Rewrite only the measured case (`ToolHistoryRendering.resolve`); every other model resolves to `template`, so
+    /// its prompts are unchanged.
     case auto
     /// No rewrite: pass `tool_calls` and role `tool` messages to the chat template as the client sent them.
     case template
@@ -41,43 +39,39 @@ public enum ToolHistoryMode: String, Sendable, CaseIterable, Codable {
 }
 
 /// An open and a close marker, e.g. `<tool_call>` and `</tool_call>`.
-public struct MarkerPair: Sendable, Equatable {
-    public let open: String
-    public let close: String
+package struct MarkerPair: Sendable, Equatable {
+    package let open: String
+    package let close: String
 
-    public init(open: String, close: String) {
+    package init(open: String, close: String) {
         self.open = open
         self.close = close
     }
 }
 
-/// What `apply` rewrites; resolved once per model.
-///
-/// Why this exists: SmolLM3's template drops `tool_calls` from past assistant turns and renders role `tool` as a
-/// user turn. The model then never sees its own call and repeats it. Writing the call back in the model's own
-/// markers, and wrapping the result in `<tool_response>`, fixed it (A/B on SmolLM3-3B, 21 samples per cell, weather
-/// prompt, reasoning off: answers 0/21 without the rewrite, 21/21 with markers and `<tool_response>`). Templates that
-/// already render tool history (Qwen family) resolve to no rewrite.
-public struct ToolHistoryRendering: Sendable, Equatable {
+/// What `apply` rewrites; resolved once per model. SmolLM3's template drops past `tool_calls` and renders tool
+/// results as user turns, so the model repeats its call; writing the call in its markers and wrapping the result
+/// fixed that (SmolLM3-3B, reasoning off, 21 samples: 0/21 answers without, 21/21 with).
+package struct ToolHistoryRendering: Sendable, Equatable {
     /// Markers for past calls; nil leaves `tool_calls` to the template.
-    public let callMarkers: MarkerPair?
+    package let callMarkers: MarkerPair?
     /// Markers for tool results; nil leaves role `tool` content as is.
-    public let responseMarkers: MarkerPair?
+    package let responseMarkers: MarkerPair?
     /// One line for the startup log, e.g. "auto -> markers,response (template drops tool_calls; ...)".
-    public let summary: String
-    /// The mode this rendering resolved to, never `.auto`. Its raw name is what the server fingerprint hashes.
-    public let mode: ToolHistoryMode
+    package let summary: String
+    /// The mode this rendering resolved to, never `.auto`.
+    package let mode: ToolHistoryMode
 
-    public init(callMarkers: MarkerPair?, responseMarkers: MarkerPair?, summary: String) {
+    package init(callMarkers: MarkerPair?, responseMarkers: MarkerPair?, summary: String) {
         self.callMarkers = callMarkers
         self.responseMarkers = responseMarkers
         self.summary = summary
         self.mode = Self.resolvedMode(writesCalls: callMarkers != nil, writesResults: responseMarkers != nil)
     }
 
-    public static let template = ToolHistoryRendering(callMarkers: nil, responseMarkers: nil, summary: "template")
+    package static let template = ToolHistoryRendering(callMarkers: nil, responseMarkers: nil, summary: "template")
 
-    public var rewritesAnything: Bool { callMarkers != nil || responseMarkers != nil }
+    package var rewritesAnything: Bool { callMarkers != nil || responseMarkers != nil }
 
     /// The mode that writes what the flags say.
     private static func resolvedMode(writesCalls: Bool, writesResults: Bool) -> ToolHistoryMode {
@@ -89,26 +83,19 @@ public struct ToolHistoryRendering: Sendable, Equatable {
         }
     }
 
-    /// Candidate markers for tool results, first match wins. Data, like `detectToolCallFormat`'s tag pairs.
-    public static let responsePairs: [MarkerPair] = [
+    /// Candidate markers for tool results.
+    package static let responsePairs: [MarkerPair] = [
         MarkerPair(open: "<tool_response>", close: "</tool_response>")
     ]
 
     /// The rendering for `mode` on a model with `tokenizer` and tool-call `detection`.
     ///
-    /// The probe renders two short conversations through the chat template, so it reads what the template
-    /// does rather than grepping its source. It runs for every mode so that explicit modes can log what they
-    /// override; only `.auto` takes its decision from it. A probe that throws resolves `.auto` to `.template`.
-    ///
-    /// `.auto` rewrites only the measured case: the template drops `tool_calls`, the vocabulary has the one-token
-    /// `<tool_response>` pair, and the call pair is the JSON one. The other two guards (role `tool` renders as a
-    /// user turn, and the template does not already wrap results) are true of that case and keep `.auto` from
-    /// double-wrapping a template that does it itself. Everything else resolves to `.template`, so its prompts stay
-    /// byte-identical. The rule is measured on SmolLM3-3B only. Phi-4-mini-instruct drops `tool_calls` and has
-    /// `<|tool_call|>` markers, but no one-token `<tool_response>`, so it stays `.template`. Under the earlier rule
-    /// (drops `tool_calls` alone) it would have resolved to `markers`, which was never measured. Its markers
-    /// need a measurement before it is a default. Ask for `markers` explicitly to test it.
-    public static func resolve(
+    /// A probe renders two short conversations through the chat template, so it reads what the template does
+    /// rather than its source. `.auto` rewrites only the case measured on SmolLM3-3B with reasoning off: JSON call
+    /// markers, a template that drops `tool_calls` and renders role `tool` as a plain user turn, and a one-token
+    /// `<tool_response>` pair. It does not look at the reasoning setting. Explicit modes write what they name, except
+    /// a result wrap the template already writes. A probe that throws resolves `.auto` to `.template`.
+    package static func resolve(
         mode: ToolHistoryMode, tokenizer: any Tokenizer, detection: ToolCallDetection?
     ) -> ToolHistoryRendering {
         // The model's own JSON call markers. The ATEM, XML-function and Mistral dialects serialize calls
@@ -156,13 +143,11 @@ public struct ToolHistoryRendering: Sendable, Equatable {
                     summary: "auto -> template (probe failed: \(probeFailure ?? "unknown"))")
             }
             let measuredCase =
-                callPair != nil && probe.templateDropsCalls && resultPair != nil
-                && probe.toolRendersAsUser && !probe.templateWrapsResults
+                callPair != nil && probe.templateDropsCalls && resultPair != nil && probe.toolRendersAsUser
             var facts = [
                 probe.templateRendersCalls ? "template renders tool_calls" : "template drops tool_calls",
                 probe.toolRendersAsUser ? "role tool renders as user" : "role tool renders differently",
             ]
-            if probe.templateWrapsResults { facts.append("template wraps tool results") }
             facts.append(resultPair != nil ? "<tool_response> is one token" : "no one-token <tool_response>")
             return make(
                 mode: mode,
@@ -196,7 +181,6 @@ public struct ToolHistoryRendering: Sendable, Equatable {
         let toolRendersAsUser: Bool
         let templateWrapsResults: Bool
 
-        /// True when the template drops `tool_calls`: the probe call's name is not in its render.
         var templateDropsCalls: Bool { !templateRendersCalls }
 
         init(tokenizer: any Tokenizer) throws {
@@ -214,7 +198,9 @@ public struct ToolHistoryRendering: Sendable, Equatable {
             let renderedWithUser = try Self.render(withUser, tokenizer: tokenizer)
             templateRendersCalls = rendered.contains("coreai_probe_fn")
             toolRendersAsUser = rendered == renderedWithUser
-            templateWrapsResults = ToolHistoryRendering.responsePairs.contains { rendered.contains($0.open) }
+            templateWrapsResults = ToolHistoryRendering.responsePairs.contains {
+                rendered.contains($0.open) && !renderedWithUser.contains($0.open)
+            }
         }
 
         private static func render(_ messages: [[String: any Sendable]], tokenizer: any Tokenizer) throws -> String {
@@ -227,7 +213,7 @@ public struct ToolHistoryRendering: Sendable, Equatable {
 
     /// The call as the model writes it: `open`, a line with `{"name": ..., "arguments": ...}` in Python's
     /// `json.dumps` spacing, `close`. Nil when `callMarkers` is nil.
-    public func callText(name: String, arguments: String) -> String? {
+    package func callText(name: String, arguments: String) -> String? {
         guard let callMarkers else { return nil }
         let args: String
         if arguments.allSatisfy(\.isWhitespace) {
@@ -256,7 +242,7 @@ public struct ToolHistoryRendering: Sendable, Equatable {
     ///
     /// Walks Unicode scalars, not `Character`s: a `"` followed by a combining mark is one `Character` that is
     /// not equal to `"`, which would lose track of where strings start and end.
-    public static func pythonStyleJSON(_ json: String) -> String {
+    package static func pythonStyleJSON(_ json: String) -> String {
         var out = String.UnicodeScalarView()
         var inString = false
         var escaped = false
@@ -295,9 +281,8 @@ public struct ToolHistoryRendering: Sendable, Equatable {
     /// `callMarkers`, those messages lose `tool_calls` and get the calls in their content. With a
     /// `responseMarkers`, each role `tool` message is wrapped on its own. Consecutive tool results are NOT
     /// merged into one turn: each keeps its own user-side turn and its own wrap, which is what the A/B measured
-    /// (SmolLM3 renders each as a user turn, and that is the prompt the answers came from). With `.template`
-    /// (nothing to rewrite) the input is returned unchanged.
-    public func apply(
+    /// (SmolLM3 renders each as a user turn, and that is the prompt the answers came from).
+    package func apply(
         _ messages: [[String: any Sendable]], calls: [Int: [(name: String, arguments: String)]]
     ) -> [[String: any Sendable]] {
         guard rewritesAnything else { return messages }
@@ -338,9 +323,6 @@ public struct ToolHistoryRendering: Sendable, Equatable {
     /// A chat template's parts array (`[{"type": ..., "text": ...}]`), however the caller typed it.
     private static func contentParts(_ content: (any Sendable)?) -> [[String: any Sendable]]? {
         if let parts = content as? [[String: any Sendable]] { return parts }
-        if let parts = content as? [[String: String]] {
-            return parts.map { part in part.mapValues { $0 as any Sendable } }
-        }
         return nil
     }
 }

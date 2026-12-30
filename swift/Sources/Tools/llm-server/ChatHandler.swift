@@ -1008,9 +1008,8 @@ func makeChatPrompt(
     func render(_ images: ImagePartRendering) throws -> [Int] {
         try tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
-            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection,
-            toolHistory: state.toolHistory, images: images,
-            templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
+            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
+            templateKnowsDeveloperRole: state.templateKnowsDeveloperRole, toolHistory: state.toolHistory)
     }
     if let vision = state.vision {
         let placeholder = ImagePlaceholders.text(imageTokenId: vision.config.imageTokenId, tokenizer: state.tokenizer)
@@ -1076,14 +1075,12 @@ enum ImagePartRendering {
 /// Throws `ServerError.badRequest` with the template's message when the template refuses the request
 /// with `raise_exception`, rather than sending the model a prompt it was not trained on.
 ///
-/// Internal, not private, so tests can render a request through a real template. `toolHistory` decides how
-/// past calls and results reach the template (`ToolHistoryRendering`); `.template` leaves them as the template
-/// takes them.
+/// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
-    toolHistory: ToolHistoryRendering, images: ImagePartRendering = .omitted,
-    templateKnowsDeveloperRole: Bool = false
+    images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false,
+    toolHistory: ToolHistoryRendering = .template
 ) throws -> [Int] {
     var imageIndex = 0
     /// The template value of `content`.
@@ -1137,8 +1134,7 @@ func tokenizeMessages(
     }
 
     // `reasoning_effort` reaches the template only as context (`enable_thinking`, `reasoning_effort`),
-    // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent apart from
-    // `toolHistory`'s rewrite of past calls and results.
+    // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent.
     var templateMessages: [[String: any Sendable]] = []
     // The raw (name, arguments) of each past call, by the index of its assistant message, for `toolHistory`.
     var pastCalls: [Int: [(name: String, arguments: String)]] = [:]

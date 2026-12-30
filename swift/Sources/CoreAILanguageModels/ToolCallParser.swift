@@ -296,9 +296,7 @@ public struct ToolCallParser: Sendable {
         return []
     }
 
-    /// `callText` is the model's text for the call object `obj`. An object `arguments` is passed on as the model
-    /// wrote it (`rawArguments(in:matching:)`), so key order, `/` and number spelling are the model's; when that
-    /// text can't be recovered it is re-encoded. A string `arguments` passes through decoded, as before.
+    /// `callText` is the model's text for `obj`, or nil when it can't be isolated (array elements).
     private static func makeJSONToolCallEvent(from obj: [String: Any], callText: String?) -> Event? {
         guard let name = obj["name"] as? String else { return nil }
 
@@ -307,9 +305,9 @@ public struct ToolCallParser: Sendable {
             if let raw = callText.flatMap({ rawArguments(in: $0, matching: argsDict) }) {
                 argsJSON = raw
             } else {
-                argsJSON =
-                    (try? JSONSerialization.data(withJSONObject: argsDict, options: [.withoutEscapingSlashes]))
-                    .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                let data = try? JSONSerialization.data(
+                    withJSONObject: argsDict, options: [.sortedKeys, .withoutEscapingSlashes])
+                argsJSON = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             }
         } else if let argsStr = obj["arguments"] as? String {
             argsJSON = argsStr
@@ -325,9 +323,9 @@ public struct ToolCallParser: Sendable {
     ///
     /// The JSON dialects write `{"name": ..., "arguments": {...}}` with `arguments` last, so its value is the text
     /// from after `"arguments":` to just before the call's closing `}`. That text is kept only when it parses to
-    /// the same object as `decoded`. Anything else (a key after `arguments`, a key spelled with escapes, a repeated
-    /// key, a trailing comma, which Foundation's parser accepts and strict JSON parsers reject) returns nil, and the
-    /// caller re-encodes.
+    /// the same object as `decoded`. Anything else (a key after `arguments`, an `arguments` key spelled with escapes
+    /// or repeated, a trailing comma, which Foundation's parser accepts and strict JSON parsers reject) returns nil,
+    /// and the caller re-encodes.
     static func rawArguments(in callText: String, matching decoded: [String: Any]) -> String? {
         var searchStart = callText.startIndex
         while let key = callText.range(of: "\"arguments\"", range: searchStart..<callText.endIndex) {
