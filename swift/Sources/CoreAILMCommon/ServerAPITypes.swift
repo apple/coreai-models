@@ -240,12 +240,14 @@ public struct ChatMessage: Decodable, Sendable {
 
     public let role: String
     public let content: MessageContent
+    package let reasoningContent: String?
     public let toolCalls: [ToolCall]?
     public let toolCallId: String?
     public let name: String?
 
     enum CodingKeys: String, CodingKey {
         case role, content, name
+        case reasoningContent = "reasoning_content"
         case toolCalls = "tool_calls"
         case toolCallId = "tool_call_id"
     }
@@ -260,6 +262,9 @@ public struct ChatMessage: Decodable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         role = try container.decode(String.self, forKey: .role)
+        reasoningContent =
+            role.lowercased() == "assistant"
+            ? try container.decodeIfPresent(String.self, forKey: .reasoningContent) : nil
         toolCalls = try container.decodeIfPresent([ToolCall].self, forKey: .toolCalls)
         toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
         name = try container.decodeIfPresent(String.self, forKey: .name)
