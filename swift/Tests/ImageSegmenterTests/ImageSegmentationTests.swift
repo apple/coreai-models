@@ -373,6 +373,26 @@ struct ImageSegmentationTests {
         #expect(overlay.height == h)
     }
 
+    @Test("renderInstanceMasks: index 0 is on top where masks overlap")
+    func renderInstanceMasksOrder() throws {
+        // With two segments, index 0 is red and index 1 is cyan.
+        // Pixel 0 is only in segment 0, pixel 1 is in both, pixel 2 is only in segment 1.
+        let segments = [
+            Segment(mask: [true, true, false], maskWidth: 3, maskHeight: 1, box: .zero, score: 0.9),
+            Segment(mask: [false, true, true], maskWidth: 3, maskHeight: 1, box: .zero, score: 0.5),
+        ]
+        let base = try #require(makeSolidCGImage(width: 3, height: 1, r: 0, g: 0, b: 0))
+        let overlay = try #require(SegmentationVisualization.renderInstanceMasks(onto: base, segments: segments))
+        let data = try #require(overlay.dataProvider?.data as Data?)
+        let rgba = [UInt8](data)
+        let red = [rgba[0], rgba[4], rgba[8]]
+        let green = [rgba[1], rgba[5], rgba[9]]
+
+        #expect(red[0] > green[0])
+        #expect(red[1] > green[1])
+        #expect(red[2] < green[2])
+    }
+
     // MARK: - Helpers
 
     private func makeSolidCGImage(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> CGImage? {
