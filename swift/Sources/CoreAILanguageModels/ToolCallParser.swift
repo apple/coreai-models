@@ -326,9 +326,9 @@ public struct ToolCallParser: Sendable {
     /// The JSON dialects write `{"name": ..., "arguments": {...}}` with `arguments` last, so its value is the text
     /// from after `"arguments":` to just before the call's closing `}`. That text is kept only when it parses to
     /// the same object as `decoded`. Anything else (a key after `arguments`, a key spelled with escapes, a repeated
-    /// key) returns nil, and the caller re-encodes.
+    /// key, a trailing comma, which Foundation's parser accepts and strict JSON parsers reject) returns nil, and the
+    /// caller re-encodes.
     static func rawArguments(in callText: String, matching decoded: [String: Any]) -> String? {
-        guard callText.hasSuffix("}") else { return nil }
         var searchStart = callText.startIndex
         while let key = callText.range(of: "\"arguments\"", range: searchStart..<callText.endIndex) {
             searchStart = key.upperBound
@@ -336,6 +336,7 @@ public struct ToolCallParser: Sendable {
             guard afterKey.first == ":" else { continue }
             let value = afterKey.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
             guard value.hasPrefix("{"),
+                value.range(of: #",\s*[}\]]"#, options: .regularExpression) == nil,
                 let parsed = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
                 NSDictionary(dictionary: parsed).isEqual(to: decoded)
             else { return nil }

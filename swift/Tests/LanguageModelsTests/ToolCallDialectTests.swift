@@ -177,6 +177,30 @@ struct ToolCallDialectTests {
         }
     }
 
+    @Test("A trailing comma in the model's arguments is re-encoded as valid JSON")
+    func jsonTrailingCommaReencoded() throws {
+        let cases: [(body: String, expected: NSDictionary)] = [
+            (#"{"name": "f", "arguments": {"path": "a.py",}}"#, ["path": "a.py"]),
+            (#"{"name": "f", "arguments": {"xs": [1, 2,]}}"#, ["xs": [1, 2]]),
+        ]
+        for (body, expected) in cases {
+            let call = firstToolCall(
+                runParser("<tool_call>\(body)</tool_call>", open: "<tool_call>", close: "</tool_call>", format: .json))
+            #expect(call?.args.range(of: #",\s*[}\]]"#, options: .regularExpression) == nil)
+            let actual = try JSONSerialization.jsonObject(with: Data((call?.args ?? "").utf8)) as? NSDictionary
+            #expect(actual == expected)
+        }
+    }
+
+    @Test("The decoded-object check rejects a slice from a later key that contains \"arguments\"")
+    func jsonArgumentsKeyContainingArguments() throws {
+        let body = #"{"name": "f", "\u0061rguments": {"a": 1}, "x\"arguments": {"b": 2}}"#
+        let call = firstToolCall(
+            runParser("<tool_call>\(body)</tool_call>", open: "<tool_call>", close: "</tool_call>", format: .json))
+        let actual = try JSONSerialization.jsonObject(with: Data((call?.args ?? "").utf8)) as? NSDictionary
+        #expect(actual == ["a": 1])
+    }
+
     @Test("A tool named arguments still gets its arguments as written")
     func jsonArgumentsWhenNameIsArguments() {
         let input = #"<tool_call>{"name": "arguments", "arguments": {"z": 1, "a": 2.0}}</tool_call>"#
@@ -302,7 +326,8 @@ struct ToolCallDialectTests {
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
-            toolCallDetection: detection)
+            toolCallDetection: detection,
+            toolHistory: .template)
         let system = tok.capturedMessages.first { ($0["role"] as? String) == "system" }
         #expect(system != nil)
         #expect((system?["tools"] as? String) == toolsJSONForSystemMessage(tok.capturedTools ?? []))
@@ -320,7 +345,8 @@ struct ToolCallDialectTests {
             from: [.prompt(makePrompt("hi"))],
             using: tok,
             tools: [makeToolDef()],
-            toolCallDetection: detection)
+            toolCallDetection: detection,
+            toolHistory: .template)
         let system = tok.capturedMessages.first { ($0["role"] as? String) == "system" }
         #expect(system == nil)
         #expect(tok.capturedTools?.isEmpty == false)
@@ -333,6 +359,7 @@ struct ToolCallDialectTests {
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
+            toolHistory: .template,
             reasoningEffort: "high")
         #expect((tok.capturedAdditionalContext?["reasoning_effort"] as? String) == "high")
         #expect((tok.capturedAdditionalContext?["enable_thinking"] as? Bool) == true)
@@ -345,6 +372,7 @@ struct ToolCallDialectTests {
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
+            toolHistory: .template,
             reasoningEffort: "none")
         #expect((tok.capturedAdditionalContext?["enable_thinking"] as? Bool) == false)
         #expect(tok.capturedAdditionalContext?["reasoning_effort"] == nil)
@@ -356,7 +384,8 @@ struct ToolCallDialectTests {
         let tok = CapturingTokenizer()
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
-            using: tok)
+            using: tok,
+            toolHistory: .template)
         #expect(tok.capturedAdditionalContext == nil)
     }
 
@@ -409,6 +438,31 @@ struct ToolCallDialectTests {
         let prompt = tokenizer.decode(tokens: tokens)
         #expect(!prompt.contains("<tool_call>") && !prompt.contains("<tool_response>"))
         #expect(prompt.contains("18C, sunny"))
+    }
+
+    @Test("FM makeTokens writes a past call before tools are injected into a new system message")
+    func fmToolHistoryBeforeToolInjection() async throws {
+        let tokenizer = try await ToolHistoryTemplates.tokenizer(
+            ToolHistoryTemplates.dropsCallsWithSystem, tokens: ["<|tool_call|>", "<|/tool_call|>"])
+        let phi = ToolCallDetection(
+            openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json, toolsInSystemMessage: true)
+        let toolHistory = ToolHistoryRendering.resolve(mode: .markers, tokenizer: tokenizer, detection: phi)
+        let call = Transcript.ToolCall(
+            id: "c1", toolName: "get_weather", arguments: try GeneratedContent(json: #"{"city":"Paris"}"#))
+        let output = Transcript.ToolOutput(
+            id: "c1", toolName: "get_weather", segments: [.text(Transcript.TextSegment(content: "18C, sunny"))])
+        let tokens = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [
+                .prompt(makePrompt("What's the weather in Paris?")), .toolCalls(Transcript.ToolCalls([call])),
+                .toolOutput(output),
+            ],
+            using: tokenizer,
+            tools: [makeToolDef()],
+            toolCallDetection: phi,
+            toolHistory: toolHistory)
+        #expect(
+            tokenizer.decode(tokens: tokens).contains(
+                "<|im_start|>assistant\n<|tool_call|>\n{\"name\": \"get_weather\""))
     }
 
     private func makePrompt(_ text: String) -> Transcript.Prompt {
