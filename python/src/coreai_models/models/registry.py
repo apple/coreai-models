@@ -156,6 +156,7 @@ class ModelEntry:
 @lru_cache(maxsize=1)
 def _get_registry() -> dict[str, ModelEntry]:
     """Build the model registry (cached singleton). Lazy imports to avoid circular deps."""
+    from coreai_models.models.ios.gemma4_text import Gemma4ForCausalLMForiOS
     from coreai_models.models.ios.mistral import MistralForCausalLMForiOS
     from coreai_models.models.ios.olmo2 import Olmo2ForCausalLMForiOS
     from coreai_models.models.ios.qwen2 import Qwen2ForCausalLMForiOS
@@ -198,6 +199,11 @@ def _get_registry() -> dict[str, ModelEntry]:
             macos_class=Gemma3nForCausalLM,
             hf_config_attr="text_config",
             hf_state_dict_prefix="model.language_model.",
+        ),
+        "gemma4_text": ModelEntry(
+            ios_class=Gemma4ForCausalLMForiOS,
+            ios_export_script="models/gemma4/export.py",
+            hf_config_attr="text_config",
         ),
         "gpt_oss": ModelEntry(
             macos_class=GptOssForCausalLM,
@@ -288,6 +294,7 @@ def _get_registry() -> dict[str, ModelEntry]:
 MODEL_TYPE_REMAPPING: dict[str, str] = {
     "gemma3": "gemma3_text",
     "gemma3n": "gemma3n_text",
+    "gemma4": "gemma4_text",
     "diffusion_gemma": "diffusion_gemma_text",
     "muse_glimmer": "muse_glimmer_text",
     "qwen2_5": "qwen2",
