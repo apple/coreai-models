@@ -55,6 +55,19 @@ swift format lint --strict --recursive swift/Sources/ swift/Tests/
 uv run pytest python/tests/test_model_units -x -q
 ```
 
+The Python tests share one random seed per pytest session, including across
+xdist workers. Before each test and retry, a fixture resets the default random
+generators in Python, NumPy and PyTorch. To replay a failure, use the seed from
+the pytest header or failure report and the test ID from the `FAILED` line:
+
+```bash
+COREAI_TEST_SEED=<seed> uv run --frozen pytest "<test ID>"
+```
+
+`COREAI_TEST_SEED` accepts integers from 0 through 4294967295. Tests can still
+set their own seeds. The reset does not cover collection, higher-scoped fixtures
+or independent generators such as `numpy.random.default_rng()`.
+
 New functionality and bug fixes need tests.
 
 Write commit messages that say what changed and why.
