@@ -16,17 +16,17 @@ struct BatchSessionAdapter {
     /// The reason the row retired, nil while it is live.
     private(set) var stopReason: StopReason?
 
-    /// The last `stopSequences.maxLength` tokens, matched against the stop sequences.
-    private var recentTokens: [Int32] = []
+    private var stopDecoder: StopSequenceDecoder?
 
     /// The row's sampler step index: the number of tokens generated so far.
     var step: Int { generated.count }
 
     init(request: BatchRequest) {
         self.request = request
+        self.stopDecoder = request.stopDecoder
     }
 
-    /// Appends `token`, then retires the row on an EOS id, a stop-sequence match or `maxTokens`,
+    /// Appends `token`, then retires the row on an EOS id, a stop match or `maxTokens`,
     /// checked in that order. Returns true while the row is live. After retirement, ignores tokens
     /// and returns false.
     @discardableResult
@@ -39,16 +39,12 @@ struct BatchSessionAdapter {
             return false
         }
 
-        if request.stopSequences.maxLength > 0 {
-            recentTokens.append(token)
-            if recentTokens.count > request.stopSequences.maxLength {
-                recentTokens.removeFirst(recentTokens.count - request.stopSequences.maxLength)
-            }
-            if let matched = request.stopSequences.matchedSequence(recentTokens: recentTokens) {
-                retire(.stopSequence(request.decodeStopText(matched)))
-                return false
-            }
+        if let stop = stopDecoder?.append(InferenceOutput(tokenId: token)) {
+            retire(.stopSequence(stop))
+            return false
         }
+        // Only the stop matters here; the caller decodes the text.
+        while stopDecoder?.nextResult() != nil {}
 
         if generated.count >= request.maxTokens {
             retire(.maxTokens)

@@ -225,7 +225,7 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                 upstreamIterator = nil
                 endInferenceSpan()
                 flushed = true
-                outcome.setIfUnset(.error)
+                outcome.setIfUnset(error is CancellationError ? .cancelled : .error)
                 await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
                 throw error
             }
@@ -249,14 +249,13 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
                 let decodingSpan = InstrumentsProfiler.beginDecode(step: step)
                 generatedTokenCount += 1
                 tokenCount.set(generatedTokenCount)
-                if let matched = textDecoder.append(output) {
-                    CLILogger.log("Stop sequence detected at tokens: \(matched)", level: 2)
+                if let stop = textDecoder.append(output) {
+                    CLILogger.log("Stop sequence detected: \(stop.debugDescription)", level: 2)
                     decodingSpan.end()
 
                     // Record why the engine stream ended before abandoning it.
-                    let matchedText = tokenizer.decode(tokens: matched.map(Int.init))
-                    engineSequence?.setStopReason(.stopSequence(matchedText))
-                    endReason = .stopSequence(matchedText)
+                    engineSequence?.setStopReason(.stopSequence(stop))
+                    endReason = .stopSequence(stop)
 
                     // Release the engine stream instead of draining it. Draining waited for every
                     // remaining token up to maxTokens, full forward passes whose output was thrown

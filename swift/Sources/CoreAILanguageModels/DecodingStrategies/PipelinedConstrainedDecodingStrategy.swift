@@ -157,7 +157,6 @@ extension PipelinedConstrainedSequence {
         public typealias Element = GenerationResult
         public typealias Failure = Error
 
-        private let tokenizer: any Tokenizer
         private let engine: any ConstrainedGenerationCapable
         private let samplingConfiguration: SamplingConfiguration
         private let session: ConstrainedSessionHandle
@@ -192,7 +191,6 @@ extension PipelinedConstrainedSequence {
             self.session = session
             self.inputTokens = inputTokens
             self.maxTokens = maxTokens
-            self.tokenizer = tokenizer
             self.textDecoder = StopSequenceDecoder(tokenizer: tokenizer, stops: stopSequences, tokenIds: tokenIds)
             self.engine = engine
             self.samplingConfiguration = samplingConfiguration
@@ -238,9 +236,9 @@ extension PipelinedConstrainedSequence {
                     }
                     self.innerIterator = iterator
                     tokenCount.set(generatedTokens.count + 1)
-                    if let matched = textDecoder.append(InferenceOutput(tokenId: tokenId)) {
+                    if let stop = textDecoder.append(InferenceOutput(tokenId: tokenId)) {
                         self.innerIterator = nil
-                        return finish(.stopSequence(tokenizer.decode(tokens: matched.map(Int.init))))
+                        return finish(.stopSequence(stop))
                     }
 
                     generatedTokens.append(tokenId)
@@ -250,7 +248,7 @@ extension PipelinedConstrainedSequence {
                 self.innerIterator = nil
                 engineStream = nil
                 textDecoder.recordRemainingIds()
-                outcome.setIfUnset(.error)
+                outcome.setIfUnset(error is CancellationError ? .cancelled : .error)
                 throw error
             }
         }

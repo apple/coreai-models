@@ -57,10 +57,11 @@ extension LLMRunner {
         // End-of-sequence ids end a reply as `eos`; --stop-tokens end it as a stop sequence.
         var eosTokenIds = additionalEosTokenIds
         if let eos = tokenizer.eosTokenId { eosTokenIds.insert(Int32(eos)) }
-        let userStops = try validateAndEncodeStopTokens(stopTokens: stopTokens, tokenizer: tokenizer)
-            .sequences.filter { !($0.count == 1 && eosTokenIds.contains($0[0])) }
-        let stopSequences = StopSequences(sequences: userStops)
-        let decodeStopText: @Sendable ([Int32]) -> String = { tokenizer.decode(tokens: $0.map(Int.init)) }
+        let userStops = try validatedStopSequences(stopTokens: stopTokens, tokenizer: tokenizer).texts
+        let stopDecoder =
+            userStops.isEmpty
+            ? nil
+            : StopSequenceDecoder(tokenizer: tokenizer, stops: StopSequences(sequences: [], texts: userStops))
 
         var requests: [BatchRequest] = []
         var promptTokenTotal = 0
@@ -78,7 +79,7 @@ extension LLMRunner {
                 BatchRequest(
                     promptTokens: tokens.map { Int32($0) }, sampling: samplingConfiguration,
                     eosTokenIds: eosTokenIds, maxTokens: Swift.min(maxTokens, room),
-                    stopSequences: stopSequences, decodeStopText: decodeStopText))
+                    stopDecoder: stopDecoder))
         }
 
         print("Batch: \(requests.count) prompts, up to \(width) at once")
@@ -91,7 +92,12 @@ extension LLMRunner {
         InstrumentsProfiler.endInference(generatedTokens: metrics.generatedTokens, signpostID: inferenceID)
 
         for (index, result) in results.enumerated() {
-            let text = tokenizer.decode(tokens: result.tokens.map { Int($0) })
+            var text = tokenizer.decode(tokens: result.tokens.map { Int($0) })
+            if case .stopSequence(let stop) = result.stopReason,
+                let range = text.range(of: stop, options: .literal)
+            {
+                text = String(text[..<range.lowerBound])
+            }
             print("[\(index)] \(prompts[index])")
             print("    \(text.replacingOccurrences(of: "\n", with: "\n    "))")
             print(

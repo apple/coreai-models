@@ -12,14 +12,14 @@ import Testing
 @Suite("ConstrainedDecodingStrategy — how a stream ends")
 struct ConstrainedDecodingStopTests {
     private func decode(
-        _ engine: MockEngine, maxTokens: Int, recordTokenIds: Bool = false
+        _ engine: MockEngine, maxTokens: Int, stops: [String] = [], recordTokenIds: Bool = false
     ) async throws -> ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
         let tokenizer = MockTokenizer()
         return try await ConstrainedDecodingStrategy(jsonSchema: #"{"type": "integer"}"#, vocabSize: 256).decode(
             from: .tokens([1]), tokenizer: tokenizer, inferenceEngine: engine, samplingConfiguration: .greedy,
             options: InferenceOptions(maxTokens: maxTokens),
             decoderOptions: DecoderOptions(
-                stopSequences: StopSequences(for: tokenizer, additionalEosTokenIds: []),
+                stopSequences: StopSequences(for: tokenizer, texts: stops, additionalEosTokenIds: []),
                 recordTokenIds: recordTokenIds))
     }
 
@@ -48,6 +48,29 @@ struct ConstrainedDecodingStopTests {
             return
         }
         #expect(stream.tokensGenerated == 2)
+    }
+
+    @Test("A stop string ends the reply where it appears in the JSON")
+    func stopString() async throws {
+        let stream = try await decode(
+            MockEngine(tokens: [49, 50, 51, 52], vocabSize: 256), maxTokens: 10, stops: ["23"], recordTokenIds: true)
+        #expect(try await text(stream) == "1")
+        #expect(stream.stopReason == .stopSequence("23"))
+        #expect(stream.tokensGenerated == 3)
+        #expect(stream.generatedTokenIds == [49, 50, 51])
+    }
+
+    @Test("A cancelled read reports cancelled")
+    func cancellation() async throws {
+        let stopReason = try await Task {
+            let stream = try await decode(MockEngine(tokens: [49], vocabSize: 256), maxTokens: 10)
+            withUnsafeCurrentTask { $0?.cancel() }
+            await #expect(throws: CancellationError.self) {
+                for try await _ in stream {}
+            }
+            return stream.stopReason
+        }.value
+        #expect(stopReason == .cancelled)
     }
 
     @Test("Token IDs are recorded only when asked for, the stop token included")

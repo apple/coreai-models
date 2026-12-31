@@ -520,10 +520,8 @@ package struct BatchRequest: Sendable {
     let sampling: SamplingConfiguration
     let eosTokenIds: Set<Int32>
     let maxTokens: Int
-    let stopSequences: StopSequences
-    /// Converts a matched stop sequence's tokens to the text reported in `StopReason.stopSequence`.
-    /// Defaults to an empty string.
-    let decodeStopText: @Sendable ([Int32]) -> String
+    /// Finds the request's stops other than `eosTokenIds`. Nil when it has none.
+    let stopDecoder: StopSequenceDecoder?
     /// Cancels the request when set. Dropping the request's stream also cancels it.
     let cancellation = RequestCancellation()
 
@@ -532,15 +530,13 @@ package struct BatchRequest: Sendable {
         sampling: SamplingConfiguration,
         eosTokenIds: Set<Int32>,
         maxTokens: Int,
-        stopSequences: StopSequences = StopSequences(sequences: []),
-        decodeStopText: @escaping @Sendable ([Int32]) -> String = { _ in "" }
+        stopDecoder: StopSequenceDecoder? = nil
     ) {
         self.promptTokens = promptTokens
         self.sampling = sampling
         self.eosTokenIds = eosTokenIds
         self.maxTokens = maxTokens
-        self.stopSequences = stopSequences
-        self.decodeStopText = decodeStopText
+        self.stopDecoder = stopDecoder
     }
 }
 

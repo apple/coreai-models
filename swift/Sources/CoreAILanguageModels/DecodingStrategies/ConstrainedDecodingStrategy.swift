@@ -105,11 +105,6 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
             )
         }
 
-        if stopSequences.sequences.contains(where: { $0.count > 1 }) {
-            CLILogger.log(
-                "Warning: Multi-token stop sequences not supported by xgrammar, using single-token stops only",
-                component: "ConstrainedDecodingStrategy")
-        }
         let stopTokenIds = stopSequences.singleTokenStopIds
 
         let session = try ConstrainedGenerationSession(
@@ -275,7 +270,6 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
         public typealias Element = GenerationResult
         public typealias Failure = Error
 
-        private let tokenizer: any Tokenizer
         private let inferenceEngine: any InferenceEngine
         private let samplingConfiguration: SamplingConfiguration
         private let stopSequences: StopSequences
@@ -286,12 +280,12 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
         private var inputTokens: [Int32]
         private let maxTokens: Int
         private var generatedTokens: [Int32] = []
-        private var textDecoder: StreamingTextDecoder
+        private var textDecoder: StopSequenceDecoder
         private var tokenStep: Int = 0
+        private var endReason: StopReason?
         private var finished: Bool = false
         private let outcome: StopReasonStore
         private let tokenCount: TokenCountStore
-        private let tokenIds: TokenIdStore?
 
         fileprivate init(
             prepared: ConstrainedDecodingStrategy.ConstrainedDecodedSequence.Prepared,
@@ -306,91 +300,84 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
             self.maxTokens = prepared.maxTokens
             self.outcome = prepared.outcome
             self.tokenCount = prepared.tokenCount
-            self.tokenIds = prepared.tokenIds
-            self.tokenizer = tokenizer
-            self.textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
+            self.textDecoder = StopSequenceDecoder(
+                tokenizer: tokenizer, stops: stopSequences, tokenIds: prepared.tokenIds, yieldsEmptyText: true)
             self.inferenceEngine = inferenceEngine
             self.samplingConfiguration = samplingConfiguration
             self.stopSequences = stopSequences
         }
 
         public func next() async throws -> GenerationResult? {
-            if finished {
-                return nil
+            if finished { return nil }
+            do {
+                return try await nextDelta()
+            } catch {
+                finished = true
+                textDecoder.recordRemainingIds()
+                outcome.setIfUnset(error is CancellationError ? .cancelled : .error)
+                throw error
             }
+        }
+
+        private func nextDelta() async throws -> GenerationResult? {
+            if let endReason { return finish(endReason) }
+            if let result = textDecoder.nextResult() { return result }
 
             while tokenStep < maxTokens {
                 try Task.checkCancellation()
 
                 guard var session = self.session.take() else {
-                    finished = true
-                    outcome.setIfUnset(.error)
-                    return nil
+                    return finish(.error)
                 }
                 if session.isTerminated {
                     return finish(.eos)
                 }
 
-                let result: (Int32?, [LogitsScalarType]?)
-                do {
-                    result = try await ConstrainedDecodingStrategy.generateOneToken(
-                        inputTokens: inputTokens,
-                        generatedTokens: generatedTokens,
-                        session: &session,
-                        inferenceEngine: inferenceEngine,
-                        samplingConfiguration: samplingConfiguration,
-                        constrainedOptions: constrainedOptions
-                    )
-                } catch {
-                    finished = true
-                    outcome.setIfUnset(.error)
-                    // Drop session — generation failed, no further use.
-                    throw error
-                }
+                // If this throws, the session is dropped: generation failed, no further use.
+                let result = try await ConstrainedDecodingStrategy.generateOneToken(
+                    inputTokens: inputTokens,
+                    generatedTokens: generatedTokens,
+                    session: &session,
+                    inferenceEngine: inferenceEngine,
+                    samplingConfiguration: samplingConfiguration,
+                    constrainedOptions: constrainedOptions
+                )
 
                 let terminatedAfterAccept = session.isTerminated
                 self.session = consume session
 
                 guard let bestToken = result.0, let logits = result.1 else {
-                    finished = true
-                    outcome.setIfUnset(.error)
-                    return nil
-                }
-
-                if stopSequences.matches(recentTokens: [bestToken]) {
-                    // Sampled, and paid for, though not part of the reply.
-                    tokenCount.set(generatedTokens.count + 1)
-                    tokenIds?.append(bestToken)
-                    return finish(.stopSequence(tokenizer.decode(tokens: [Int(bestToken)])))
+                    return finish(.error)
                 }
 
                 inputTokens.append(bestToken)
                 generatedTokens.append(bestToken)
                 tokenCount.set(generatedTokens.count)
-                tokenIds?.append(bestToken)
                 tokenStep += 1
 
-                if terminatedAfterAccept {
+                if terminatedAfterAccept, !stopSequences.matches(recentTokens: [bestToken]) {
+                    textDecoder.appendStopToken(bestToken)
                     return finish(.eos)
                 }
 
                 let decodeSpan = InstrumentsProfiler.beginDecode(step: tokenStep)
-                let delta = textDecoder.append(bestToken) ?? ""
+                let stop = textDecoder.append(InferenceOutput(tokenId: bestToken, logits: logits))
                 decodeSpan.end()
 
-                return GenerationResult(text: delta, tokenId: bestToken, rawLogits: logits)
+                if let stop { return finish(.stopSequence(stop)) }
+                if let result = textDecoder.nextResult() { return result }
             }
 
             return finish(.maxTokens)
         }
 
-        /// Ends the stream with `reason`. Returns the text the decoder still holds because it ended in
-        /// U+FFFD, if there is any; the next call returns nil.
+        /// Ends the stream with `reason`, once the text the decoder still holds has been returned.
         private func finish(_ reason: StopReason) -> GenerationResult? {
+            endReason = reason
+            if let result = textDecoder.flush() { return result }
             finished = true
             outcome.setIfUnset(reason)
-            let held = textDecoder.flush()
-            return held.isEmpty ? nil : GenerationResult(text: held, tokenId: 0, rawLogits: nil)
+            return nil
         }
     }
 }

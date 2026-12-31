@@ -117,6 +117,19 @@ struct VanillaDecodingStopTests {
         #expect(stream.stopReason == .maxTokens)
     }
 
+    @Test("A cancelled read reports cancelled, not an error")
+    func cancellation() async throws {
+        let stopReason = try await Task {
+            let stream = try await decode(MockEngine(tokens: [104]), maxTokens: 100)
+            withUnsafeCurrentTask { $0?.cancel() }
+            await #expect(throws: CancellationError.self) {
+                for try await _ in stream {}
+            }
+            return stream.stopReason
+        }.value
+        #expect(stopReason == .cancelled)
+    }
+
     @Test("Token IDs are recorded only when asked for")
     func tokenIdsOnlyWhenAsked() async throws {
         let stream = try await decode(MockEngine(tokens: [104, 105, 33]), maxTokens: 100, stops: [[33]])

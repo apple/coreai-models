@@ -11,14 +11,13 @@ import Testing
 
 @Suite("Request stop strings")
 struct StopSequenceTests {
-    @Test("Stop strings are encoded without the tokenizer's BOS")
-    func stopStringsSkipSpecialTokens() {
-        let tokenizer = MockTokenizer(prependsBos: true)
-        let stops = buildStopSequences(stop: ["\n\n", "END"], tokenizer: tokenizer, additionalEosTokenIds: [])
+    @Test("Stop strings are matched as text; only the EOS tokens are matched by ID")
+    func stopStrings() {
+        let stops = buildStopSequences(
+            stop: ["\n\n", "", "END"], tokenizer: MockTokenizer(prependsBos: true), additionalEosTokenIds: [])
 
-        #expect(stops.sequences.contains([10, 10]))
-        #expect(stops.sequences.contains(Array("END".utf8).map { Int32($0) }))
-        #expect(!stops.sequences.contains { $0.count > 1 && $0.first == 1 })
+        #expect(stops.texts == ["\n\n", "END"])
+        #expect(stops.sequences == [[2]])
     }
 
     @Test("Without stop strings only the EOS tokens remain")
@@ -27,5 +26,6 @@ struct StopSequenceTests {
         let stops = buildStopSequences(stop: nil, tokenizer: tokenizer, additionalEosTokenIds: [7])
 
         #expect(stops.sequences == [[2], [7]])
+        #expect(stops.texts.isEmpty)
     }
 }
