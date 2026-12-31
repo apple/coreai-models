@@ -5,6 +5,7 @@
 
 """Create model bundles from exported .aimodel files."""
 
+import fcntl
 import json
 import logging
 import os
@@ -37,6 +38,31 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def staged_bundle_dir(output_dir: Path, *, overwrite: bool = False) -> Iterator[Path]:
+    """Build a bundle atomically while rejecting overlapping exports."""
+    with (
+        _bundle_lock(Path(output_dir)),
+        _staged_bundle_dir_locked(output_dir, overwrite=overwrite) as staged,
+    ):
+        yield staged
+
+
+@contextmanager
+def _bundle_lock(output_dir: Path) -> Iterator[None]:
+    lock_path = output_dir.with_name(f".{output_dir.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise FileExistsError(f"{output_dir} export already in progress") from error
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _staged_bundle_dir_locked(output_dir: Path, *, overwrite: bool = False) -> Iterator[Path]:
     """Yield an empty sibling directory to build a bundle in; on success it replaces
     ``output_dir``.
 

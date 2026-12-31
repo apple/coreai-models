@@ -7,6 +7,7 @@ import CoreAI
 import CoreAIShared
 import CoreGraphics
 import Foundation
+import Synchronization
 
 // MARK: - CoreAISegmentationEngine
 
@@ -257,6 +258,26 @@ public struct CoreAISegmentationEngine {
         }
     }
 
+    struct ImageCacheKey: Equatable {
+        let shape: [Int]
+        let digest: Int
+    }
+
+    final class ImageFeatureCache: @unchecked Sendable {
+        private let entry = Mutex<(ImageCacheKey, NDArray)?>(nil)
+
+        func get(_ key: ImageCacheKey) -> NDArray? {
+            entry.withLock { cached in
+                guard let cached, cached.0 == key else { return nil }
+                return cached.1
+            }
+        }
+
+        func set(_ key: ImageCacheKey, features: NDArray) {
+            entry.withLock { $0 = (key, features) }
+        }
+    }
+
     /// Backing state for the SAM3 lite export (`image_encode` → `text_encode` → `detect`).
     fileprivate struct MultiFunctionContext {
         let imageEncode: InferenceFunction
@@ -286,6 +307,7 @@ public struct CoreAISegmentationEngine {
         let logitsOutputName: String
         let presenceLogitsOutputName: String
         let semanticSegOutputName: String
+        let imageFeatureCache = ImageFeatureCache()
 
         init(
             model: AIModel,
@@ -837,9 +859,10 @@ public struct CoreAISegmentationEngine {
             CLIPTokenizer.eotTokenId
         }
 
+        let backboneFeatures = try await imageFeatures(state: state, imageArray: imageArray)
         try await runMultiFunctionInference(
             state: state,
-            imageArray: imageArray,
+            backboneFeatures: backboneFeatures,
             textArray: textArray,
             textAttentionMask: Self.buildTextAttentionMaskNDArray(
                 input: state.textAttentionMaskInput, tokensBatch: [])
@@ -891,34 +914,53 @@ public struct CoreAISegmentationEngine {
             )
         }
 
+        let backboneFeatures = try await imageFeatures(state: state, imageArray: imageArray)
         return try await runMultiFunctionInference(
             state: state,
-            imageArray: imageArray,
+            backboneFeatures: backboneFeatures,
             textArray: textArray,
             textAttentionMask: Self.buildTextAttentionMaskNDArray(
                 input: state.textAttentionMaskInput, tokensBatch: textTokensBatch)
         )
     }
 
-    /// Run image_encode → text_encode → detect, threading encoder outputs into `detect`.
-    /// Outputs are pulled out of each `function.run` return dict — never pre-allocated.
-    @discardableResult
-    private func runMultiFunctionInference(
-        state: MultiFunctionContext,
-        imageArray: NDArray,
-        textArray: NDArray,
-        textAttentionMask: NDArray?
-    ) async throws -> SegmentationOutput {
-        var imageOutputs = try await state.imageEncode.run(
-            inputs: [state.imageInputName: imageArray]
-        )
-        guard let backboneFeatures = imageOutputs.remove(state.backboneFeaturesOutputName)?.ndArray
-        else {
+    private func imageFeatures(state: MultiFunctionContext, imageArray: NDArray) async throws -> NDArray {
+        let key = Self.imageCacheKey(imageArray)
+        if let cached = state.imageFeatureCache.get(key) {
+            return cached
+        }
+        var outputs = try await state.imageEncode.run(inputs: [state.imageInputName: imageArray])
+        guard let features = outputs.remove(state.backboneFeaturesOutputName)?.ndArray else {
             throw SegmentationRuntimeError.invalidConfiguration(
                 "Missing '\(state.backboneFeaturesOutputName)' output from image_encode."
             )
         }
+        state.imageFeatureCache.set(key, features: features)
+        return features
+    }
 
+    static func imageCacheKey(_ imageArray: NDArray) -> ImageCacheKey {
+        var hasher = Hasher()
+        hasher.combine(imageArray.shape)
+        hasher.combine(String(describing: imageArray.scalarType))
+        imageArray.rawView().bytes.withUnsafeBytes { bytes in
+            hasher.combine(bytes.count)
+            for byte in bytes {
+                hasher.combine(byte)
+            }
+        }
+        return ImageCacheKey(shape: imageArray.shape, digest: hasher.finalize())
+    }
+
+    /// Run text_encode → detect with cached image features, threading encoder outputs into detect.
+    /// Outputs are pulled out of each `function.run` return dict — never pre-allocated.
+    @discardableResult
+    private func runMultiFunctionInference(
+        state: MultiFunctionContext,
+        backboneFeatures: NDArray,
+        textArray: NDArray,
+        textAttentionMask: NDArray?
+    ) async throws -> SegmentationOutput {
         var textOutputs = try await state.textEncode.run(inputs: [state.textInputName: textArray])
         guard let textFeatures = textOutputs.remove(state.textFeaturesOutputName)?.ndArray else {
             throw SegmentationRuntimeError.invalidConfiguration(

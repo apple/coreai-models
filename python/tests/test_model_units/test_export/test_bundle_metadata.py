@@ -8,6 +8,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -230,7 +232,7 @@ def test_staged_bundle_dir_replaces_the_bundle_once_metadata_is_written(tmp_path
     with staged_bundle_dir(out, overwrite=True) as staged:
         (staged / "metadata.json").write_text("newer")
     assert (out / "metadata.json").read_text() == "newer"
-    assert [p.name for p in out.parent.iterdir()] == ["bundle"]
+    assert sorted(p.name for p in out.parent.iterdir()) == [".bundle.lock", "bundle"]
 
 
 def test_staged_bundle_dir_keeps_the_old_bundle_when_the_export_fails(tmp_path):
@@ -246,7 +248,7 @@ def test_staged_bundle_dir_keeps_the_old_bundle_when_the_export_fails(tmp_path):
         (staged / "model.aimodel").write_text("partial")
     assert sorted(p.name for p in out.iterdir()) == ["metadata.json"]
     assert (out / "metadata.json").read_text() == "old"
-    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".bundle.lock", "bundle"]
 
 
 def test_staged_bundle_dir_rolls_back_when_the_swap_fails(tmp_path, monkeypatch):
@@ -266,7 +268,7 @@ def test_staged_bundle_dir_rolls_back_when_the_swap_fails(tmp_path, monkeypatch)
     with pytest.raises(OSError, match="disk full"), staged_bundle_dir(out, overwrite=True) as s:
         (s / "metadata.json").write_text("new")
     assert (out / "metadata.json").read_text() == "old"
-    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".bundle.lock", "bundle"]
 
 
 def test_staged_bundle_dir_names_the_old_bundle_when_the_rollback_fails(tmp_path, monkeypatch):
@@ -303,7 +305,7 @@ def test_staged_bundle_dir_clears_leftovers_of_an_interrupted_export(tmp_path):
     with staged_bundle_dir(out, overwrite=True) as staged:
         (staged / "metadata.json").write_text("new")
     assert (out / "metadata.json").read_text() == "new"
-    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".bundle.lock", "bundle"]
 
 
 def test_staged_bundle_dir_restores_a_bundle_stranded_by_an_interrupted_swap(tmp_path):
@@ -313,4 +315,36 @@ def test_staged_bundle_dir_restores_a_bundle_stranded_by_an_interrupted_swap(tmp
     with pytest.raises(FileExistsError, match="--overwrite"), staged_bundle_dir(out):
         pass
     assert (out / "metadata.json").read_text() == "old"
-    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".bundle.lock", "bundle"]
+
+
+def test_staged_bundle_dir_rejects_an_overlapping_export(tmp_path):
+    out = tmp_path / "bundle"
+    lock_path = out.with_name(".bundle.lock")
+
+    code = """
+import fcntl
+import sys
+lock = open(sys.argv[1], "a+")
+fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+print("ready", flush=True)
+sys.stdin.read()
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        with (
+            pytest.raises(FileExistsError, match="export already in progress"),
+            staged_bundle_dir(out),
+        ):
+            pass
+    finally:
+        assert process.stdin is not None
+        process.stdin.close()
+        process.wait(timeout=5)
