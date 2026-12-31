@@ -31,6 +31,28 @@ package enum TemplateValues {
         return .object(call)
     }
 
+    /// A tool definition as the client wrote it, `sourceText`, for a chat template's `tools`: the keys
+    /// in the client's order and each number an integer or a float as written, which is what Hugging
+    /// Face's `apply_chat_template` passes on. A client sends the same text on every request, so the
+    /// rendered tools stay the same and a prompt's prefix can be reused.
+    ///
+    /// A function with no description, or a null one, gets an empty one, for templates that write it
+    /// without checking. Nil when the text is not an object with a `function` object, repeats a key
+    /// (the decoded tool and this text could then disagree) or nests deeper than ``maxArgumentDepth``;
+    /// the caller then builds the tool from the decoded values.
+    package static func tool(sourceText: String) -> Value? {
+        guard nestingDepth(of: sourceText) <= maxArgumentDepth else { return nil }
+        var parser = OrderedJSONParser(bytes: Array(sourceText.utf8))
+        guard case .object(var tool)? = parser.parseDocument(),
+            case .object(var function)? = tool[.string("function")]
+        else { return nil }
+        if function[.string("description")] ?? .null == .null {
+            function[.string("description")] = .string("")
+            tool[.string("function")] = .object(function)
+        }
+        return .object(tool)
+    }
+
     /// Parses an input JSON string into a deterministic format suitable for re-use across multiple requests.
     /// The input JSON is validated, then re-emitted into a compact and formatted (sorted, no whitespace)
     /// output so equivalent inputs always emit the same output value.
@@ -79,5 +101,118 @@ package enum TemplateValues {
             }
         }
         return deepest
+    }
+}
+
+/// Reads JSON that `JSONDecoder` has already accepted, keeping what a decoded value loses: the order
+/// of an object's keys, and whether a number was written as an integer. Nil for a repeated key, and
+/// for text it cannot read.
+private struct OrderedJSONParser {
+    let bytes: [UInt8]
+    var index = 0
+
+    private static let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+
+    private func at(_ ascii: Unicode.Scalar) -> Bool {
+        index < bytes.count && bytes[index] == UInt8(ascii: ascii)
+    }
+
+    private mutating func skipWhitespace() {
+        while index < bytes.count, Self.whitespace.contains(bytes[index]) { index += 1 }
+    }
+
+    /// The whole text as one value.
+    mutating func parseDocument() -> Value? {
+        guard let value = parseValue() else { return nil }
+        skipWhitespace()
+        return index == bytes.count ? value : nil
+    }
+
+    private mutating func parseValue() -> Value? {
+        skipWhitespace()
+        if at("{") { return parseObject() }
+        if at("[") { return parseArray() }
+        if at("\"") { return parseString().map(Value.string) }
+        let start = index
+        while index < bytes.count, !Self.whitespace.contains(bytes[index]), !at(","), !at("}"), !at("]") {
+            index += 1
+        }
+        let text = String(decoding: bytes[start..<index], as: UTF8.self)
+        switch text {
+        case "true": return .boolean(true)
+        case "false": return .boolean(false)
+        case "null": return .null
+        default:
+            if let int = Int(text) { return .int(int) }
+            return Double(text).map(Value.double)
+        }
+    }
+
+    private mutating func parseObject() -> Value? {
+        index += 1
+        var object = OrderedDictionary<ObjectKey, Value>()
+        while true {
+            skipWhitespace()
+            if at("}") {
+                index += 1
+                return .object(object)
+            }
+            guard let key = parseString() else { return nil }
+            skipWhitespace()
+            guard at(":") else { return nil }
+            index += 1
+            guard let value = parseValue(), object.updateValue(value, forKey: .string(key)) == nil else {
+                return nil
+            }
+            skipWhitespace()
+            // `JSONDecoder` takes a comma before the closing brace, so this does too.
+            if at(",") {
+                index += 1
+            } else if !at("}") {
+                return nil
+            }
+        }
+    }
+
+    private mutating func parseArray() -> Value? {
+        index += 1
+        var array: [Value] = []
+        while true {
+            skipWhitespace()
+            if at("]") {
+                index += 1
+                return .array(array)
+            }
+            guard let value = parseValue() else { return nil }
+            array.append(value)
+            skipWhitespace()
+            if at(",") {
+                index += 1
+            } else if !at("]") {
+                return nil
+            }
+        }
+    }
+
+    private mutating func parseString() -> String? {
+        guard at("\"") else { return nil }
+        let start = index
+        index += 1
+        var escaped = false
+        while index < bytes.count {
+            switch bytes[index] {
+            case UInt8(ascii: "\\"):
+                escaped = true
+                index += 2
+            case UInt8(ascii: "\""):
+                index += 1
+                let raw = bytes[start..<index]
+                guard escaped else { return String(decoding: raw.dropFirst().dropLast(), as: UTF8.self) }
+                return try? JSONDecoder().decode(String.self, from: Data(raw))
+            default:
+                index += 1
+            }
+        }
+        return nil
     }
 }

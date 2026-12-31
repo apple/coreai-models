@@ -35,6 +35,20 @@ struct JSONSourceTextTests {
         #expect(text(json, []) == json)
     }
 
+    @Test("An array's elements come back one by one as written; a value that is no array gives nil")
+    func arrayElements() {
+        let json = #"{"a": {"b": [[1, "],"], {"c" : [2]} , 3 , "x",]}, "d": [], "e": 1}"#
+        func elements(_ path: [any CodingKey]) -> [String]? {
+            JSONSourceText.elementTexts(at: path, in: Data(json.utf8))
+        }
+        #expect(elements([Key("a"), Key("b")]) == [#"[1, "],"]"#, #"{"c" : [2]}"#, "3", #""x""#])
+        #expect(elements([Key("d")]) == [])
+        #expect(elements([Key("e")]) == nil)
+        #expect(elements([Key("a")]) == nil)
+        #expect(elements([Key("missing")]) == nil)
+        #expect(JSONSourceText.elementTexts(at: [Key("a")], in: Data(#"{"a": [1, {"b": 2}"#.utf8)) == nil)
+    }
+
     @Test("Strings holding braces, quotes and escapes don't end a value early")
     func stringsAreOpaque() {
         let json = #"{"s": "a } ] \" , {", "t": {"u": "\\"}, "v": 3}"#
@@ -90,6 +104,21 @@ struct JSONSourceTextTests {
     func schemaKeepsItsOrder() throws {
         let request = try ChatCompletionRequest(json: Data(Self.body.utf8))
         #expect(request.responseFormat?.extractedSchema == Self.schema)
+    }
+
+    @Test("A request decoded as the server decodes it keeps each tool's text; decoded without its source, none")
+    func toolsKeepTheirText() throws {
+        let first = #"{"type": "function", "function": {"name": "b", "parameters": {"z": 1.0, "a": 2}}}"#
+        let second = #"{"function":{"description":"d","name":"a"},"type":"function"}"#
+        let body = #"{"tools": [\#(first), \#(second)], "messages": [{"role": "user", "content": "Hi"}]}"#
+        let request = try ChatCompletionRequest(json: Data(body.utf8))
+        #expect(request.tools?.map(\.sourceText) == [first, second])
+        #expect(request.tools?.map(\.function.name) == ["b", "a"])
+        let plain = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8))
+        #expect(plain.tools?.map(\.sourceText) == [nil, nil])
+        // The text is not part of the tool when it is encoded again.
+        let encoded = try JSONEncoder().encode(try #require(request.tools?.first))
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("sourceText"))
     }
 
     @Test("A schema written with trailing commas comes back as written, for the grammar session to make strict")

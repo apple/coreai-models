@@ -80,6 +80,32 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
+    @Test("Tools decoded with the request's text render in the client's key order, as apply_chat_template does")
+    func toolsInTheClientsOrder() async throws {
+        let body = #"""
+            {"model": "m", "messages": [{"role": "user", "content": "Find files"}],
+             "tools": [
+               {"type": "function", "function": {"name": "search", "description": "Find files", "strict": true,
+                 "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 2.5, "default": 1.0}}}}},
+               {"type": "function", "function": {"name": "now"}}]}
+            """#
+        let request = try ChatCompletionRequest(json: Data(body.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: Self.template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let tokens = try tokenizeMessages(
+            request.messages, tools: request.tools, reasoningEffort: "low", tokenizer: tokenizer,
+            toolCallDetection: nil)
+        #expect(
+            tokenizer.decode(tokens: tokens) == """
+                [TOOLS][{"type": "function", "function": {"name": "search", "description": "Find files", "strict": true, \
+                "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, \
+                "maximum": 2.5, "default": 1.0}}}}}, {"type": "function", "function": {"name": "now", "description": ""}}]
+                [user]Find files
+
+                """)
+    }
+
     @Test(
         "reasoning_effort none reaches the template only as enable_thinking, with the messages as sent",
         arguments: [

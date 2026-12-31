@@ -40,6 +40,19 @@ enum JSONSourceText {
         return String(decoding: bytes[range], as: UTF8.self)
     }
 
+    /// The text of each element of the array at `path` in `json`, in order, found as ``text(at:in:)``
+    /// finds a value. Nil when the value there is not an array. The document is read once, however
+    /// many elements the array has.
+    static func elementTexts(at path: [any CodingKey], in json: Data) -> [String]? {
+        var bytes = [UInt8](json)
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes.removeFirst(3) }
+        var scanner = Scanner(bytes: bytes)
+        scanner.skipWhitespace()
+        guard let range = scanner.find(path[...], depth: 0) else { return nil }
+        scanner.index = range.lowerBound
+        return scanner.elementRanges(depth: path.count)?.map { String(decoding: bytes[$0], as: UTF8.self) }
+    }
+
     /// A JSON decoder whose decoding has `json` to hand as its source text.
     static func decoder(for json: Data) -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -74,6 +87,26 @@ enum JSONSourceText {
             guard depth < JSONSourceText.maxDepth, index < bytes.count else { return nil }
             if at("{") { return findMember(key.stringValue, rest: path.dropFirst(), depth: depth + 1) }
             return nil
+        }
+
+        /// The range of each element of the array starting at `index`.
+        mutating func elementRanges(depth: Int) -> [Range<Int>]? {
+            guard at("["), depth < JSONSourceText.maxDepth else { return nil }
+            index += 1
+            var ranges: [Range<Int>] = []
+            while true {
+                skipWhitespace()
+                if at("]") { return ranges }
+                let start = index
+                guard skipValue(depth: depth + 1) else { return nil }
+                ranges.append(start..<index)
+                skipWhitespace()
+                if at(",") {
+                    index += 1
+                } else if !at("]") {
+                    return nil
+                }
+            }
         }
 
         private mutating func findMember(
@@ -186,7 +219,7 @@ enum JSONSourceText {
 }
 
 extension ChatCompletionRequest {
-    /// Decodes a request body, keeping each `json_schema`'s text as the client wrote it.
+    /// Decodes a request body, keeping each `json_schema`'s and each tool's text as the client wrote it.
     package init(json: Data) throws {
         self = try JSONSourceText.decoder(for: json).decode(Self.self, from: json)
     }

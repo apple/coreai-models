@@ -78,7 +78,16 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         logitBias = try container.decodeIfPresent([String: Double].self, forKey: .logitBias)
         stream = try container.decodeIfPresent(Bool.self, forKey: .stream)
         responseFormat = try container.decodeIfPresent(ResponseFormat.self, forKey: .responseFormat)
-        tools = try container.decodeIfPresent([ToolDefinition].self, forKey: .tools)
+        var tools = try container.decodeIfPresent([ToolDefinition].self, forKey: .tools)
+        // One pass over the request's text for all the tools, not one each.
+        if let count = tools?.count, count > 0,
+            let json = decoder.userInfo[JSONSourceText.userInfoKey] as? Data,
+            let texts = JSONSourceText.elementTexts(at: decoder.codingPath + [CodingKeys.tools], in: json),
+            texts.count == count
+        {
+            for (index, text) in texts.enumerated() { tools?[index].sourceText = text }
+        }
+        self.tools = tools
         toolChoice = try container.decodeIfPresent(ToolChoice.self, forKey: .toolChoice)
         parallelToolCalls = try container.decodeIfPresent(Bool.self, forKey: .parallelToolCalls)
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
@@ -614,6 +623,14 @@ public struct ErrorResponse: Encodable, Sendable {
 public struct ToolDefinition: Codable, Sendable {
     public let type: String
     public let function: FunctionDefinition
+    /// The definition as the client wrote it, when its request was decoded with its source text
+    /// (``JSONSourceText``). It keeps the order of the keys and how each number is written, which
+    /// `function` can't, and a chat template that writes the tools with `tojson` shows both.
+    package var sourceText: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case type, function
+    }
 
     public init(type: String = "function", function: FunctionDefinition) {
         self.type = type

@@ -1179,7 +1179,13 @@ func tokenizeMessages(
         templateMessages, toolSpecs: toolSpecs, detection: toolCallDetection)
 
     do {
-        let additionalContext = ReasoningEffort.templateContext(reasoningEffort)
+        var additionalContext = ReasoningEffort.templateContext(reasoningEffort)
+        // `toolSpecs` are Swift dictionaries, which reach the template with their keys sorted. The
+        // tools as the client wrote them replace them there, when every tool came with its text.
+        let writtenTools = tools?.compactMap { $0.sourceText.flatMap(TemplateValues.tool(sourceText:)) }
+        if let writtenTools, !writtenTools.isEmpty, writtenTools.count == tools?.count {
+            additionalContext["tools"] = Value.array(writtenTools)
+        }
         let tokens = try tokenizer.applyChatTemplate(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)
