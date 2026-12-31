@@ -41,11 +41,11 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
     /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
     public let includeUsage: Bool?
-    /// Fields of the request the server accepts and does nothing with, one short line each, sorted:
-    /// the fields `support(_:)` marks ignored and the fields this type does not know at all.
+    /// Top-level fields this type does not know, one `"name: not used, ignored"` line each, sorted. An
+    /// explicit null is not listed.
     public let warnings: [String]
-    /// Why the request asks for something the server cannot give and a client would rely on (more
-    /// than one choice, log-probabilities), or nil. The server answers such a request with 400.
+    /// Why the server refuses the request with 400, or nil: a ``FieldSupport/defaultOnly(_:reason:)`` field
+    /// set to anything but its default.
     public let unsupported: String?
 
     enum CodingKeys: String, CodingKey, CaseIterable {
@@ -63,6 +63,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
         case returnTokenIds = "return_token_ids"
+        case n, logprobs
+        case topLogprobs = "top_logprobs"
     }
 
     enum StreamOptionsKeys: String, CodingKey {
@@ -72,8 +74,15 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// What the server does with a request field.
     enum FieldSupport: Equatable {
         case honoured
-        /// Accepted and not used; the reason is reported in the response's `warnings`.
-        case ignored(String)
+        /// Served only at this value (or null), which is honoured without a warning; any other value, wrong
+        /// types included, is refused with 400 and the reason.
+        case defaultOnly(DefaultValue, reason: String)
+    }
+
+    /// The one value a ``FieldSupport/defaultOnly(_:reason:)`` field may have.
+    enum DefaultValue: Equatable {
+        case int(Int)
+        case bool(Bool)
     }
 
     /// What the server does with each field this type decodes. No `default`, so a new field does
@@ -84,10 +93,15 @@ public struct ChatCompletionRequest: Decodable, Sendable {
             .seed, .maxTokens, .maxCompletionTokens, .topP, .topK, .frequencyPenalty, .presencePenalty, .logitBias,
             .responseFormat, .reasoningEffort, .returnTokenIds:
             return .honoured
-        // Not checked: the server serves one model and the response names it; a warning on every
-        // request would be noise.
+        // Accepted and not checked: one model is served, and a warning on every request would be noise.
         case .model:
             return .honoured
+        case .n:
+            return .defaultOnly(.int(1), reason: "only one choice is generated")
+        case .logprobs:
+            return .defaultOnly(.bool(false), reason: "chat completions return no log-probabilities")
+        case .topLogprobs:
+            return .defaultOnly(.int(0), reason: "chat completions return no log-probabilities")
         }
     }
 
@@ -127,40 +141,26 @@ public struct ChatCompletionRequest: Decodable, Sendable {
             stop = nil
         }
 
-        let others = try decoder.container(keyedBy: AnyKey.self)
-        // The server gives these fields only their default, which it honours without a warning. Any other
-        // value, including one of the wrong type, is unsupported.
-        func isDefault<T: Decodable & Equatable>(_ name: String, _ value: T) -> Bool {
-            let key = AnyKey(stringValue: name)
-            guard others.contains(key), (try? others.decodeNil(forKey: key)) != true else { return true }
-            return (try? others.decode(T.self, forKey: key)) == value
-        }
-        if !isDefault("n", 1) {
-            unsupported = "n: only one choice is generated"
-        } else if !isDefault("logprobs", false) {
-            unsupported = "logprobs: chat completions return no log-probabilities"
-        } else if !isDefault("top_logprobs", 0) {
-            unsupported = "top_logprobs: chat completions return no log-probabilities"
-        } else {
-            unsupported = nil
-        }
         // An explicit null is a field the client did not set.
-        let ignored = container.allKeys.compactMap { key -> String? in
-            guard (try? container.decodeNil(forKey: key)) != true, case .ignored(let reason) = Self.support(key)
-            else { return nil }
-            return "\(key.stringValue): \(reason)"
-        }
-        let unknown = others.allKeys.filter {
-            CodingKeys(stringValue: $0.stringValue) == nil && !Self.defaultOnlyFields.contains($0.stringValue)
-                && (try? others.decodeNil(forKey: $0)) != true
+        unsupported =
+            CodingKeys.allCases.lazy.compactMap { key -> String? in
+                guard case .defaultOnly(let value, let reason) = Self.support(key), container.contains(key),
+                    (try? container.decodeNil(forKey: key)) != true
+                else { return nil }
+                let isDefault =
+                    switch value {
+                    case .int(let expected): (try? container.decode(Int.self, forKey: key)) == expected
+                    case .bool(let expected): (try? container.decode(Bool.self, forKey: key)) == expected
+                    }
+                return isDefault ? nil : "\(key.stringValue): \(reason)"
+            }.first
+        let others = try decoder.container(keyedBy: AnyKey.self)
+        warnings = others.allKeys.filter {
+            CodingKeys(stringValue: $0.stringValue) == nil && (try? others.decodeNil(forKey: $0)) != true
         }
         .map { "\($0.stringValue): not used, ignored" }
-        warnings = (ignored + unknown).sorted()
+        .sorted()
     }
-
-    /// Fields served only at their default value (`n: 1`, `logprobs: false`, `top_logprobs: 0`); any other value
-    /// makes the request ``unsupported``.
-    static let defaultOnlyFields: Set<String> = ["n", "logprobs", "top_logprobs"]
 
     /// Any key of a JSON object, to find the fields `CodingKeys` does not list.
     private struct AnyKey: CodingKey {

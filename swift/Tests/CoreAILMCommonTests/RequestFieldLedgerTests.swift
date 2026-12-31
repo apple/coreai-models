@@ -16,87 +16,77 @@ struct RequestFieldLedgerTests {
         return try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
     }
 
-    @Test("A plain request has no warnings and nothing unsupported")
-    func plainRequest() throws {
-        let req = try decode(#""model":"m","temperature":0.5,"max_tokens":8,"stream":false"#)
-        #expect(req.warnings.isEmpty)
-        #expect(req.unsupported == nil)
-    }
-
-    @Test("Unknown fields are reported, sorted by name")
+    @Test("Known fields are not reported, and unknown ones are, sorted by name")
     func unknownFields() throws {
-        let req = try decode(
-            #""user":"u","tool_choice":"auto","min_p":0.1,"parallel_tool_calls":false"#)
-        #expect(req.warnings == ["min_p: not used, ignored", "user: not used, ignored"])
-        #expect(req.unsupported == nil)
+        let known = try decode(
+            #""model":"m","temperature":0.5,"max_tokens":8,"frequency_penalty":0.5,"logit_bias":{"42":-100},"#
+                + #""tool_choice":"auto","parallel_tool_calls":false,"return_token_ids":true"#)
+        #expect(known.warnings.isEmpty)
+        #expect(known.unsupported == nil)
+
+        let req = try decode(#""z_a":1,"user":"u","service_tier":"auto","min_p":0.1,"metadata":{},"temperature":1"#)
+        #expect(
+            req.warnings == [
+                "metadata: not used, ignored", "min_p: not used, ignored", "service_tier: not used, ignored",
+                "user: not used, ignored", "z_a: not used, ignored",
+            ])
     }
 
-    // Some clients send these defaults on every request; the server does what they ask.
+    // Some clients send these defaults on every request.
     @Test("n 1, logprobs false and top_logprobs 0 are honoured, not reported")
-    func defaultsOfRefusedFields() throws {
-        let req = try decode(#""n":1,"logprobs":false,"top_logprobs":0"#)
+    func defaultsAreHonoured() throws {
+        let req = try decode(#""n":1.0,"logprobs":false,"top_logprobs":0"#)
         #expect(req.warnings.isEmpty)
         #expect(req.unsupported == nil)
-        #expect(ChatCompletionRequest.defaultOnlyFields == ["n", "logprobs", "top_logprobs"])
     }
 
-    @Test("The additive penalties and logit_bias are honoured, not reported")
-    func penaltiesAndLogitBias() throws {
-        let req = try decode(#""frequency_penalty":0.5,"presence_penalty":-0.5,"logit_bias":{"42":-100}"#)
-        #expect(req.warnings.isEmpty)
-        #expect(req.unsupported == nil)
-        for key in [
-            ChatCompletionRequest.CodingKeys.frequencyPenalty, .presencePenalty, .logitBias,
-        ] {
-            #expect(ChatCompletionRequest.support(key) == .honoured)
-        }
-    }
-
-    @Test("An explicit null is not reported")
+    @Test("An explicit null is neither reported nor refused")
     func nullFields() throws {
-        let req = try decode(#""tool_choice":null,"n":null,"logprobs":null"#)
+        let req = try decode(#""min_p":null,"n":null,"logprobs":null,"top_logprobs":null"#)
         #expect(req.warnings.isEmpty)
         #expect(req.unsupported == nil)
     }
 
     @Test(
-        "A value the server cannot give, or one of the wrong type, is unsupported",
+        "A value the server cannot give, or one of the wrong type, is refused, naming the field",
         arguments: [
-            #""n":2"#, #""logprobs":true"#, #""top_logprobs":3"#,
-            #""n":"2""#, #""n":2.5"#, #""logprobs":"true""#, #""top_logprobs":"3""#,
+            (#""n":2"#, "n:"), (#""n":0"#, "n:"), (#""n":"1""#, "n:"), (#""n":2.5"#, "n:"),
+            (#""logprobs":true"#, "logprobs:"), (#""logprobs":"false""#, "logprobs:"),
+            (#""top_logprobs":3"#, "top_logprobs:"), (#""top_logprobs":"0""#, "top_logprobs:"),
         ])
-    func unsupportedValues(field: String) throws {
+    func unsupportedValues(field: String, prefix: String) throws {
         let req = try decode(field)
-        #expect(req.unsupported != nil)
+        #expect(req.unsupported?.hasPrefix(prefix) == true)
+        #expect(req.warnings.isEmpty)
     }
 
-    @Test("Every decoded field has a decision, and every one is honoured")
-    func everyFieldHasADecision() {
-        let ignored = ChatCompletionRequest.CodingKeys.allCases.filter {
+    @Test("Every default-only field in the ledger is refused at another value")
+    func everyDefaultOnlyFieldIsRefused() throws {
+        let keys = ChatCompletionRequest.CodingKeys.allCases.filter {
             ChatCompletionRequest.support($0) != .honoured
         }
-        #expect(ignored.isEmpty)
+        #expect(!keys.isEmpty)
+        for key in keys {
+            let req = try decode(#""\#(key.stringValue)":"x""#)
+            #expect(req.unsupported?.hasPrefix("\(key.stringValue): ") == true)
+        }
     }
 
-    @Test("return_token_ids is honoured, not reported")
-    func returnTokenIds() throws {
-        let req = try decode(#""return_token_ids":true"#)
-        #expect(req.warnings.isEmpty)
-        #expect(req.unsupported == nil)
-        #expect(ChatCompletionRequest.support(.returnTokenIds) == .honoured)
-    }
-
-    @Test("Warnings are encoded on the response and the chunk, and left out when nil")
+    @Test("Warnings are encoded on the response and the chunk, and left out of both when nil")
     func warningsEncoding() throws {
-        let response = ChatCompletionResponse(
-            id: "1", model: "m",
-            choices: [.init(index: 0, message: .init(role: "assistant", content: "hi"), finishReason: "stop")],
-            warnings: ["user: not used, ignored"])
-        let json = String(decoding: try JSONEncoder().encode(response), as: UTF8.self)
-        #expect(json.contains(#""warnings":["user: not used, ignored"]"#))
-
-        let chunk = ChatCompletionChunk(
-            id: "1", model: "m", choices: [.init(index: 0, delta: .init(role: "assistant"), finishReason: nil)])
-        #expect(!String(decoding: try JSONEncoder().encode(chunk), as: UTF8.self).contains("warnings"))
+        func json(_ value: some Encodable) throws -> String {
+            String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        }
+        let choice = ChatCompletionResponse.Choice(
+            index: 0, message: .init(role: "assistant", content: "hi"), finishReason: "stop")
+        let chunkChoice = ChatCompletionChunk.ChunkChoice(index: 0, delta: .init(role: "assistant"), finishReason: nil)
+        let warned = ["user: not used, ignored"]
+        let warning = #""warnings":["user: not used, ignored"]"#
+        let response = ChatCompletionResponse(id: "1", model: "m", choices: [choice], warnings: warned)
+        let chunk = ChatCompletionChunk(id: "1", model: "m", choices: [chunkChoice], warnings: warned)
+        #expect(try json(response).contains(warning))
+        #expect(try json(chunk).contains(warning))
+        #expect(!(try json(ChatCompletionResponse(id: "1", model: "m", choices: [choice])).contains("warnings")))
+        #expect(!(try json(ChatCompletionChunk(id: "1", model: "m", choices: [chunkChoice])).contains("warnings")))
     }
 }
