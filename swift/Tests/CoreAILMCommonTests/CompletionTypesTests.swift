@@ -253,6 +253,45 @@ struct CompletionTypesTests {
         #expect(request.messages[0].content.textContent == "")
     }
 
+    @Test("Missing or null content decodes as empty text")
+    func missingOrNullContent() throws {
+        let json = """
+            {"messages":[{"role":"assistant","content":null},{"role":"assistant"}]}
+            """.data(using: .utf8)!
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
+        #expect(request.messages.map(\.content.textContent) == ["", ""])
+    }
+
+    @Test(
+        "A malformed content part refuses the request instead of emptying the message",
+        arguments: [
+            // An image part with no url; before, the whole message, text part included, became "".
+            #"[{"type":"text","text":"Summarize"},{"type":"image_url","image_url":{}}]"#,
+            // A valid part and an unsupported one do not hide the malformed image part.
+            #"[{"type":"text","text":"Hi"},{"type":"input_audio"},{"type":"image_url","image_url":{}}]"#,
+            #"[{"type":"text"}]"#,
+            "42",
+            "true",
+        ])
+    func malformedContentThrows(content: String) {
+        let json = #"{"messages":[{"role":"user","content":\#(content)}]}"#
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
+        }
+    }
+
+    @Test("Content that is neither a string, an array nor null is refused with a message that says so")
+    func scalarContentErrorNamesTheShapes() {
+        for content in ["42", "true", #"{"type":"text","text":"Hi"}"#] {
+            let json = #"{"messages":[{"role":"user","content":\#(content)}]}"#
+            #expect {
+                try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
+            } throws: { error in
+                "\(error)".contains("content must be a string, an array of content parts, or null")
+            }
+        }
+    }
+
     @Test("Unknown content part types decode as .unsupported preserving their type string")
     func unsupportedContentPartPreservesType() throws {
         for type in ["input_audio", "file", "video_url", "textt"] {

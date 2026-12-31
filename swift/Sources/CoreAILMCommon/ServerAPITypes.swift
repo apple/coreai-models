@@ -266,12 +266,18 @@ public struct ChatMessage: Decodable, Sendable {
         toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
         name = try container.decodeIfPresent(String.self, forKey: .name)
 
-        if let text = try? container.decode(String.self, forKey: .content) {
-            content = .text(text)
-        } else if let parts = try? container.decode([ContentPart].self, forKey: .content) {
-            content = .parts(parts)
-        } else {
+        // Missing or null content (an assistant turn with only tool calls) is empty text. Anything else
+        // must decode, so one malformed part refuses the request instead of emptying the whole message.
+        if try !container.contains(.content) || container.decodeNil(forKey: .content) {
             content = .text("")
+        } else if let text = try? container.decode(String.self, forKey: .content) {
+            content = .text(text)
+        } else if (try? container.nestedUnkeyedContainer(forKey: .content)) != nil {
+            content = .parts(try container.decode([ContentPart].self, forKey: .content))
+        } else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .content, in: container,
+                debugDescription: "content must be a string, an array of content parts, or null")
         }
     }
 }
