@@ -165,8 +165,9 @@ public struct SegmentationOutput: Sendable {
 
 /// Runtime parameters that control preprocessing, tokenization, and output decoding.
 ///
-/// Pass a `SegmentationParameters` value to each `ImageSegmenter.segment()` call.
-/// Values take effect immediately — no reloading or re-compilation is needed.
+/// Pass a `SegmentationParameters` value when creating an `ImageSegmenter`, or to a single
+/// `segment()` call to replace it there. Values take effect immediately — no reloading or
+/// re-compilation is needed.
 ///
 /// ## Extending for new models
 ///

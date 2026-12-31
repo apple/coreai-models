@@ -257,7 +257,7 @@ struct ImageSegmenterCLI: AsyncParsableCommand {
         let modelURL = bundle.modelURL
 
         let params = SegmentationParameters(maskThreshold: maskThreshold, maxSegments: maxSegments)
-        let engine = try await CoreAISegmentationEngine(parameters: params, modelURL: modelURL)
+        let engine = try await CoreAISegmentationEngine(modelURL: modelURL)
 
         // Load inputs.
         let refPixelValues = try NpyArray.load(dataDir.appendingPathComponent("ref_pixel_values.npy"))
