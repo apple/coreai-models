@@ -1013,7 +1013,11 @@ func makeChatPrompt(
     }
     if let vision = state.vision {
         let placeholder = ImagePlaceholders.text(imageTokenId: vision.config.imageTokenId, tokenizer: state.tokenizer)
-        guard !chatRequest.messages.contains(where: { $0.content.textContent.contains(placeholder) }) else {
+        guard
+            !chatRequest.messages.contains(where: {
+                $0.content.textContent.contains(placeholder) || $0.reasoningContent?.contains(placeholder) == true
+            })
+        else {
             throw ServerError.badRequest("message text must not contain the image token \(placeholder)")
         }
     }
@@ -1138,6 +1142,10 @@ func tokenizeMessages(
     for msg in messages {
         let role = msg.templateRole(templateKnowsDeveloper: templateKnowsDeveloperRole)
         var templateMessage: [String: any Sendable] = ["role": role]
+        // The template decides which assistant turns keep their reasoning (e.g. after the last user turn).
+        if let reasoning = msg.reasoningContent {
+            templateMessage["reasoning_content"] = reasoning
+        }
 
         if role == "tool" {
             templateMessage["content"] = render(msg.content)

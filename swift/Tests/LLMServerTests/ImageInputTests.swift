@@ -153,6 +153,16 @@ struct ImageInputTests {
         #expect(engine.encodeCount == 0)
     }
 
+    @Test("Assistant reasoning cannot introduce an image token into a vision prompt")
+    func imageTokenInReasoning() async throws {
+        let request = try Self.request(
+            #"[{"role":"assistant","content":"","reasoning_content":"look at <image>"}]"#)
+        let state = try await Self.makeState(engine: StubImageEngine(), template: "{{ messages[0].reasoning_content }}")
+        await #expect(throws: ServerError.self) {
+            _ = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: nil)
+        }
+    }
+
     @Test("A session's later turns and rewinds decode with its cached embeddings; other sessions encode")
     func sessionImageCache() async throws {
         let engine = StubImageEngine()
