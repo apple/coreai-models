@@ -234,16 +234,19 @@ public struct PreparedModel: Sendable {
 
     // MARK: - Structure Probing (pre-specialization)
 
-    /// Probes model structure via `AIModelAsset.summary()` without triggering specialization.
+    /// The names of the functions in the asset at `url`, read from its program on disk without
+    /// specializing it. Empty if no program can be read, as in an asset compiled ahead of time.
+    package static func functionNames(at url: URL) throws -> [String] {
+        try AIModelAsset(contentsOf: url).summary(includingStatistics: false)?.functions.map(\.name) ?? []
+    }
+
+    /// Probes model structure via ``functionNames(at:)`` without triggering specialization.
     private static func probeStructure(at url: URL) -> ModelStructure {
         do {
-            let asset = try AIModelAsset(contentsOf: url)
-            if let summary = try asset.summary(includingStatistics: false) {
-                let names = summary.functions.map(\.name)
-                if !names.isEmpty {
-                    CLILogger.log("  - Probe (summary): \(names.count) functions")
-                    return detectStructure(from: names)
-                }
+            let names = try functionNames(at: url)
+            if !names.isEmpty {
+                CLILogger.log("  - Probe (summary): \(names.count) functions")
+                return detectStructure(from: names)
             }
             CLILogger.log("  - Probe (summary) returned empty; defaulting to .dynamic")
         } catch {
