@@ -8,7 +8,9 @@ import Tokenizers
 
 // MARK: - Generation Result
 
-/// Decoded text with optional token ID and logits.
+/// Decoded text with optional token ID and logits. A final flush of text held at the end of a
+/// stream carries `tokenId` `0` and `nil` `rawLogits`; read
+/// ``DecodeOutcomeReporting/tokensGenerated`` for the generated token count.
 public struct GenerationResult: Sendable {
     public let text: String
     public let tokenId: Int32

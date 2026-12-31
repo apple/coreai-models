@@ -12,6 +12,8 @@ import coreai_torch.composite_ops
 import torch
 from typing_extensions import Self
 
+from coreai_models._hf import resolve_rope_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -340,10 +342,7 @@ def initialize_rope(
     # frequencies and attention factor across via LongRoPE.to_decomposed().
     use_decomposed = decomposed or os.environ.get("FORCE_DECOMPOSED_ROPE") == "1"
 
-    if scaling_config is not None:
-        rope_type = scaling_config.get("type") or scaling_config.get("rope_type", "default")
-    else:
-        rope_type = "default"
+    rope_type = resolve_rope_type(scaling_config)
 
     rope: torch.nn.Module
     match rope_type:

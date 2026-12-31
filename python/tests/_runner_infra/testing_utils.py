@@ -104,6 +104,15 @@ TensorOrArray: TypeAlias = torch.Tensor | np.ndarray
 TensorOrArrayCollection: TypeAlias = TensorOrArray | list[TensorOrArray] | tuple[TensorOrArray, ...]
 
 
+def randn_linear_weight(*shape: int) -> torch.Tensor:
+    """Keep projection variance independent of fan-in, including stacked expert weights.
+
+    Unscaled matrices amplify rounding errors through successive projections and
+    can saturate attention before the layer parity check reaches the router.
+    """
+    return torch.randn(*shape) / shape[-1] ** 0.5
+
+
 def compare_state_dict(ref_model: torch.nn.Module, model: torch.nn.Module) -> None:
     ref_state_dict = ref_model.state_dict()
     model_state_dict = model.state_dict()

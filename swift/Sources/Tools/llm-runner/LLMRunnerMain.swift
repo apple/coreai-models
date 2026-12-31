@@ -997,14 +997,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(sampling.isGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
         )
 
-        var generatedIds: [Int] = []
-        var previousText = ""
+        var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
         let onToken: (Int32) -> Void = { token in
-            if !stopTokenIds.contains(token) {
-                generatedIds.append(Int(token))
-                let full = tokenizer.decode(tokens: generatedIds)
-                let delta = String(full.dropFirst(previousText.count))
-                previousText = full
+            if !stopTokenIds.contains(token), let delta = textDecoder.append(token) {
                 print(delta, terminator: "")
                 fflush(stdout)
             }
@@ -1020,6 +1015,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             print("\n[spec-decode] error: \(error)  |  reflected: \(String(reflecting: error))")
             throw error
         }
+        print(textDecoder.flush(), terminator: "")
         await PerformanceMetrics.shared.endOverallTiming()
         await PerformanceMetrics.shared.recordPromptTokens(promptTokensForGen.count)
         await PerformanceMetrics.shared.recordGeneratedTokens(stats.generatedTokens)
@@ -1710,6 +1706,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         extendSpan?.end()
         print()
 
+        if let reporting = constrainedStream as? any DecodeOutcomeReporting {
+            generatedTokenCount = reporting.tokensGenerated
+        }
         await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
         InstrumentsProfiler.endInference(generatedTokens: generatedTokenCount, signpostID: inferenceID)
         await PerformanceMetrics.shared.endOverallTiming()
@@ -2014,7 +2013,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         var generatedTokens: [Int] = []
         var allTokenLogits: [TokenLogits] = []
-        var previousText = ""
+        var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
         for try await output in tokenStream {
             if promptSpan != nil {
                 promptSpan?.end()
@@ -2043,12 +2042,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 }
             }
 
-            let fullText = tokenizer.decode(tokens: generatedTokens)
-            let delta = String(fullText.dropFirst(previousText.count))
-            previousText = fullText
-            print(delta, terminator: "")
-            fflush(stdout)
+            if let delta = textDecoder.append(token) {
+                print(delta, terminator: "")
+                fflush(stdout)
+            }
         }
+        print(textDecoder.flush(), terminator: "")
         promptSpan?.end()
         extendSpan?.end()
         print()

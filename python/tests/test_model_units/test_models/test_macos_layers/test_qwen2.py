@@ -66,6 +66,7 @@ from tests._runner_infra.models.model import Model
 from tests._runner_infra.testing_utils import (
     MACOS_27_KNOWN_ISSUE,
     ForCausalLMTestBase,
+    randn_linear_weight,
     skip_os_coreai_below_macos,
 )
 
@@ -505,9 +506,9 @@ class Qwen2Attention(Model):
 
         # Pre-generate shared weights
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
         self._qkv_proj_bias = torch.randn(qkv_total_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
 
     def _load_torch_weights_ours(self: Self, attn: torch.nn.Module) -> None:
         """Load pre-generated weights into our fused-qkv Attention."""
@@ -595,6 +596,7 @@ class Qwen2Attention(Model):
                 rope_theta=1e5,
             )
             model = _MlxQwen2Attention(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -685,14 +687,14 @@ class Qwen2TransformerBlock(Model):
 
         # Pre-generate shared attention weights
         qkv_total_size = (num_attention_heads + 2 * num_key_value_heads) * head_dim
-        self._qkv_proj_weight = torch.randn(qkv_total_size, self._hidden_size)
+        self._qkv_proj_weight = randn_linear_weight(qkv_total_size, self._hidden_size)
         self._qkv_proj_bias = torch.randn(qkv_total_size)
-        self._o_proj_weight = torch.randn(self._hidden_size, num_attention_heads * head_dim)
+        self._o_proj_weight = randn_linear_weight(self._hidden_size, num_attention_heads * head_dim)
 
         # Pre-generate shared MLP weights
-        self._gate_weight = torch.randn(intermediate_size, self._hidden_size)
-        self._up_weight = torch.randn(intermediate_size, self._hidden_size)
-        self._down_weight = torch.randn(self._hidden_size, intermediate_size)
+        self._gate_weight = randn_linear_weight(intermediate_size, self._hidden_size)
+        self._up_weight = randn_linear_weight(intermediate_size, self._hidden_size)
+        self._down_weight = randn_linear_weight(self._hidden_size, intermediate_size)
 
         # Pre-generate shared layernorm weights
         self._input_ln_weight = torch.randn(self._hidden_size)
@@ -820,6 +822,7 @@ class Qwen2TransformerBlock(Model):
                 rope_theta=1e5,
             )
             model = _MlxQwen2TransformerBlock(mlx_args)
+            model.inner.set_dtype(dtype)
             self._load_mlx_weights(model)
         else:
             msg = f"Does not support {source_config}"
@@ -937,8 +940,9 @@ class TestQwen2Layers:
             backend=cast("Backend", Backend.coreai),
         )
 
-        rtol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-1}[precision]
-        atol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-1}[precision]
+        # bf16 max |error| / (1 + |reference|) was 0.0171 across 800 Core AI
+        # cases (seeds 100–199), so the f16 tolerance also covers bf16.
+        rtol = atol = {Precision.f32: 1e-5, Precision.f16: 5e-2, Precision.bf16: 5e-2}[precision]
         with tempfile.TemporaryDirectory() as temp_directory:
             model = model_class(
                 Path(temp_directory),

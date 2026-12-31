@@ -654,6 +654,9 @@ public struct CoreAILanguageModel: LanguageModel {
                     .response(action: .appendText(result.text, tokenCount: 1))
                 )
             }
+            if let reporting = stream as? any DecodeOutcomeReporting {
+                generatedTokenCount = reporting.tokensGenerated
+            }
 
             await channel.send(
                 .response(

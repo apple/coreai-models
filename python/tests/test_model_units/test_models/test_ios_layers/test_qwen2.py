@@ -28,6 +28,7 @@ from coreai_models.primitives.ios.rope import RoPECache as RoPE
 from tests._runner_infra.testing_utils import (
     ForCausalLMTestBase,
     assert_close,
+    randn_linear_weight,
     run_compare_coreai,
 )
 
@@ -342,11 +343,11 @@ class Qwen2iOSComponentTestBase:
         k_size = num_key_value_heads * head_dim
         v_size = num_key_value_heads * head_dim
 
-        q_weight = torch.randn(q_size, hidden_size)
+        q_weight = randn_linear_weight(q_size, hidden_size)
         q_bias = torch.randn(q_size)
-        k_weight = torch.randn(k_size, hidden_size)
+        k_weight = randn_linear_weight(k_size, hidden_size)
         k_bias = torch.randn(k_size)
-        v_weight = torch.randn(v_size, hidden_size)
+        v_weight = randn_linear_weight(v_size, hidden_size)
         v_bias = torch.randn(v_size)
 
         our_attention.q_proj.weight = torch.nn.Parameter(q_weight.unsqueeze(-1).unsqueeze(-1))
@@ -367,7 +368,7 @@ class Qwen2iOSComponentTestBase:
         hf_attention.v_proj.weight = torch.nn.Parameter(v_weight.clone())
         hf_attention.v_proj.bias = torch.nn.Parameter(v_bias.clone())
 
-        o_proj_weight = torch.randn(hidden_size, num_attention_heads * head_dim)
+        o_proj_weight = randn_linear_weight(hidden_size, num_attention_heads * head_dim)
         our_attention.o_proj.weight = torch.nn.Parameter(o_proj_weight.unsqueeze(-1).unsqueeze(-1))
         hf_attention.o_proj.weight = torch.nn.Parameter(o_proj_weight.clone())
 
@@ -377,15 +378,15 @@ class Qwen2iOSComponentTestBase:
         hidden_size = config.hidden_size
         intermediate_size = config.intermediate_size
 
-        gate_weight = torch.randn(intermediate_size, hidden_size)
+        gate_weight = randn_linear_weight(intermediate_size, hidden_size)
         our_mlp.gate_proj.weight = torch.nn.Parameter(gate_weight.unsqueeze(-1).unsqueeze(-1))
         hf_mlp.gate_proj.weight = torch.nn.Parameter(gate_weight.clone())
 
-        up_weight = torch.randn(intermediate_size, hidden_size)
+        up_weight = randn_linear_weight(intermediate_size, hidden_size)
         our_mlp.up_proj.weight = torch.nn.Parameter(up_weight.unsqueeze(-1).unsqueeze(-1))
         hf_mlp.up_proj.weight = torch.nn.Parameter(up_weight.clone())
 
-        down_weight = torch.randn(hidden_size, intermediate_size)
+        down_weight = randn_linear_weight(hidden_size, intermediate_size)
         our_mlp.down_proj.weight = torch.nn.Parameter(down_weight.unsqueeze(-1).unsqueeze(-1))
         hf_mlp.down_proj.weight = torch.nn.Parameter(down_weight.clone())
 

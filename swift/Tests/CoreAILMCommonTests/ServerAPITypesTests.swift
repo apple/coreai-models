@@ -324,7 +324,7 @@ struct ServerAPITypesTests {
         #expect(ready.toolCalling == true)
     }
 
-    @Test("stream_options decodes into includeUsage, and a value that is not an object is refused")
+    @Test("stream_options decodes into includeUsage, null is the same as absent, and other non-objects are refused")
     func streamOptionsDecode() throws {
         let on = try JSONDecoder().decode(
             ChatCompletionRequest.self,
@@ -335,6 +335,13 @@ struct ServerAPITypesTests {
         #expect(empty.includeUsage == false)
         let absent = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(#"{"messages":[]}"#.utf8))
         #expect(absent.includeUsage == nil)
+        // OpenAI's schema allows null, and clients such as the openai Python SDK can send it.
+        for stream in ["true", "false"] {
+            let null = try JSONDecoder().decode(
+                ChatCompletionRequest.self,
+                from: Data(#"{"messages":[],"stream":\#(stream),"stream_options":null}"#.utf8))
+            #expect(null.includeUsage == nil)
+        }
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(
                 ChatCompletionRequest.self, from: Data(#"{"messages":[],"stream_options":true}"#.utf8))

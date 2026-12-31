@@ -77,9 +77,7 @@ def _save_gemma3n(tmp_path: Path) -> tuple[Callable[[], torch.nn.Module], StateD
         layer_types=["sliding_attention", "full_attention"],
     )
     source = HFGemma3nForCausalLM(config).state_dict()
-    # The published config.json has `rope_scaling: null`.
-    text_config = config.to_dict() | {"rope_scaling": None}
-    _write(tmp_path / "gemma3n", {"text_config": text_config}, _with_text_prefix(source))
+    _write(tmp_path / "gemma3n", {"text_config": config.to_dict()}, _with_text_prefix(source))
     return (
         lambda: Gemma3nForCausalLM.from_hf_memory_efficient(
             str(tmp_path / "gemma3n"), target_dtype=torch.float32

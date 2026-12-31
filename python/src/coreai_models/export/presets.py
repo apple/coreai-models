@@ -119,6 +119,9 @@ _INT4_WEIGHT_ONLY_CONFIG_BASE: dict[str, Any] = {
         "op_output_spec": None,
     },
     "module_type_configs": _TORCH_MODULE_CONFIGS_4BIT,
+    # Leaves the shared-expert gate (a single-output linear) unquantized: the GPU rejects
+    # its bfloat16 scales.
+    "module_name_configs": {r".*\.shared_expert_gate": None},
 }
 
 # Floating-point (FP8 / FP4) building blocks.
