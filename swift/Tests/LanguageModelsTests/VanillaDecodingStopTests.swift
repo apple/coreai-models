@@ -163,6 +163,20 @@ struct VanillaDecodingStopTests {
         #expect(stream.generatedTokenIds(from: read) == [33])
     }
 
+    @Test("A reader that stops early still gets the IDs of the tokens held for a stop string")
+    func earlyExitKeepsHeldIds() async throws {
+        // "a", "b", "b": the last "b" can begin the stop "bc", so it is held when the reader leaves.
+        let stream = try await decode(
+            MockEngine(tokens: [97, 98, 98, 100, 101]), maxTokens: 10, stops: [[98, 99]], recordTokenIds: true)
+        var results = 0
+        for try await _ in stream {
+            results += 1
+            if results == 2 { break }
+        }
+        #expect(stream.generatedTokenIds?.prefix(3) == [97, 98, 98])
+        #expect(stream.generatedTokenIds?.count == stream.tokensGenerated)
+    }
+
     @Test("A lone id the tokenizer has no token for is skipped; the reply goes on")
     func loneUnknownIdIsSkipped() async throws {
         // MockTokenizer knows ids 0-255; 300 is past it, as a padded output layer's ids are.

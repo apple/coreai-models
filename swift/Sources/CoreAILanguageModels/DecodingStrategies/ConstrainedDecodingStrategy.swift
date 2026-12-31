@@ -307,6 +307,11 @@ extension ConstrainedDecodingStrategy.ConstrainedDecodedSequence {
             self.stopSequences = stopSequences
         }
 
+        deinit {
+            // A consumer that stops reading early leaves tokens whose results it never asked for.
+            textDecoder.recordRemainingIds()
+        }
+
         public func next() async throws -> GenerationResult? {
             if finished { return nil }
             do {

@@ -60,6 +60,42 @@ struct ConstrainedDecodingStopTests {
         #expect(stream.generatedTokenIds == [49, 50, 51])
     }
 
+    @Test("A reader that stops early still gets the IDs of the tokens held for a stop string")
+    func earlyExitKeepsHeldIds() async throws {
+        // "1", "2", "2": the last "2" can begin the stop "23", so it is held when the reader leaves.
+        let scripted: [Int32] = [49, 50, 50, 52, 53]
+        let tokenizer = MockTokenizer()
+        let options = InferenceOptions(maxTokens: 10)
+        let decoderOptions = DecoderOptions(
+            stopSequences: StopSequences(for: tokenizer, texts: ["23"], additionalEosTokenIds: []), recordTokenIds: true
+        )
+
+        let constrained = try await decode(
+            MockEngine(tokens: scripted, vocabSize: 256), maxTokens: 10, stops: ["23"], recordTokenIds: true)
+        var results = 0
+        for try await _ in constrained {
+            results += 1
+            if results == 2 { break }
+        }
+        #expect(constrained.generatedTokenIds == [49, 50, 50])
+        #expect(constrained.generatedTokenIds?.count == constrained.tokensGenerated)
+
+        let pipelined = try await PipelinedConstrainedDecodingStrategy(
+            jsonSchema: #"{"type": "integer"}"#, vocabSize: 256
+        )
+        .decode(
+            from: .tokens([1]), tokenizer: tokenizer,
+            inferenceEngine: MockConstrainedEngine(scriptedTokens: scripted),
+            samplingConfiguration: .greedy, options: options, decoderOptions: decoderOptions)
+        results = 0
+        for try await _ in pipelined {
+            results += 1
+            if results == 2 { break }
+        }
+        #expect(pipelined.generatedTokenIds?.prefix(3) == [49, 50, 50])
+        #expect(pipelined.generatedTokenIds?.count == pipelined.tokensGenerated)
+    }
+
     @Test("A cancelled read reports cancelled")
     func cancellation() async throws {
         let stopReason = try await Task {
