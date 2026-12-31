@@ -214,7 +214,7 @@ def _tiny_gemma2() -> torch.nn.Module:
         head_dim=16,
         query_pre_attn_scalar=16,
         sliding_window=4096,
-        attn_implementation="sdpa",
+        attn_implementation="eager",
     )
     src = Gemma2Model(cfg).eval()
     _randomize(src, seed=3)
@@ -229,7 +229,8 @@ def _tiny_gemma2_inputs(vocab_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     return ids, mask
 
 
-def test_gemma2_encoder_matches_transformers_sdpa() -> None:
+def test_gemma2_encoder_matches_transformers_eager() -> None:
+    # Gemma2Model rejects attn_implementation="sdpa" in transformers>=5.25.
     src = _tiny_gemma2()
     cfg = src.config
     length = TEXT_SEQUENCE_LENGTH + 10

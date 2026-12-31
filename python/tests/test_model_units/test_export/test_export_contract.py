@@ -553,6 +553,8 @@ class TestRegisteredModelsSatisfyTheContract:
                 if entry.hf_config_attr and hasattr(raw, entry.hf_config_attr)
                 else raw
             )
+            if getattr(cfg, "vocab_size", None) is None:
+                cfg.vocab_size = 262144
             cfg.num_hidden_layers = 2
             cfg.max_position_embeddings = MAX_CONTEXT_LENGTH
             m = entry.macos_class(cfg, model_device="meta")

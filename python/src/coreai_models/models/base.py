@@ -658,6 +658,8 @@ class BaseForCausalLM(torch.nn.Module):
         super().__init__()
         self.config = config
         self.use_attention_mask = use_attention_mask
+        if hasattr(config, "allow_global_per_layer_attribute_access"):
+            config.allow_global_per_layer_attribute_access = True
 
         with torch.device(model_device):
             self._init_model(config)

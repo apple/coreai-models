@@ -318,7 +318,7 @@ def test_bpe_merges_are_written_as_pairs(tmp_path):
         special_tokens=["<unk>", "<s>", "</s>"], end_of_word_suffix="</w>", vocab_size=60
     )
     tokenizer.train_from_iterator(["a photo of a cat", "a photo of the dog"] * 4, trainer)
-    tokenizer.post_processor = processors.RobertaProcessing(sep=("</s>", 2), cls=("<s>", 1))
+    tokenizer.post_processor = processors.RobertaProcessing(("</s>", 2), ("<s>", 1))
     snapshot = tmp_path / "snap"
     PreTrainedTokenizerFast(
         tokenizer_object=tokenizer, bos_token="<s>", eos_token="</s>", pad_token="</s>"

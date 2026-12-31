@@ -368,8 +368,10 @@ def test_apply_image_size_rebuilds_global_attention_rope():
 
     # Layer 7 is global (`global_attn_indexes`), the rest windowed. At 336 the grid equals
     # the window, so both collapse to the same 576-position table.
-    assert tuple(backbone.layers[7].rotary_emb.rope_embeddings_cos.shape) == (576, 64)
-    assert tuple(backbone.layers[0].rotary_emb.rope_embeddings_cos.shape) == (576, 64)
+    for layer in (backbone.layers[7], backbone.layers[0]):
+        assert tuple(layer.position_ids.shape) == (576, 2)
+        cos, _ = layer.rotary_emb(torch.empty(0), layer.position_ids)
+        assert tuple(cos.shape) == (1, 576, 64)
 
 
 def test_fill_hole_area_scales_with_mask_area():

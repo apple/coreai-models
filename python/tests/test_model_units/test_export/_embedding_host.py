@@ -270,7 +270,7 @@ def save_tiny_tokenizer(
             single="$A </s>", special_tokens=[("</s>", eos)]
         )
     else:
-        tokenizer.post_processor = processors.RobertaProcessing(sep=("</s>", eos), cls=("<s>", bos))
+        tokenizer.post_processor = processors.RobertaProcessing(("</s>", eos), ("<s>", bos))
     PreTrainedTokenizerFast(
         tokenizer_object=tokenizer,
         bos_token=None if bos is None else "<s>",
