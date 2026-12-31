@@ -795,7 +795,8 @@ public struct CoreAILanguageModel: LanguageModel {
                     ])
 
                 case .reasoning(let entryReasoning):
-                    reasoning += try textContent(of: entryReasoning.segments, in: entry)
+                    // Reasoning the model cannot read is left out, not refused: the reply stands without it.
+                    reasoning += (try? textContent(of: entryReasoning.segments, in: entry)) ?? ""
 
                 @unknown default:
                     continue

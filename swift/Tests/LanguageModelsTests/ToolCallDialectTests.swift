@@ -3,6 +3,7 @@
 // Use of this source code is governed by a BSD-3-clause license that can
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
+import CoreGraphics
 import Foundation
 import FoundationModels
 import TestUtilities
@@ -316,6 +317,25 @@ struct ToolCallDialectTests {
         #expect(
             tok.capturedMessages.map { $0["content"] as? String } == ["one", "two", "", "ok", "Done", "More"])
         #expect(tok.capturedMessages[2]["tool_calls"] != nil)
+    }
+
+    @Test("FM makeTokens leaves out reasoning it cannot read")
+    func fmSkipsUnreadableReasoning() throws {
+        let context = try #require(
+            CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = Transcript.Segment.attachment(.init(content: .image(.init(try #require(context.makeImage())))))
+        let tok = CapturingTokenizer()
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [
+                .prompt(makePrompt("one")),
+                .reasoning(Transcript.Reasoning(segments: [.text(.init(content: "look")), image])),
+                .response(Transcript.Response(assetIDs: [], segments: [.text(.init(content: "Done"))])),
+            ],
+            using: tok)
+        #expect(tok.capturedMessages.map { $0["content"] as? String } == ["one", "Done"])
+        #expect(tok.capturedMessages[1]["reasoning_content"] == nil)
     }
 
     private func makePrompt(_ text: String) -> Transcript.Prompt {
