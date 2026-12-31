@@ -240,6 +240,7 @@ public struct ChatMessage: Decodable, Sendable {
 
     public let role: String
     public let content: MessageContent
+    /// Read only on assistant messages. Other roles ignore the field, whatever its type.
     package let reasoningContent: String?
     public let toolCalls: [ToolCall]?
     public let toolCallId: String?

@@ -285,6 +285,39 @@ struct ToolCallDialectTests {
         #expect(tok.capturedAdditionalContext == nil)
     }
 
+    @Test("FM makeTokens passes each turn's reasoning to the template apart from its content")
+    func fmPassesReasoningHistory() throws {
+        func segments(_ text: String) -> [Transcript.Segment] {
+            text.isEmpty ? [] : [.text(Transcript.TextSegment(content: text))]
+        }
+        func reasoning(_ text: String) -> Transcript.Entry {
+            .reasoning(Transcript.Reasoning(segments: segments(text)))
+        }
+        func response(_ text: String) -> Transcript.Entry {
+            .response(Transcript.Response(assetIDs: [], segments: segments(text)))
+        }
+        let call = Transcript.ToolCall(id: "c1", toolName: "lookup", arguments: try GeneratedContent(json: "{}"))
+        let output = Transcript.ToolOutput(id: "c1", toolName: "lookup", segments: segments("ok"))
+        let tok = CapturingTokenizer()
+        _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
+            from: [
+                .prompt(makePrompt("one")), reasoning("cut off"),
+                .prompt(makePrompt("two")), reasoning("check "), reasoning("first"), response(""),
+                .toolCalls(Transcript.ToolCalls([call])), .toolOutput(output),
+                reasoning("answer"), response("Done"), response("More"),
+            ],
+            using: tok)
+        #expect(
+            tok.capturedMessages.map { $0["role"] as? String }
+                == ["user", "user", "assistant", "tool", "assistant", "assistant"])
+        #expect(
+            tok.capturedMessages.map { $0["reasoning_content"] as? String }
+                == [nil, nil, "check first", nil, "answer", nil])
+        #expect(
+            tok.capturedMessages.map { $0["content"] as? String } == ["one", "two", "", "ok", "Done", "More"])
+        #expect(tok.capturedMessages[2]["tool_calls"] != nil)
+    }
+
     private func makePrompt(_ text: String) -> Transcript.Prompt {
         Transcript.Prompt(segments: [.text(Transcript.TextSegment(content: text))])
     }

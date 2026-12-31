@@ -745,9 +745,18 @@ public struct CoreAILanguageModel: LanguageModel {
         /// The chat-template messages for transcript entries: instructions as a system message,
         /// prompts as user turns, responses as assistant turns, tool calls as an assistant turn's
         /// `tool_calls`, and tool output as tool turns. Instructions, prompts and responses with no
-        /// text have no message, and prior reasoning is left out.
+        /// text have no message. Reasoning goes in the `reasoning_content` of the assistant turn it
+        /// led to, and the template decides whether to render it.
         static func makeMessages(from entries: [Transcript.Entry]) throws(LanguageModelError) -> [Message] {
             var messages: [Message] = []
+            var reasoning = ""
+
+            func appendAssistant(_ message: Message) {
+                var message = message
+                if !reasoning.isEmpty { message["reasoning_content"] = reasoning }
+                reasoning = ""
+                messages.append(message)
+            }
 
             for entry in entries {
                 switch entry {
@@ -757,17 +766,19 @@ public struct CoreAILanguageModel: LanguageModel {
 
                 case .prompt(let prompt):
                     let text = try textContent(of: prompt.segments, in: entry)
+                    // Reasoning with no reply before the next prompt belongs to no turn.
+                    reasoning = ""
                     if !text.isEmpty { messages.append(["role": "user", "content": text]) }
 
                 case .response(let response):
                     let text = try textContent(of: response.segments, in: entry)
-                    if !text.isEmpty { messages.append(["role": "assistant", "content": text]) }
+                    if !text.isEmpty { appendAssistant(["role": "assistant", "content": text]) }
 
                 case .toolCalls(let toolCalls):
                     let calls = toolCalls.map {
                         ToolCallEntry(id: $0.id, name: $0.toolName, arguments: $0.arguments.jsonString)
                     }
-                    messages.append([
+                    appendAssistant([
                         "role": "assistant",
                         "content": "" as any Sendable,
                         "tool_calls": calls.map(\.message) as any Sendable,
@@ -783,9 +794,8 @@ public struct CoreAILanguageModel: LanguageModel {
                         "content": content,
                     ])
 
-                case .reasoning:
-                    // Don't echo the model's prior reasoning back into the prompt.
-                    continue
+                case .reasoning(let entryReasoning):
+                    reasoning += try textContent(of: entryReasoning.segments, in: entry)
 
                 @unknown default:
                     continue
