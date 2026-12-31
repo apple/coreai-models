@@ -228,6 +228,16 @@ struct ChatTemplateRenderingTests {
         #expect(try await handleChatCompletion(valid, state: state).status == .tooManyRequests)
     }
 
+    @Test("n other than 1 is a 400 before the request waits for a slot, not a 429 when the queue is full")
+    func unsupportedFieldRefusedBeforeQueueing() async throws {
+        let state = try await Self.makeState(maxQueueDepth: 0)
+        let held = try await state.acquireAccess(lane: .batched)
+        defer { held.release() }
+        let refused = try JSONDecoder().decode(
+            ChatCompletionRequest.self, from: Data(#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#.utf8))
+        #expect(try await handleChatCompletion(refused, state: state).status == .badRequest)
+    }
+
     private func errorDetail(_ error: ServerError) throws -> [String: Any] {
         let data = try JSONEncoder().encode(chatErrorBody(error))
         let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])

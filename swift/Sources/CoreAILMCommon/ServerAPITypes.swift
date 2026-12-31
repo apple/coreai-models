@@ -41,8 +41,14 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
     /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
     public let includeUsage: Bool?
+    /// Top-level fields this type does not know, one `"name: not used, ignored"` line each, sorted. An
+    /// explicit null is not listed.
+    public let warnings: [String]
+    /// Why the server refuses the request with 400, or nil: a ``FieldSupport/defaultOnly(_:reason:)`` field
+    /// set to anything but its default.
+    public let unsupported: String?
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case model, messages, temperature, stream, stop, tools, raw, seed
         case streamOptions = "stream_options"
         case maxTokens = "max_tokens"
@@ -57,10 +63,46 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         case parallelToolCalls = "parallel_tool_calls"
         case reasoningEffort = "reasoning_effort"
         case returnTokenIds = "return_token_ids"
+        case n, logprobs
+        case topLogprobs = "top_logprobs"
     }
 
     enum StreamOptionsKeys: String, CodingKey {
         case includeUsage = "include_usage"
+    }
+
+    /// What the server does with a request field.
+    enum FieldSupport: Equatable {
+        case honoured
+        /// Served only at this value (or null), which is honoured without a warning; any other value, wrong
+        /// types included, is refused with 400 and the reason.
+        case defaultOnly(DefaultValue, reason: String)
+    }
+
+    /// The one value a ``FieldSupport/defaultOnly(_:reason:)`` field may have.
+    enum DefaultValue: Equatable {
+        case int(Int)
+        case bool(Bool)
+    }
+
+    /// What the server does with each field this type decodes. No `default`, so a new field does
+    /// not compile until it has a decision.
+    static func support(_ key: CodingKeys) -> FieldSupport {
+        switch key {
+        case .messages, .temperature, .stream, .streamOptions, .stop, .tools, .toolChoice, .parallelToolCalls, .raw,
+            .seed, .maxTokens, .maxCompletionTokens, .topP, .topK, .frequencyPenalty, .presencePenalty, .logitBias,
+            .responseFormat, .reasoningEffort, .returnTokenIds:
+            return .honoured
+        // Accepted and not checked: one model is served, and a warning on every request would be noise.
+        case .model:
+            return .honoured
+        case .n:
+            return .defaultOnly(.int(1), reason: "only one choice is generated")
+        case .logprobs:
+            return .defaultOnly(.bool(false), reason: "chat completions return no log-probabilities")
+        case .topLogprobs:
+            return .defaultOnly(.int(0), reason: "chat completions return no log-probabilities")
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -98,6 +140,34 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         } else {
             stop = nil
         }
+
+        // An explicit null is a field the client did not set.
+        unsupported =
+            CodingKeys.allCases.lazy.compactMap { key -> String? in
+                guard case .defaultOnly(let value, let reason) = Self.support(key), container.contains(key),
+                    (try? container.decodeNil(forKey: key)) != true
+                else { return nil }
+                let isDefault =
+                    switch value {
+                    case .int(let expected): (try? container.decode(Int.self, forKey: key)) == expected
+                    case .bool(let expected): (try? container.decode(Bool.self, forKey: key)) == expected
+                    }
+                return isDefault ? nil : "\(key.stringValue): \(reason)"
+            }.first
+        let others = try decoder.container(keyedBy: AnyKey.self)
+        warnings = others.allKeys.filter {
+            CodingKeys(stringValue: $0.stringValue) == nil && (try? others.decodeNil(forKey: $0)) != true
+        }
+        .map { "\($0.stringValue): not used, ignored" }
+        .sorted()
+    }
+
+    /// Any key of a JSON object, to find the fields `CodingKeys` does not list.
+    private struct AnyKey: CodingKey {
+        let stringValue: String
+        init(stringValue: String) { self.stringValue = stringValue }
+        var intValue: Int? { nil }
+        init?(intValue: Int) { nil }
     }
 
     /// Whether any message has an `image_url` content part.
@@ -352,12 +422,14 @@ public struct ChatCompletionResponse: Encodable, Sendable {
     public let systemFingerprint: String?
     /// The prompt's token IDs, for a request with `return_token_ids`; left out otherwise.
     public let promptTokenIds: [Int32]?
+    /// The request's ``ChatCompletionRequest/warnings``; left out when there are none.
+    public let warnings: [String]?
 
     public init(
         id: String, object: String = "chat.completion",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [Choice], usage: Usage? = nil,
-        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil
+        systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil, warnings: [String]? = nil
     ) {
         self.id = id
         self.object = object
@@ -367,10 +439,11 @@ public struct ChatCompletionResponse: Encodable, Sendable {
         self.usage = usage
         self.systemFingerprint = systemFingerprint
         self.promptTokenIds = promptTokenIds
+        self.warnings = warnings
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, object, created, model, choices, usage
+        case id, object, created, model, choices, usage, warnings
         case systemFingerprint = "system_fingerprint"
         case promptTokenIds = "prompt_token_ids"
     }
@@ -451,13 +524,16 @@ public struct ChatCompletionChunk: Encodable, Sendable {
     /// The request's usage, on the last chunk of a stream with `stream_options.include_usage`; left out
     /// otherwise.
     public let usage: ChatCompletionResponse.Usage?
+    /// The request's ``ChatCompletionRequest/warnings``, on the first chunk only; left out when there
+    /// are none.
+    public let warnings: [String]?
 
     public init(
         id: String, object: String = "chat.completion.chunk",
         created: Int = Int(Date().timeIntervalSince1970),
         model: String, choices: [ChunkChoice],
         systemFingerprint: String? = nil, promptTokenIds: [Int32]? = nil,
-        usage: ChatCompletionResponse.Usage? = nil
+        usage: ChatCompletionResponse.Usage? = nil, warnings: [String]? = nil
     ) {
         self.id = id
         self.object = object
@@ -467,10 +543,11 @@ public struct ChatCompletionChunk: Encodable, Sendable {
         self.systemFingerprint = systemFingerprint
         self.promptTokenIds = promptTokenIds
         self.usage = usage
+        self.warnings = warnings
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, object, created, model, choices
+        case id, object, created, model, choices, warnings
         case systemFingerprint = "system_fingerprint"
         case promptTokenIds = "prompt_token_ids"
         case usage

@@ -130,6 +130,7 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     // Checks that need no engine run before the request waits for a slot, so they answer 400, not 429.
     let outputSchema: String?
     do {
+        try checkSupportedFields(chatRequest)
         try checkMessageRoles(chatRequest)
         try checkContentParts(chatRequest)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
@@ -335,7 +336,8 @@ func runChatCompletion(
             totalTokens: promptTokens.count + genTokenCount
         ),
         systemFingerprint: state.systemFingerprint,
-        promptTokenIds: prepared.decoderOptions.recordTokenIds ? promptTokens : nil
+        promptTokenIds: prepared.decoderOptions.recordTokenIds ? promptTokens : nil,
+        warnings: chatRequest.warnings.isEmpty ? nil : chatRequest.warnings
     )
 
     return ChatCompletionOutcome(
@@ -553,12 +555,13 @@ struct StreamingOutcome {
 }
 
 /// Preflight for a chat generation, streaming or not: tokenize, encode images, validate, and prime the
-/// prefix cache. Throws `ServerError.badRequest` for oversized prompts, non-positive max_tokens,
-/// out-of-range sampling values and unacceptable images so callers can map to HTTP 400 before
-/// opening the stream.
+/// prefix cache. Throws `ServerError.badRequest` for an unsupported request field value, oversized
+/// prompts, non-positive max_tokens, out-of-range sampling values and unacceptable images so callers
+/// can map to HTTP 400 before opening the stream.
 func prepareStreaming(
     chatRequest: ChatCompletionRequest, state: ServerState, sessionID: String? = nil, streaming: Bool = true
 ) async throws -> PreparedStream {
+    try checkSupportedFields(chatRequest)
     let requestMaxTokens = chatRequest.maxCompletionTokens ?? chatRequest.maxTokens ?? state.config.defaultMaxTokens
     guard requestMaxTokens > 0 else {
         throw ServerError.badRequest("max_tokens must be positive")
@@ -571,6 +574,9 @@ func prepareStreaming(
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
+    if !chatRequest.warnings.isEmpty {
+        logSummary("\(ts()) [\(requestID)] \(chatRequest.warnings.joined(separator: "; "))")
+    }
 
     let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
@@ -891,12 +897,9 @@ private func handleStreamingRequest(
                 let tokenIds = try generatedTokenIds(
                     of: started.tokens, from: sentTokenIds, requested: returnTokenIds)
                 sentTokenIds += tokenIds?.count ?? 0
-                let chunk = ChatCompletionChunk(
-                    id: prepared.requestID, object: "chat.completion.chunk", created: created,
-                    model: state.config.modelName,
-                    choices: [.init(index: 0, delta: delta, finishReason: finishReason, tokenIds: tokenIds)],
-                    systemFingerprint: state.systemFingerprint,
-                    promptTokenIds: returnTokenIds && delta.role != nil ? prepared.promptTokensInt32 : nil)
+                let chunk = streamChunk(
+                    delta, finishReason: finishReason, tokenIds: tokenIds, prepared: prepared,
+                    chatRequest: chatRequest, created: created, state: state)
                 if let data = try? encoder.encode(chunk), let json = String(data: data, encoding: .utf8) {
                     try await writer.write(ByteBuffer(string: "data: \(json)\n\n"))
                 }
@@ -943,6 +946,14 @@ private func handleStreamingRequest(
 /// `response_format`'s; nil when the reply is free.
 func replySchema(_ chatRequest: ChatCompletionRequest, toolCallMode: ToolCallMode) -> String? {
     toolCallMode.forcedSchema ?? chatRequest.responseFormat?.extractedSchema
+}
+
+/// Throws `ServerError.badRequest` for a field value the server cannot give (`n` other than 1, log-probabilities).
+/// The HTTP route checks before the request takes a slot; `prepareStreaming` checks again for `--replay`.
+func checkSupportedFields(_ chatRequest: ChatCompletionRequest) throws {
+    if let unsupported = chatRequest.unsupported {
+        throw ServerError.badRequest(unsupported)
+    }
 }
 
 /// Throws `ServerError.badRequest` for a message whose role, in any case, is not one of
@@ -1298,6 +1309,22 @@ func requireSchemaSupport(_ schema: String?, forTools: Bool, state: ServerState)
     throw ServerError.badRequest(
         "\(source) needs an engine that returns logits or masks them on the GPU, and this "
             + "server's does neither; serve the model with --variant coreai-sequential for guided generation")
+}
+
+/// A streamed chunk holding `delta`. The first chunk, the one with the role, also carries the prompt's token IDs
+/// (when requested) and the request's warnings.
+func streamChunk(
+    _ delta: ChatCompletionChunk.Delta, finishReason: String?, tokenIds: [Int32]?, prepared: PreparedStream,
+    chatRequest: ChatCompletionRequest, created: Int, state: ServerState
+) -> ChatCompletionChunk {
+    let first = delta.role != nil
+    return ChatCompletionChunk(
+        id: prepared.requestID, object: "chat.completion.chunk", created: created,
+        model: state.config.modelName,
+        choices: [.init(index: 0, delta: delta, finishReason: finishReason, tokenIds: tokenIds)],
+        systemFingerprint: state.systemFingerprint,
+        promptTokenIds: first && prepared.decoderOptions.recordTokenIds ? prepared.promptTokensInt32 : nil,
+        warnings: first && !chatRequest.warnings.isEmpty ? chatRequest.warnings : nil)
 }
 
 /// The last chunk before `[DONE]` of a stream with `stream_options.include_usage`: no choices, and the
