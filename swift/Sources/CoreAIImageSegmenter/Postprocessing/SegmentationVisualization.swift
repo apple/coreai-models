@@ -116,7 +116,8 @@ public enum SegmentationVisualization {
         //     C_out = C_new + C_old * (1 - a_new)
         //     a_out = a_new + a_old * (1 - a_new)
         var pixels = [UInt8](repeating: 0, count: maskWidth * maskHeight * 4)
-        for (segIdx, segment) in segments.enumerated() {
+        // Draw back to front, so index 0 ends up on top.
+        for (segIdx, segment) in segments.enumerated().reversed() {
             guard segment.mask.count == maskWidth * maskHeight else { continue }
             let (r, g, b) = instanceColor(index: segIdx, total: segments.count)
             let alphaByte: UInt8 = 153  // ~60% opacity
