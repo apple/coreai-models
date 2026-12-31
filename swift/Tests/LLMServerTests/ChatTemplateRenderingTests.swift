@@ -6,6 +6,7 @@
 import CoreAILMCommon
 import CoreAILanguageModels
 import Foundation
+import NIOCore
 import TestUtilities
 import Testing
 import Tokenizers
@@ -49,8 +50,9 @@ struct ChatTemplateRenderingTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
         let tokens = try tokenizeMessages(
-            request.messages, tools: request.tools, reasoningEffort: reasoningEffort, tokenizer: tokenizer,
-            toolCallDetection: nil, templateKnowsDeveloperRole: templateKnowsDeveloperRole)
+            request.messages, tools: request.tools, reasoningEffort: reasoningEffort ?? request.reasoningEffort,
+            chatTemplateKwargs: request.chatTemplateKwargs, tokenizer: tokenizer, toolCallDetection: nil,
+            templateKnowsDeveloperRole: templateKnowsDeveloperRole)
         return tokenizer.decode(tokens: tokens)
     }
 
@@ -382,5 +384,459 @@ struct ChatTemplateRenderingTests {
         #expect(mistral.templateCallId("x-1") == "0000000x1")
         let qwen = ToolCallDetection(openMarker: "<tool_call>", closeMarker: "</tool_call>", format: .json)
         #expect(qwen.templateCallId("call_ab12cd34") == "call_ab12cd34")
+    }
+
+    @Test("chat_template_kwargs enable_thinking false reaches the template as a Boolean false")
+    func chatTemplateKwargsEnableThinkingFalse() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}
+            {% endfor -%}
+            {%- if enable_thinking %}thinking=on{% else %}thinking=off{% endif %}\
+            ({{ enable_thinking }})
+            """
+        let withFalse = #"""
+            {"model": "m", "messages": [{"role": "user", "content": "Hello"}],
+             "chat_template_kwargs": {"enable_thinking": false}}
+            """#
+        #expect(try await render(withFalse, template: template) == "[user]Hello\nthinking=off(False)")
+
+        // Empty object and missing field preserve existing behavior (enable_thinking unset).
+        let withEmpty =
+            #"{"model": "m", "messages": [{"role": "user", "content": "Hello"}], "chat_template_kwargs": {}}"#
+        let withoutKwargs = #"{"model": "m", "messages": [{"role": "user", "content": "Hello"}]}"#
+        #expect(try await render(withEmpty, template: template) == "[user]Hello\nthinking=off()")
+        #expect(try await render(withoutKwargs, template: template) == "[user]Hello\nthinking=off()")
+    }
+
+    @Test("Matching reasoning_effort and chat_template_kwargs render consistently without duplication")
+    func matchingReasoningEffortAndChatTemplateKwargs() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}
+            {% endfor -%}
+            thinking={{ enable_thinking }}|\
+            effort={% if reasoning_effort %}{{ reasoning_effort }}{% else %}unset{% endif %}
+            """
+        let noneMatch = #"""
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}],
+             "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": false}}
+            """#
+        #expect(try await render(noneMatch, template: template) == "[user]Hi\nthinking=False|effort=unset")
+
+        let highMatch = #"""
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}],
+             "reasoning_effort": "high",
+             "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "high"}}
+            """#
+        #expect(try await render(highMatch, template: template) == "[user]Hi\nthinking=True|effort=high")
+
+        let state = try await Self.makeState(maxQueueDepth: 1)
+        let noneResponse = try await handleChatCompletionsFromBody(body: ByteBuffer(string: noneMatch), state: state)
+        #expect(noneResponse.status == .ok)
+        let highResponse = try await handleChatCompletionsFromBody(body: ByteBuffer(string: highMatch), state: state)
+        #expect(highResponse.status == .ok)
+    }
+
+    @Test("Conflicting reasoning_effort and chat_template_kwargs return HTTP 400 before queueing")
+    func conflictingReasoningEffortAndChatTemplateKwargs() async throws {
+        let state = try await Self.makeState(maxQueueDepth: 0)
+        let held = try await state.acquireAccess(lane: .batched)
+        defer { held.release() }
+
+        let conflicts = [
+            #"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high","#
+                + #""chat_template_kwargs":{"enable_thinking":false}}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"none","#
+                + #""chat_template_kwargs":{"enable_thinking":true}}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high","#
+                + #""chat_template_kwargs":{"reasoning_effort":"low"}}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"none","#
+                + #""chat_template_kwargs":{"reasoning_effort":"high"}}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"high","#
+                + #""chat_template_kwargs":{"enable_thinking":"true"}}"#,
+        ]
+        for body in conflicts {
+            let response = try await handleChatCompletionsFromBody(body: ByteBuffer(string: body), state: state)
+            #expect(response.status == .badRequest)
+            let request = try ChatCompletionRequest(json: Data(body.utf8))
+            await #expect(throws: ServerError.self) {
+                _ = try await prepareStreaming(chatRequest: request, state: state)
+            }
+        }
+    }
+
+    @Test("Invalid chat_template_kwargs structures return HTTP 400")
+    func invalidChatTemplateKwargsStructures() async throws {
+        let state = try await Self.makeState(maxQueueDepth: 1)
+        let invalidBodies = [
+            #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":"false"}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":123}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":true}"#,
+            #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":["enable_thinking"]}"#,
+        ]
+        for body in invalidBodies {
+            let response = try await handleChatCompletionsFromBody(body: ByteBuffer(string: body), state: state)
+            #expect(response.status == .badRequest)
+        }
+    }
+
+    @Test("Nested JSON values in chat_template_kwargs are preserved into the template context")
+    func nestedChatTemplateKwargs() async throws {
+        let template = """
+            {{ label }}|{{ count }}|{{ ratio }}|{{ flag }}|\
+            {{ items | tojson }}|{{ nested.mode }}|{{ nested.limits | tojson }}
+            """
+        let requestJSON = #"""
+            {
+              "model": "m",
+              "messages": [{"role": "user", "content": "Hi"}],
+              "chat_template_kwargs": {
+                "label": "fast",
+                "count": 3,
+                "ratio": 0.5,
+                "flag": true,
+                "items": ["a", 2, false],
+                "nested": {
+                  "mode": "strict",
+                  "limits": {"max": 10, "min": 1}
+                }
+              }
+            }
+            """#
+        #expect(
+            try await render(requestJSON, template: template)
+                == #"fast|3|0.5|True|["a", 2, false]|strict|{"max": 10, "min": 1}"#)
+    }
+
+    @Test("Server default reasoning_effort does not conflict with per-request chat_template_kwargs")
+    func serverDefaultWithChatTemplateKwargs() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}
+            |thinking={{ enable_thinking }}|\
+            effort={% if reasoning_effort %}{{ reasoning_effort }}{% else %}unset{% endif %}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: "high", supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let body = #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#
+        let request = try ChatCompletionRequest(json: Data(body.utf8))
+        let prepared = try await prepareStreaming(chatRequest: request, state: state, streaming: false)
+        let prompt = state.tokenizer.decode(tokens: prepared.promptTokensInt32.map(Int.init))
+        #expect(prompt == "[user]Hi|thinking=False|effort=unset")
+
+        let noKwargs = try ChatCompletionRequest(json: Data(#"{"messages":[{"role":"user","content":"Hi"}]}"#.utf8))
+        let defaultPrepared = try await prepareStreaming(chatRequest: noKwargs, state: state, streaming: false)
+        let defaultPrompt = state.tokenizer.decode(tokens: defaultPrepared.promptTokensInt32.map(Int.init))
+        #expect(defaultPrompt == "[user]Hi|thinking=True|effort=high")
+
+        let unrelatedBody = #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"tag":"x"}}"#
+        let unrelatedReq = try ChatCompletionRequest(json: Data(unrelatedBody.utf8))
+        let unrelatedPrepared = try await prepareStreaming(chatRequest: unrelatedReq, state: state, streaming: false)
+        let unrelatedPrompt = state.tokenizer.decode(tokens: unrelatedPrepared.promptTokensInt32.map(Int.init))
+        #expect(unrelatedPrompt == "[user]Hi|thinking=True|effort=high")
+    }
+
+    @Test("Reserved keys in chat_template_kwargs return HTTP 400 before queueing")
+    func reservedKeysInChatTemplateKwargs() async throws {
+        let state = try await Self.makeState(maxQueueDepth: 0)
+        let held = try await state.acquireAccess(lane: .batched)
+        defer { held.release() }
+
+        let reservedBodies: [(String, String)] = [
+            (
+                "messages",
+                #"{"messages":[{"role":"user","content":"Hi"}],"#
+                    + #""chat_template_kwargs":{"messages":[{"role":"system","content":"override"}]}}"#
+            ),
+            (
+                "tools",
+                #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"tools":[]}}"#
+            ),
+            (
+                "add_generation_prompt",
+                #"{"messages":[{"role":"user","content":"Hi"}],"#
+                    + #""chat_template_kwargs":{"add_generation_prompt":false}}"#
+            ),
+        ]
+        for (key, body) in reservedBodies {
+            let response = try await handleChatCompletionsFromBody(body: ByteBuffer(string: body), state: state)
+            #expect(response.status == .badRequest)
+            let request = try ChatCompletionRequest(json: Data(body.utf8))
+            let error = await #expect(throws: ServerError.self) {
+                _ = try await prepareStreaming(chatRequest: request, state: state)
+            }
+            #expect(error?.isBadRequest == true)
+            #expect(error?.localizedDescription.contains("'\(key)'") == true)
+        }
+    }
+
+    @Test("Null values in chat_template_kwargs return HTTP 400 before queueing")
+    func nullValuesInChatTemplateKwargs() async throws {
+        let state = try await Self.makeState(maxQueueDepth: 0)
+        let held = try await state.acquireAccess(lane: .batched)
+        defer { held.release() }
+
+        let nullBodies: [(String, String)] = [
+            (
+                "custom_value",
+                #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"custom_value":null}}"#
+            ),
+            (
+                "enable_thinking",
+                #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":null}}"#
+            ),
+            (
+                "items",
+                #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"items":[1,null]}}"#
+            ),
+            (
+                "nested",
+                #"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"nested":{"inner":null}}}"#
+            ),
+        ]
+        for (key, body) in nullBodies {
+            let response = try await handleChatCompletionsFromBody(body: ByteBuffer(string: body), state: state)
+            #expect(response.status == .badRequest)
+            let request = try ChatCompletionRequest(json: Data(body.utf8))
+            let error = await #expect(throws: ServerError.self) {
+                _ = try await prepareStreaming(chatRequest: request, state: state)
+            }
+            #expect(error?.isBadRequest == true)
+            #expect(error?.localizedDescription.contains("'\(key)'") == true)
+        }
+    }
+
+    @Test("Schema-constrained output keeps thinking disabled even with chat_template_kwargs")
+    func constrainedOutputDisablesThinkingOverChatTemplateKwargs() async throws {
+        let template = """
+            {%- if enable_thinking %}<think>\n{% endif -%}\
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}\
+            |thinking={{ enable_thinking }}|custom={{ custom }}|\
+            effort={% if reasoning_effort %}{{ reasoning_effort }}{% else %}unset{% endif %}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: template, additionalSpecialTokens: ["<think>", "</think>"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let body = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "response_format":{"type":"json_object"},
+             "chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"high","custom":"ok"}}
+            """#
+        let request = try ChatCompletionRequest(json: Data(body.utf8))
+        let prepared = try await prepareStreaming(chatRequest: request, state: state, streaming: false)
+        let prompt = state.tokenizer.decode(tokens: prepared.promptTokensInt32.map(Int.init))
+        #expect(prompt == "[user]Hi|thinking=False|custom=ok|effort=unset")
+        #expect(!prepared.promptOpensReasoning)
+    }
+
+    @Test("Schema-constrained output rejects alternative thinking kwargs that open reasoning")
+    func constrainedOutputRejectsAlternativeThinkingKwargs() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}\
+            |thinking={{ thinking }}|custom={{ custom }}\
+            {%- if thinking %}<think>\n{% endif -%}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: template, additionalSpecialTokens: ["<think>", "</think>"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let rejectedBody = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "response_format":{"type":"json_object"},
+             "chat_template_kwargs":{"thinking":true,"custom":"ok"}}
+            """#
+        let rejectedResponse = try await handleChatCompletionsFromBody(
+            body: ByteBuffer(string: rejectedBody), state: state)
+        #expect(rejectedResponse.status == .badRequest)
+        let rejectedRequest = try ChatCompletionRequest(json: Data(rejectedBody.utf8))
+        let error = await #expect(throws: ServerError.self) {
+            _ = try await prepareStreaming(chatRequest: rejectedRequest, state: state, streaming: false)
+        }
+        #expect(error?.isBadRequest == true)
+        #expect(error?.localizedDescription.contains("chat_template_kwargs") == true)
+        #expect(error?.localizedDescription.contains("response_format") == true)
+        #expect(error?.localizedDescription.contains("tool_choice") == true)
+
+        let disabledBody = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}},
+             "chat_template_kwargs":{"thinking":false,"custom":"ok"}}
+            """#
+        let disabledRequest = try ChatCompletionRequest(json: Data(disabledBody.utf8))
+        let disabledPrepared = try await prepareStreaming(chatRequest: disabledRequest, state: state, streaming: false)
+        let disabledPrompt = state.tokenizer.decode(tokens: disabledPrepared.promptTokensInt32.map(Int.init))
+        #expect(disabledPrompt == "[user]Hi|thinking=False|custom=ok")
+        #expect(!disabledPrepared.promptOpensReasoning)
+        #expect(disabledPrepared.outputSchema != nil)
+
+        let unconstrainedBody = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "chat_template_kwargs":{"thinking":true,"custom":"ok"}}
+            """#
+        let unconstrainedRequest = try ChatCompletionRequest(json: Data(unconstrainedBody.utf8))
+        let unconstrainedPrepared = try await prepareStreaming(
+            chatRequest: unconstrainedRequest, state: state, streaming: false)
+        let unconstrainedPrompt = state.tokenizer.decode(tokens: unconstrainedPrepared.promptTokensInt32.map(Int.init))
+        #expect(unconstrainedPrompt == "[user]Hi|thinking=True|custom=ok<think>\n")
+        #expect(unconstrainedPrepared.promptOpensReasoning)
+        #expect(unconstrainedPrepared.outputSchema == nil)
+    }
+
+    @Test("Schema-constrained output allows custom kwargs when template opens reasoning by default")
+    func constrainedOutputAllowsCustomKwargsOnDefaultReasoningTemplate() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}\
+            |thinking={{ thinking }}|custom={{ custom }}\
+            {%- if thinking is not defined or thinking %}<think>\n{% endif -%}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: template, additionalSpecialTokens: ["<think>", "</think>"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let customOnlyBody = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "response_format":{"type":"json_object"},
+             "chat_template_kwargs":{"custom":"ok"}}
+            """#
+        let customOnlyRequest = try ChatCompletionRequest(json: Data(customOnlyBody.utf8))
+        let customOnlyPrepared = try await prepareStreaming(
+            chatRequest: customOnlyRequest, state: state, streaming: false)
+        let customOnlyPrompt = state.tokenizer.decode(tokens: customOnlyPrepared.promptTokensInt32.map(Int.init))
+        #expect(customOnlyPrompt == "[user]Hi|thinking=|custom=ok<think>\n")
+        #expect(customOnlyPrepared.promptOpensReasoning)
+        #expect(customOnlyPrepared.outputSchema != nil)
+
+        let disabledBody = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "response_format":{"type":"json_object"},
+             "chat_template_kwargs":{"thinking":false,"custom":"ok"}}
+            """#
+        let disabledRequest = try ChatCompletionRequest(json: Data(disabledBody.utf8))
+        let disabledPrepared = try await prepareStreaming(
+            chatRequest: disabledRequest, state: state, streaming: false)
+        let disabledPrompt = state.tokenizer.decode(tokens: disabledPrepared.promptTokensInt32.map(Int.init))
+        #expect(disabledPrompt == "[user]Hi|thinking=False|custom=ok")
+        #expect(!disabledPrepared.promptOpensReasoning)
+    }
+
+    @Test("Schema-constrained output preserves reasoning_effort none in chat_template_kwargs")
+    func constrainedOutputPreservesNoneReasoningEffortKwarg() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}\
+            |thinking={{ enable_thinking }}|custom={{ custom }}|\
+            effort={% if reasoning_effort %}{{ reasoning_effort }}{% else %}unset{% endif %}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: "high", supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let body = #"""
+            {"messages":[{"role":"user","content":"Hi"}],
+             "response_format":{"type":"json_object"},
+             "chat_template_kwargs":{"reasoning_effort":"none","custom":"ok"}}
+            """#
+        let request = try ChatCompletionRequest(json: Data(body.utf8))
+        let prepared = try await prepareStreaming(chatRequest: request, state: state, streaming: false)
+        let prompt = state.tokenizer.decode(tokens: prepared.promptTokensInt32.map(Int.init))
+        #expect(prompt == "[user]Hi|thinking=False|custom=ok|effort=none")
+        #expect(!prepared.promptOpensReasoning)
+    }
+
+    @Test("Forced tool_choice rejects chat_template_kwargs that open reasoning with HTTP 400")
+    func forcedToolChoiceRejectsReasoningOpeningKwargs() async throws {
+        let template = """
+            {%- for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor -%}\
+            |thinking={{ thinking }}|custom={{ custom }}\
+            {%- if thinking %}<think>\n{% endif -%}
+            """
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: template, additionalSpecialTokens: ["<think>", "</think>"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ServerConfig(
+            modelName: "stub", defaultMaxTokens: 4, defaultTemperature: 0, defaultTopP: nil, defaultTopK: nil,
+            defaultMinP: nil, defaultReasoningEffort: nil, supportsLogprobs: false, maxContextLength: 4096,
+            vocabSize: nil, additionalEosTokenIds: [], maxQueueDepth: 1)
+        let state = ServerState(
+            engine: ScriptedEngine(supportsLogits: true),
+            tokenizer: try await AutoTokenizer.from(modelFolder: directory), config: config)
+
+        let tool = #"""
+            {"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}
+            """#
+        let forcedChoices = [
+            #""required""#,
+            #"{"type":"function","function":{"name":"get_weather"}}"#,
+        ]
+        for choice in forcedChoices {
+            let rejectedBody = #"""
+                {"messages":[{"role":"user","content":"Weather?"}],
+                 "tools":[\#(tool)],
+                 "tool_choice":\#(choice),
+                 "chat_template_kwargs":{"thinking":true,"custom":"ok"}}
+                """#
+            let response = try await handleChatCompletionsFromBody(
+                body: ByteBuffer(string: rejectedBody), state: state)
+            #expect(response.status == .badRequest)
+            let rejectedRequest = try ChatCompletionRequest(json: Data(rejectedBody.utf8))
+            let error = await #expect(throws: ServerError.self) {
+                _ = try await prepareStreaming(chatRequest: rejectedRequest, state: state, streaming: false)
+            }
+            let thrown = try #require(error)
+            #expect(thrown.isBadRequest)
+            let detail = try errorDetail(thrown)
+            #expect(detail["type"] as? String == "invalid_request_error")
+            let message = try #require(detail["message"] as? String)
+            #expect(message.contains("chat_template_kwargs"))
+            #expect(message.contains("response_format"))
+            #expect(message.contains("tool_choice"))
+        }
+
+        let disabledBody = #"""
+            {"messages":[{"role":"user","content":"Weather?"}],
+             "tools":[\#(tool)],
+             "tool_choice":"required",
+             "chat_template_kwargs":{"thinking":false,"custom":"ok"}}
+            """#
+        let disabledRequest = try ChatCompletionRequest(json: Data(disabledBody.utf8))
+        let disabledPrepared = try await prepareStreaming(
+            chatRequest: disabledRequest, state: state, streaming: false)
+        let disabledPrompt = state.tokenizer.decode(tokens: disabledPrepared.promptTokensInt32.map(Int.init))
+        #expect(disabledPrompt == "[user]Weather?|thinking=False|custom=ok")
+        #expect(!disabledPrepared.promptOpensReasoning)
+        #expect(disabledPrepared.outputSchema != nil)
     }
 }

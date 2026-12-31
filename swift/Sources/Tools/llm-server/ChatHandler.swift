@@ -105,7 +105,7 @@ private func handleAutoRoute(request: Request, state: ServerState) async throws 
     }
 }
 
-private func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState, sessionID: String? = nil) async throws
+func handleChatCompletionsFromBody(body: ByteBuffer, state: ServerState, sessionID: String? = nil) async throws
     -> Response
 {
     let chatRequest: ChatCompletionRequest
@@ -132,6 +132,8 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     do {
         try checkMessageRoles(chatRequest)
         try checkContentParts(chatRequest)
+        try ReasoningEffort.validateTemplateKwargs(
+            reasoningEffort: chatRequest.reasoningEffort, chatTemplateKwargs: chatRequest.chatTemplateKwargs)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -568,6 +570,8 @@ func prepareStreaming(
     }
     try checkMessageRoles(chatRequest)
     try checkContentParts(chatRequest)
+    try ReasoningEffort.validateTemplateKwargs(
+        reasoningEffort: chatRequest.reasoningEffort, chatTemplateKwargs: chatRequest.chatTemplateKwargs)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -575,14 +579,34 @@ func prepareStreaming(
     let samplingConfig = try makeSamplingConfig(for: chatRequest, toolCallMode: toolCallMode, state: state)
 
     let requestedEffort = ReasoningEffort.resolve(
-        request: chatRequest.reasoningEffort, default: state.config.defaultReasoningEffort)
+        request: chatRequest.reasoningEffort,
+        default: state.config.defaultReasoningEffort,
+        chatTemplateKwargs: chatRequest.chatTemplateKwargs)
     let reasoningEffort = promptReasoningEffort(requestedEffort, hasOutputSchema: outputSchema != nil)
     if let requestedEffort, reasoningEffort != requestedEffort {
         CLILogger.log(
             "[\(requestID)] constrained reply: reasoning_effort \(requestedEffort) ignored", component: "Server")
     }
+    let chatTemplateKwargs: [String: JSONValue]?
+    if outputSchema != nil, let kwargs = chatRequest.chatTemplateKwargs {
+        // Strip canonical thinking overrides so `promptReasoningEffort` can keep `enable_thinking: false`
+        // without triggering a validation conflict, while preserving disabling values and custom kwargs.
+        let filtered = kwargs.filter { key, value in
+            !(key == "enable_thinking" && value != .bool(false))
+                && !(key == "reasoning_effort" && !isDisablingReasoningEffort(value))
+        }
+        if filtered.count != kwargs.count {
+            CLILogger.log(
+                "[\(requestID)] constrained reply: chat_template_kwargs thinking setting ignored",
+                component: "Server")
+        }
+        chatTemplateKwargs = filtered
+    } else {
+        chatTemplateKwargs = chatRequest.chatTemplateKwargs
+    }
     let prompt = try await makeChatPrompt(
-        chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID)
+        chatRequest, reasoningEffort: reasoningEffort, state: state, sessionID: sessionID,
+        chatTemplateKwargs: chatTemplateKwargs)
     let promptTokens = prompt.tokens
     let stopSequences = buildStopSequences(
         stop: chatRequest.stop,
@@ -590,6 +614,21 @@ func prepareStreaming(
         additionalEosTokenIds: state.config.additionalEosTokenIds
     )
     try requireSchemaSupport(outputSchema, forTools: toolCallMode.forcedSchema != nil, state: state)
+    let promptOpensReasoning = ThinkTagParser.promptOpensReasoning(
+        promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat)
+    // Constrained replies must emit JSON from token 0. If user-supplied `chat_template_kwargs`
+    // (such as template-specific switches like `thinking: true`) caused the prompt to open a
+    // reasoning block that would not open without those kwargs, refuse the request rather than
+    // silently dropping arbitrary kwargs or priming the model to reason before a constrained token.
+    // Templates that independently open reasoning by default stay accepted (relying on
+    // `hasOutputSchema` / `isRaw` reply handling) so unrelated custom kwargs are not rejected.
+    if outputSchema != nil, promptOpensReasoning, let kwargs = chatTemplateKwargs, !kwargs.isEmpty,
+        try !promptOpensReasoningWithoutTemplateKwargs(chatRequest, reasoningEffort: reasoningEffort, state: state)
+    {
+        throw ServerError.badRequest(
+            "chat_template_kwargs left the prompt inside a reasoning block, which is incompatible with "
+                + "response_format or a forced tool_choice.")
+    }
     let input: Input = .tokens(promptTokens)
 
     guard promptTokens.count < state.config.maxContextLength else {
@@ -613,8 +652,7 @@ func prepareStreaming(
         decoderOptions: DecoderOptions(
             stopSequences: stopSequences, recordTokenIds: chatRequest.returnTokenIds == true),
         requestMaxTokens: requestMaxTokens, prefixReuseTokens: prefixReused,
-        promptOpensReasoning: ThinkTagParser.promptOpensReasoning(
-            promptTokens, tokenizer: state.tokenizer, format: state.thinkingFormat),
+        promptOpensReasoning: promptOpensReasoning,
         toolCallMode: toolCallMode, outputSchema: outputSchema)
 }
 
@@ -623,6 +661,27 @@ func prepareStreaming(
 /// opening a reasoning block the reply never closes.
 func promptReasoningEffort(_ requested: String?, hasOutputSchema: Bool) -> String? {
     hasOutputSchema && !ReasoningEffort.disablesThinking(requested) ? ReasoningEffort.none : requested
+}
+
+private func isDisablingReasoningEffort(_ value: JSONValue) -> Bool {
+    guard case .string(let effort) = value else { return false }
+    return ReasoningEffort.disablesThinking(effort)
+}
+
+/// Whether rendering `chatRequest` without `chat_template_kwargs` already opens a reasoning block.
+///
+/// Used for `response_format` and forced `tool_choice` replies (neither of which accepts image input)
+/// so unrelated custom `chat_template_kwargs` are not blamed when the template itself opens reasoning
+/// by default.
+private func promptOpensReasoningWithoutTemplateKwargs(
+    _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState
+) throws -> Bool {
+    let tokens = try tokenizeMessages(
+        chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
+        chatTemplateKwargs: nil, tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection,
+        images: .omitted, templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
+    return ThinkTagParser.promptOpensReasoning(
+        tokens, tokenizer: state.tokenizer, format: state.thinkingFormat)
 }
 
 /// Token stream and start time of a streaming decode. On the batched lane the request is already in
@@ -1003,12 +1062,15 @@ struct PromptImages {
 /// `ServerError.badRequest` for images the model does not accept or the server cannot read, and for a
 /// request the chat template refuses.
 func makeChatPrompt(
-    _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?
+    _ chatRequest: ChatCompletionRequest, reasoningEffort: String?, state: ServerState, sessionID: String?,
+    chatTemplateKwargs: [String: JSONValue]? = nil
 ) async throws -> ChatPrompt {
+    let effectiveKwargs = chatTemplateKwargs ?? chatRequest.chatTemplateKwargs
     func render(_ images: ImagePartRendering) throws -> [Int] {
         try tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
-            tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
+            chatTemplateKwargs: effectiveKwargs, tokenizer: state.tokenizer,
+            toolCallDetection: state.toolCallDetection, images: images,
             templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
     }
     if let vision = state.vision {
@@ -1078,7 +1140,8 @@ enum ImagePartRendering {
 /// Internal, not private, so tests can render a request through a real template.
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
-    reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
+    reasoningEffort: String? = nil, chatTemplateKwargs: [String: JSONValue]? = nil,
+    tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
     images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false
 ) throws -> [Int] {
     var imageIndex = 0
@@ -1178,8 +1241,9 @@ func tokenizeMessages(
     templateMessages = injectToolsIntoSystemMessageIfNeeded(
         templateMessages, toolSpecs: toolSpecs, detection: toolCallDetection)
 
+    let additionalContext = try ReasoningEffort.mergedTemplateContext(
+        reasoningEffort: reasoningEffort, chatTemplateKwargs: chatTemplateKwargs)
     do {
-        let additionalContext = ReasoningEffort.templateContext(reasoningEffort)
         let tokens = try tokenizer.applyChatTemplate(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)

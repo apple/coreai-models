@@ -36,22 +36,124 @@ public enum ReasoningEffort {
     /// - any level (for example `low`, `medium`, `high`) binds the level to `reasoning_effort` and
     ///   sets `enable_thinking` to `true`.
     public static func templateContext(_ effort: String?) -> [String: any Sendable] {
-        guard let value = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
-            return [:]
+        templateJSONContext(effort).mapValues(\.templateValue)
+    }
+
+    /// Template context keys populated by the tokenizer that `chat_template_kwargs` must not override.
+    private static let reservedTemplateKeys = ["messages", "tools", "add_generation_prompt"]
+
+    /// Validates `chatTemplateKwargs` and checks for conflicts with an explicit `reasoningEffort`.
+    ///
+    /// Throws `ServerError.badRequest` when `chatTemplateKwargs` uses a reserved key (`messages`,
+    /// `tools`, `add_generation_prompt`), contains a `null` value (top-level or nested), or specifies
+    /// the same reasoning template variable as `reasoningEffort` with a different value.
+    public static func validateTemplateKwargs(
+        reasoningEffort: String?,
+        chatTemplateKwargs: [String: JSONValue]?
+    ) throws {
+        guard let kwargs = chatTemplateKwargs, !kwargs.isEmpty else { return }
+        for key in reservedTemplateKeys {
+            if kwargs[key] != nil {
+                throw ServerError.badRequest(
+                    "chat_template_kwargs cannot override reserved key '\(key)'"
+                )
+            }
         }
-        if value.lowercased() == none {
-            return ["enable_thinking": false]
+        for key in kwargs.keys.sorted() {
+            if let value = kwargs[key], containsNull(value) {
+                throw ServerError.badRequest(
+                    "chat_template_kwargs value for '\(key)' cannot be null"
+                )
+            }
         }
-        return [
-            "reasoning_effort": value,
-            "enable_thinking": true,
-        ]
+        guard let trimmed = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return
+        }
+        for (key, effortValue) in templateJSONContext(trimmed) {
+            if let kwargValue = kwargs[key], kwargValue != effortValue {
+                throw ServerError.badRequest(
+                    "conflicting values for '\(key)' in reasoning_effort (\(trimmed)) and chat_template_kwargs"
+                )
+            }
+        }
+        // `"none"` omits `reasoning_effort` from `templateContext` so templates that reject `"none"`
+        // don't fail, but an explicit non-`"none"` `reasoning_effort` inside `chat_template_kwargs`
+        // still conflicts with top-level `reasoning_effort: "none"`.
+        if trimmed.lowercased() == none, let kwargEffort = kwargs["reasoning_effort"] {
+            guard case .string(let value) = kwargEffort,
+                value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == none
+            else {
+                throw ServerError.badRequest(
+                    "conflicting values for 'reasoning_effort' in reasoning_effort (\(trimmed)) "
+                        + "and chat_template_kwargs"
+                )
+            }
+        }
+    }
+
+    /// Merges `reasoningEffort` and `chatTemplateKwargs` into the chat template's `additionalContext`.
+    ///
+    /// Throws `ServerError.badRequest` when `chatTemplateKwargs` fails validation or conflicts with
+    /// `reasoningEffort`.
+    public static func mergedTemplateContext(
+        reasoningEffort: String?,
+        chatTemplateKwargs: [String: JSONValue]?
+    ) throws -> [String: any Sendable] {
+        try validateTemplateKwargs(reasoningEffort: reasoningEffort, chatTemplateKwargs: chatTemplateKwargs)
+        var context = chatTemplateKwargs ?? [:]
+        for (key, value) in templateJSONContext(reasoningEffort) {
+            context[key] = value
+        }
+        return context.mapValues(\.templateValue)
+    }
+
+    private static func containsNull(_ value: JSONValue) -> Bool {
+        switch value {
+        case .null:
+            return true
+        case .string, .number, .bool:
+            return false
+        case .array(let items):
+            return items.contains(where: containsNull)
+        case .object(let members):
+            return members.values.contains(where: containsNull)
+        }
     }
 
     /// Resolves the effort for a request: the per-request value takes precedence, then the server
     /// default, then `nil` (leaving the template default in place).
     public static func resolve(request: String?, default defaultEffort: String?) -> String? {
         request ?? defaultEffort
+    }
+
+    /// Resolves the effort for a request that may carry `chat_template_kwargs`.
+    ///
+    /// When `request` is omitted and `chat_template_kwargs` sets `enable_thinking` or `reasoning_effort`,
+    /// the server default is skipped so `chat_template_kwargs` controls thinking without mixing in
+    /// contradictory default keys.
+    public static func resolve(
+        request: String?,
+        default defaultEffort: String?,
+        chatTemplateKwargs: [String: JSONValue]?
+    ) -> String? {
+        if let request { return request }
+        if chatTemplateKwargs?["enable_thinking"] != nil || chatTemplateKwargs?["reasoning_effort"] != nil {
+            return nil
+        }
+        return defaultEffort
+    }
+
+    private static func templateJSONContext(_ effort: String?) -> [String: JSONValue] {
+        guard let value = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return [:]
+        }
+        if value.lowercased() == none {
+            return ["enable_thinking": .bool(false)]
+        }
+        return [
+            "reasoning_effort": .string(value),
+            "enable_thinking": .bool(true),
+        ]
     }
 
     /// Whether a resolved effort disables model thinking (canonical `none`), which the template
