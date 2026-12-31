@@ -718,7 +718,7 @@ def test_failed_overwrite_keeps_the_existing_bundle(tiny_bundle, tmp_path, monke
         )
     assert (copy / "metadata.json").read_text() == before
     assert (copy / "model.aimodel").exists()
-    assert [p.name for p in tmp_path.iterdir()] == ["bundle"]
+    assert {p.name for p in tmp_path.iterdir()} == {"bundle", ".bundle.lock"}
 
 
 # --- CLI and registry ---

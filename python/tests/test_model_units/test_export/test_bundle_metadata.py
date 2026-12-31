@@ -321,21 +321,18 @@ def test_staged_bundle_dir_restores_a_bundle_stranded_by_an_interrupted_swap(tmp
 def test_staged_bundle_dir_rejects_an_overlapping_export(tmp_path):
     out = tmp_path / "bundle"
     lock_path = out.with_name(".bundle.lock")
-    ready = tmp_path / "ready"
-    release = tmp_path / "release"
 
     code = """
 import fcntl
-import pathlib
 import sys
 lock = open(sys.argv[1], "a+")
-ready = pathlib.Path(sys.argv[2])
 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
 print("ready", flush=True)
-pathlib.Path(sys.argv[3]).read_text()
+sys.stdin.read()
 """
     process = subprocess.Popen(
-        [sys.executable, "-c", code, str(lock_path), str(ready), str(release)],
+        [sys.executable, "-c", code, str(lock_path)],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -348,5 +345,6 @@ pathlib.Path(sys.argv[3]).read_text()
         ):
             pass
     finally:
-        release.write_text("done")
+        assert process.stdin is not None
+        process.stdin.close()
         process.wait(timeout=5)
