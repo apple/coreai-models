@@ -26,15 +26,18 @@ struct RequestFieldLedgerTests {
     @Test("Unknown fields are reported, sorted by name")
     func unknownFields() throws {
         let req = try decode(
-            #""user":"u","tool_choice":"auto","min_p":0.1,"parallel_tool_calls":false,"n":1,"logprobs":false"#)
-        #expect(
-            req.warnings == [
-                "logprobs: not used, ignored",
-                "min_p: not used, ignored",
-                "n: not used, ignored",
-                "user: not used, ignored",
-            ])
+            #""user":"u","tool_choice":"auto","min_p":0.1,"parallel_tool_calls":false"#)
+        #expect(req.warnings == ["min_p: not used, ignored", "user: not used, ignored"])
         #expect(req.unsupported == nil)
+    }
+
+    // Some clients send these defaults on every request; the server does what they ask.
+    @Test("n 1, logprobs false and top_logprobs 0 are honoured, not reported")
+    func defaultsOfRefusedFields() throws {
+        let req = try decode(#""n":1,"logprobs":false,"top_logprobs":0"#)
+        #expect(req.warnings.isEmpty)
+        #expect(req.unsupported == nil)
+        #expect(ChatCompletionRequest.defaultOnlyFields == ["n", "logprobs", "top_logprobs"])
     }
 
     @Test("The additive penalties and logit_bias are honoured, not reported")
@@ -57,8 +60,11 @@ struct RequestFieldLedgerTests {
     }
 
     @Test(
-        "A value the server cannot give is unsupported",
-        arguments: [#""n":2"#, #""logprobs":true"#, #""top_logprobs":3"#])
+        "A value the server cannot give, or one of the wrong type, is unsupported",
+        arguments: [
+            #""n":2"#, #""logprobs":true"#, #""top_logprobs":3"#,
+            #""n":"2""#, #""n":2.5"#, #""logprobs":"true""#, #""top_logprobs":"3""#,
+        ])
     func unsupportedValues(field: String) throws {
         let req = try decode(field)
         #expect(req.unsupported != nil)

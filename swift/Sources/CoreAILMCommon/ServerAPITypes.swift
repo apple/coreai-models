@@ -128,11 +128,18 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         }
 
         let others = try decoder.container(keyedBy: AnyKey.self)
-        if let n = try? others.decode(Int.self, forKey: AnyKey(stringValue: "n")), n > 1 {
+        // The server gives these fields only their default, which it honours without a warning. Any other
+        // value, including one of the wrong type, is unsupported.
+        func isDefault<T: Decodable & Equatable>(_ name: String, _ value: T) -> Bool {
+            let key = AnyKey(stringValue: name)
+            guard others.contains(key), (try? others.decodeNil(forKey: key)) != true else { return true }
+            return (try? others.decode(T.self, forKey: key)) == value
+        }
+        if !isDefault("n", 1) {
             unsupported = "n: only one choice is generated"
-        } else if (try? others.decode(Bool.self, forKey: AnyKey(stringValue: "logprobs"))) == true {
+        } else if !isDefault("logprobs", false) {
             unsupported = "logprobs: chat completions return no log-probabilities"
-        } else if let k = try? others.decode(Int.self, forKey: AnyKey(stringValue: "top_logprobs")), k > 0 {
+        } else if !isDefault("top_logprobs", 0) {
             unsupported = "top_logprobs: chat completions return no log-probabilities"
         } else {
             unsupported = nil
@@ -144,11 +151,16 @@ public struct ChatCompletionRequest: Decodable, Sendable {
             return "\(key.stringValue): \(reason)"
         }
         let unknown = others.allKeys.filter {
-            CodingKeys(stringValue: $0.stringValue) == nil && (try? others.decodeNil(forKey: $0)) != true
+            CodingKeys(stringValue: $0.stringValue) == nil && !Self.defaultOnlyFields.contains($0.stringValue)
+                && (try? others.decodeNil(forKey: $0)) != true
         }
         .map { "\($0.stringValue): not used, ignored" }
         warnings = (ignored + unknown).sorted()
     }
+
+    /// Fields served only at their default value (`n: 1`, `logprobs: false`, `top_logprobs: 0`); any other value
+    /// makes the request ``unsupported``.
+    static let defaultOnlyFields: Set<String> = ["n", "logprobs", "top_logprobs"]
 
     /// Any key of a JSON object, to find the fields `CodingKeys` does not list.
     private struct AnyKey: CodingKey {
