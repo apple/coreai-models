@@ -39,7 +39,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// default, and then the response has neither and generation records nothing.
     public let returnTokenIds: Bool?
     /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
-    /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
+    /// usage. Nil when the request has no `stream_options` or sends it as `null`; an object is only
+    /// allowed with `stream: true`.
     public let includeUsage: Bool?
 
     enum CodingKeys: String, CodingKey {
@@ -84,7 +85,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
         returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
-        if container.contains(.streamOptions) {
+        // OpenAI's schema allows `stream_options: null`, which means the same as leaving it out.
+        if container.contains(.streamOptions), try !container.decodeNil(forKey: .streamOptions) {
             let options = try container.nestedContainer(keyedBy: StreamOptionsKeys.self, forKey: .streamOptions)
             includeUsage = try options.decodeIfPresent(Bool.self, forKey: .includeUsage) ?? false
         } else {
