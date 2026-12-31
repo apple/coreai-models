@@ -75,15 +75,33 @@ def resolve_rope_theta(config: Any, default: float | None = None) -> float | Non
     return default
 
 
+def resolve_rope_type(params: dict[str, Any] | None) -> str:
+    """Read the RoPE type from a config's `rope_parameters` or `rope_scaling` dict.
+
+    Like Transformers, prefers `rope_type` over the older `type`.
+    """
+    params = params or {}
+    return params.get("rope_type") or params.get("type") or "default"
+
+
 def is_default_rope_scaling(config: Any) -> bool:
     """Return True if the config has no non-trivial RoPE scaling.
 
-    Newer HuggingFace configs always populate `rope_scaling` with
-    `{"rope_type": "default", ...}` even when no scaling is in effect. This
+    Newer HuggingFace configs always populate `rope_parameters` or `rope_scaling`
+    with `{"rope_type": "default", ...}` even when no scaling is in effect. This
     helper lets callers guard against *actual* scaling (linear, yarn, …)
     without tripping on the benign default-shaped dict.
+
+    Callers build one RoPE for all layers from the flat parameters, so entries
+    keyed by layer type only pass if they are identical to those.
     """
-    scaling = getattr(config, "rope_scaling", None)
-    if scaling is None:
-        return True
-    return isinstance(scaling, dict) and scaling.get("rope_type", "default") == "default"
+    for name in ("rope_parameters", "rope_scaling"):
+        params = getattr(config, name, None)
+        if params is None:
+            continue
+        if not isinstance(params, dict) or resolve_rope_type(params) != "default":
+            return False
+        flat = {key: value for key, value in params.items() if not isinstance(value, dict)}
+        if any(value != flat for value in params.values() if isinstance(value, dict)):
+            return False
+    return True
