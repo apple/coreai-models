@@ -9,7 +9,7 @@ import functools
 import math
 import tempfile
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
@@ -75,8 +75,9 @@ def _make_gemma3_config(
     vocab_size: int = 100,
     max_position_embeddings: int = 32,
     head_dim: int = 16,
+    **overrides: Any,
 ) -> Gemma3TextConfig:
-    config = Gemma3TextConfig(
+    kwargs: dict[str, Any] = dict(
         hidden_size=hidden_size,
         num_attention_heads=num_attention_heads,
         num_key_value_heads=num_key_value_heads,
@@ -94,7 +95,17 @@ def _make_gemma3_config(
         rope_local_base_freq=10000.0,
         pad_token_id=0,
     )
-    return config
+    return Gemma3TextConfig(**(kwargs | overrides))
+
+
+# The scaling block of EssentialAI/rnj-1, with a context short enough for the test.
+_YARN = {
+    "rope_type": "yarn",
+    "factor": 4.0,
+    "beta_fast": 64.0,
+    "beta_slow": 1.0,
+    "original_max_position_embeddings": 8,
+}
 
 
 class TestmacOSGemma3ForCausalLM:
@@ -193,6 +204,72 @@ class TestmacOSGemma3ForCausalLM:
         assert "model.layers.0.self_attn.q_proj.weight" not in sd
         assert "model.layers.0.self_attn.qk_norm.weight" in sd
         assert "model.layers.0.self_attn.q_norm.weight" not in sd
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param({"rope_scaling": {"rope_type": "linear", "factor": 8.0}}, id="linear"),
+            pytest.param({"rope_scaling": _YARN}, id="yarn"),
+            pytest.param(
+                {"rope_scaling": _YARN | {"attention_factor": 1.5}}, id="yarn-attention-factor"
+            ),
+            # HF initializes small weights, so only a small cap changes the logits visibly.
+            pytest.param({"final_logit_softcapping": 0.1}, id="final-logit-softcapping"),
+            # The order is the reverse of what sliding_window_pattern=2 gives.
+            pytest.param(
+                {"layer_types": ["full_attention", "sliding_attention"]}, id="layer-types"
+            ),
+        ],
+    )
+    def test_forward_parity_config_fields(self, overrides: dict[str, Any]) -> None:
+        seq_len = 24  # longer than the sliding window
+        config = _make_gemma3_config(num_hidden_layers=2, rope_theta=1e6, **overrides)
+
+        torch.manual_seed(0)
+        hf_model = HFGemma3ForCausalLM(config).to(torch.float32).eval()
+
+        our_model = Gemma3ForCausalLM(config, model_device="cpu")
+        our_model.to(torch.float32).eval()
+
+        sd = dict(hf_model.state_dict())
+        our_model._mutate_state_dict(sd)
+        our_model.load_state_dict(sd, assign=True, strict=True)
+
+        input_ids = torch.randint(1, 100, (1, seq_len))
+        position_ids = torch.arange(seq_len, dtype=torch.int32).unsqueeze(0)
+        k_cache, v_cache = KVCache.create_cache_tensors(config, dtype=torch.float32)
+
+        with torch.no_grad():
+            our_out = our_model(input_ids, position_ids, k_cache, v_cache)
+            hf_out = hf_model(input_ids=input_ids, position_ids=position_ids.long())
+
+        torch.testing.assert_close(our_out, hf_out.logits, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize(
+        "rope_scaling",
+        [
+            pytest.param(
+                {
+                    "rope_type": "llama3",
+                    "factor": 8.0,
+                    "low_freq_factor": 1.0,
+                    "high_freq_factor": 4.0,
+                    "original_max_position_embeddings": 8,
+                },
+                id="llama3",
+            ),
+            pytest.param({"rope_type": "dynamic", "factor": 2.0}, id="dynamic"),
+        ],
+    )
+    def test_unsupported_rope_type_is_refused(self, rope_scaling: dict[str, Any]) -> None:
+        config = _make_gemma3_config(num_hidden_layers=2, rope_scaling=rope_scaling)
+        with pytest.raises(ValueError, match=f"Unsupported RoPE type {rope_scaling['rope_type']}"):
+            Gemma3ForCausalLM(config, model_device="cpu")
+
+    def test_unsupported_layer_type_is_refused(self) -> None:
+        config = _make_gemma3_config(layer_types=["chunked_attention"])
+        with pytest.raises(ValueError, match="Unsupported layer type 'chunked_attention'"):
+            Gemma3ForCausalLM(config, model_device="cpu")
 
 
 # =============================================================================
