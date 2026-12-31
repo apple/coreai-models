@@ -16,19 +16,23 @@ struct ReasoningEffortTests {
         #expect(ReasoningEffort.templateContext("").isEmpty)
     }
 
-    @Test("none disables thinking")
+    @Test("none disables thinking, and asks a template that cannot turn reasoning off for its lowest strength")
     func noneDisablesThinking() {
-        let context = ReasoningEffort.templateContext("none")
-        #expect((context["enable_thinking"] as? Bool) == false)
+        for none in ["none", " None "] {
+            let context = ReasoningEffort.templateContext(none)
+            #expect((context["enable_thinking"] as? Bool) == false)
+            #expect((context["reasoning_strength"] as? String) == "low")
+            #expect(context["reasoning_effort"] == nil)
+        }
     }
 
     @Test("A level binds each reasoning variable")
     func levelBindsVariables() {
-        for level in ["low", "medium", "high"] {
+        for level in ["low", "medium", "high", "xhigh"] {
             let context = ReasoningEffort.templateContext(level)
             #expect((context["reasoning_effort"] as? String) == level)
             #expect((context["enable_thinking"] as? Bool) == true)
-            #expect(context["reasoning_strength"] == nil)
+            #expect((context["reasoning_strength"] as? String) == level)
         }
     }
 
