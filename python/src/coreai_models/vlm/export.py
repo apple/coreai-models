@@ -56,7 +56,8 @@ class VLMSpec:
 
     Carries the bits that vary between VL checkpoints: the HF id, the output
     bundle name, and the vision geometry (resolution, patch/merge sizes, the
-    image placeholder token, and CLIP normalization stats) that drive both the
+    image placeholder token, and the per-channel mean and std from the
+    checkpoint's published processor config) that drive both the
     vision-encoder export and the ``vision`` block of ``metadata.json``.
     """
 
@@ -152,8 +153,8 @@ SUPPORTED_MODELS: dict[str, VLMSpec | CustomVLMRecipe] = {
         patch_size=14,
         spatial_merge_size=2,
         temporal_patch_size=2,
-        image_mean=(0.48145466, 0.4578275, 0.40821073),  # CLIP normalization
-        image_std=(0.26862954, 0.26130258, 0.27577711),
+        image_mean=(0.5, 0.5, 0.5),  # from the checkpoint's processor_config.json
+        image_std=(0.5, 0.5, 0.5),
         rescale_factor=1.0,
     ),
 }
