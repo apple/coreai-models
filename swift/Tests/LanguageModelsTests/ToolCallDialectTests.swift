@@ -234,6 +234,49 @@ struct ToolCallDialectTests {
         #expect(actual != nil && actual == expected)
     }
 
+    // Foundation keeps a repeated key's first value and Python's json its last, so the text the client gets back
+    // must not repeat a key: it is re-encoded from the value the server decoded.
+    @Test("A key repeated inside the arguments is re-encoded, at any depth and however it is escaped")
+    func jsonRepeatedInnerKeyReencoded() throws {
+        let cases: [(arguments: String, expected: NSDictionary)] = [
+            (#"{"a": 1, "a": 2}"#, ["a": 1]),
+            (#"{"p": {"x": "/1", "x": "/2"}}"#, ["p": ["x": "/1"]]),
+            (#"{"q": [{"k": 1, "k": 2}]}"#, ["q": [["k": 1]]]),
+            (#"{"a": 1, "\u0061": 2}"#, ["a": 1]),
+        ]
+        for (arguments, expected) in cases {
+            for body in [
+                #"{"name": "f", "arguments": \#(arguments)}"#, #"[{"name": "f", "arguments": \#(arguments)}]"#,
+            ] {
+                let call = firstToolCall(
+                    runParser(
+                        "<tool_call>\(body)</tool_call>", open: "<tool_call>", close: "</tool_call>", format: .json))
+                let args = try #require(call?.args)
+                #expect(!ToolCallParser.hasRepeatedKey(args), "\(body)")
+                let actual = try JSONSerialization.jsonObject(with: Data(args.utf8)) as? NSDictionary
+                #expect(actual == expected, "\(body)")
+            }
+        }
+
+        let quoted = #"{"name": "f", "arguments": "{\"a\": 1, \"a\": 2}"}"#
+        let call = firstToolCall(
+            runParser("<tool_call>\(quoted)</tool_call>", open: "<tool_call>", close: "</tool_call>", format: .json))
+        #expect(call?.args == #"{"a":1}"#)
+    }
+
+    @Test("The same key in sibling objects, or key-like strings in values, are not repeats")
+    func jsonSiblingKeysKeptAsWritten() {
+        for arguments in [
+            #"{"x": {"a": 1}, "y": {"a": 2}}"#,
+            #"{"a": ["a", "a"], "b": "a\": 1, \"a"}"#,
+            #"{"xs": [{"k": 1}, {"k": 2}]}"#,
+        ] {
+            let input = #"<tool_call>{"name": "f", "arguments": \#(arguments)}</tool_call>"#
+            let call = firstToolCall(runParser(input, open: "<tool_call>", close: "</tool_call>", format: .json))
+            #expect(call?.args == arguments)
+        }
+    }
+
     // Array elements aren't split out of the text, so each call's arguments are re-encoded.
     @Test("A Mistral array re-encodes each call's arguments, with slashes unescaped")
     func jsonArrayArgumentsReencoded() throws {
