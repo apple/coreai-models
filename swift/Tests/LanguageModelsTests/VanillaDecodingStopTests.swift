@@ -130,6 +130,22 @@ struct VanillaDecodingStopTests {
         #expect(stopReason == .cancelled)
     }
 
+    @Test("A reply that has ended is handed over whole: cancelling before its last read does not fail it")
+    func cancelledAfterTheEnd() async throws {
+        // "a", then "b" held for the stop "bc" until the limit ends the reply.
+        let (texts, stopReason) = try await Task {
+            let stream = try await decode(MockEngine(tokens: [97, 98]), maxTokens: 2, stops: [[98, 99]])
+            var iterator = stream.makeAsyncIterator()
+            var texts: [String] = []
+            for _ in 0..<2 { texts.append(try await iterator.next()?.text ?? "nil") }
+            withUnsafeCurrentTask { $0?.cancel() }
+            let end = try await iterator.next()
+            return (texts + [end?.text ?? "nil"], stream.stopReason)
+        }.value
+        #expect(texts == ["a", "b", "nil"])
+        #expect(stopReason == .maxTokens)
+    }
+
     @Test("Token IDs are recorded only when asked for")
     func tokenIdsOnlyWhenAsked() async throws {
         let stream = try await decode(MockEngine(tokens: [104, 105, 33]), maxTokens: 100, stops: [[33]])

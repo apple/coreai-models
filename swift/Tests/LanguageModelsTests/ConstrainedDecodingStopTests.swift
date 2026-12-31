@@ -96,6 +96,45 @@ struct ConstrainedDecodingStopTests {
         #expect(pipelined.generatedTokenIds?.count == pipelined.tokensGenerated)
     }
 
+    @Test("A reply that has ended is handed over whole: cancelling before its last read does not fail it")
+    func cancelledAfterTheEnd() async throws {
+        // "1", then "2" held for the stop "23" until the limit ends the reply.
+        let tokenizer = MockTokenizer()
+        let decoderOptions = DecoderOptions(
+            stopSequences: StopSequences(for: tokenizer, texts: ["23"], additionalEosTokenIds: []))
+
+        let constrained = try await Task {
+            let stream = try await decode(MockEngine(tokens: [49, 50], vocabSize: 256), maxTokens: 2, stops: ["23"])
+            let iterator = stream.makeAsyncIterator()
+            var texts: [String] = []
+            for _ in 0..<2 { texts.append(try await iterator.next()?.text ?? "nil") }
+            withUnsafeCurrentTask { $0?.cancel() }
+            let end = try await iterator.next()
+            return (texts + [end?.text ?? "nil"], stream.stopReason)
+        }.value
+        #expect(constrained.0 == ["1", "2", "nil"])
+        #expect(constrained.1 == .maxTokens)
+
+        let pipelined = try await Task {
+            let stream = try await PipelinedConstrainedDecodingStrategy(
+                jsonSchema: #"{"type": "integer"}"#, vocabSize: 256
+            )
+            .decode(
+                from: .tokens([1]), tokenizer: tokenizer,
+                inferenceEngine: MockConstrainedEngine(scriptedTokens: [49, 50]),
+                samplingConfiguration: .greedy, options: InferenceOptions(maxTokens: 2),
+                decoderOptions: decoderOptions)
+            let iterator = stream.makeAsyncIterator()
+            var texts: [String] = []
+            for _ in 0..<2 { texts.append(try await iterator.next()?.text ?? "nil") }
+            withUnsafeCurrentTask { $0?.cancel() }
+            let end = try await iterator.next()
+            return (texts + [end?.text ?? "nil"], stream.stopReason)
+        }.value
+        #expect(pipelined.0 == ["1", "2", "nil"])
+        #expect(pipelined.1 != nil && pipelined.1 != .cancelled)
+    }
+
     @Test("A cancelled read reports cancelled")
     func cancellation() async throws {
         let stopReason = try await Task {

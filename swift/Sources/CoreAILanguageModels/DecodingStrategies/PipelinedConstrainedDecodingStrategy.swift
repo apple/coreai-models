@@ -217,9 +217,10 @@ extension PipelinedConstrainedSequence {
 
             do {
                 while true {
-                    try Task.checkCancellation()
                     if let endReason { return finish(endReason) }
                     if let result = textDecoder.nextResult() { return result }
+                    // Only while the engine still has work: a reply that has ended is handed over whole.
+                    try Task.checkCancellation()
 
                     // Safe to copy: AsyncThrowingStream.AsyncIterator is a class-backed
                     // reference type, so the copy shares the underlying stream state.

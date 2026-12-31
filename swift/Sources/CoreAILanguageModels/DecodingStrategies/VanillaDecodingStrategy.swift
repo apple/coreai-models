@@ -217,7 +217,6 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
         public func next() async throws -> GenerationResult? {
             guard !flushed else { return nil }
             do {
-                try Task.checkCancellation()
                 return try await nextDelta()
             } catch {
                 textDecoder.recordRemainingIds()
@@ -236,6 +235,8 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
             guard var iterator = upstreamIterator else {
                 return await flushTrailingText()
             }
+            // Only while the engine still has work: a reply that has ended is handed over whole.
+            try Task.checkCancellation()
 
             // Drive the upstream engine iterator until we have a non-empty text delta to emit.
             while let output = try await iterator.next() {
