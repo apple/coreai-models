@@ -32,9 +32,8 @@ public struct ConstrainedGenerationSession: ~Copyable {
     private let matcher: GrammarMatcher
     public let vocabularySize: Int
     private let bitmaskSize: Int
-    private var bitmaskBuffer: [Int32]
     // Tracks termination via all-zeros bitmask (xgrammar signals completion this way
-    // when no EOS token is present, returning false from fillNextTokenBitmask).
+    // when no EOS token is present).
     private var allTokensBlocked = false
     /// Enforces ``maxWhitespaceCount`` on the next-token mask; nil when unlimited.
     private var whitespaceGuard: WhitespaceGuard?
@@ -52,7 +51,7 @@ public struct ConstrainedGenerationSession: ~Copyable {
     /// Whether the grammar has reached a terminal state (valid JSON complete).
     ///
     /// Returns true either when xgrammar explicitly marks the matcher as terminated,
-    /// or when `fillNextTokenBitmask` returns false (all tokens blocked = JSON complete).
+    /// or when the last bitmask allowed no token (all tokens blocked = JSON complete).
     public var isTerminated: Bool {
         matcher.isTerminated || allTokensBlocked
     }
@@ -135,7 +134,6 @@ public struct ConstrainedGenerationSession: ~Copyable {
         self.matcher = GrammarMatcher(compiledGrammar: compiledGrammar, maxRollbackTokens: Self.maxRollbackTokens)
         self.vocabularySize = tokenizerInfo.vocabularySize
         self.bitmaskSize = (vocabularySize + 31) / 32
-        self.bitmaskBuffer = Array(repeating: 0, count: bitmaskSize)
     }
 
     /// Validate that a string is valid JSON.
@@ -202,20 +200,10 @@ public struct ConstrainedGenerationSession: ~Copyable {
     ///
     /// - Returns: The bitmask array, or nil if the grammar is terminated
     public mutating func nextTokenBitmask() -> [Int32]? {
-        if isTerminated { return nil }
-
-        let hasConstraints = bitmaskBuffer.withUnsafeMutableBufferPointer { buffer in
-            let constrained = matcher.fillNextTokenBitmask(buffer.baseAddress!)
-            if constrained { whitespaceGuard?.restrict(buffer.baseAddress!) }
-            return constrained
-        }
-        // xgrammar may signal completion either by returning false, or by filling
-        // an all-zeros bitmask (no tokens allowed). Both indicate the grammar is done.
-        if !hasConstraints || bitmaskBuffer.allSatisfy({ $0 == 0 }) {
-            allTokensBlocked = true
-            return nil
-        }
-        return bitmaskBuffer
+        var bitmask = [Int32](repeating: 0, count: bitmaskSize)
+        let result = bitmask.withUnsafeMutableBufferPointer { fillBitmask(into: $0.baseAddress!) }
+        // An unconstrained step has every token's bit set.
+        return result == .terminated ? nil : bitmask
     }
 
     // MARK: - Logit Masking
@@ -257,7 +245,10 @@ public struct ConstrainedGenerationSession: ~Copyable {
     public mutating func rollback(_ numTokens: Int = 1) -> Bool {
         guard numTokens >= 0 else { return false }
         let rolledBack = matcher.rollback(numTokens)
-        if rolledBack { whitespaceGuard?.rollback(numTokens) }
+        if rolledBack {
+            whitespaceGuard?.rollback(numTokens)
+            if numTokens > 0 { allTokensBlocked = false }
+        }
         return rolledBack
     }
 
