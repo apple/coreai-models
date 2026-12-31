@@ -80,7 +80,7 @@ struct ImagePreprocessorTests {
         #expect(floats[3] == 0)  // alpha unused
     }
 
-    @Test("ImageNet normalization (gemma3 preset)")
+    @Test("ImageNet normalization")
     func imageNetNormalization() throws {
         // Solid mid-gray (128, 128, 128) at 1x1, ImageNet mean/std
         let img = Self.makeSolidImage(width: 1, height: 1, r: 128, g: 128, b: 128)
@@ -116,8 +116,22 @@ struct ImagePreprocessorTests {
     func presetConstants() {
         #expect(ImagePreprocessor.gemma3.targetSize == CGSize(width: 896, height: 896))
         #expect(ImagePreprocessor.clip.targetSize == CGSize(width: 336, height: 336))
-        #expect(ImagePreprocessor.gemma3.mean.0 == 0.485)
+        #expect(ImagePreprocessor.gemma3.mean == (0.5, 0.5, 0.5))
+        #expect(ImagePreprocessor.gemma3.std == (0.5, 0.5, 0.5))
         #expect(ImagePreprocessor.clip.mean.0 == 0.48145466)
+    }
+
+    @Test("gemma3 preset maps black to -1 and white to 1, as Gemma3ImageProcessor does")
+    func gemma3PresetRange() throws {
+        let cases: [(pixel: UInt8, expected: Float)] = [(0, -1), (255, 1)]
+        for (pixel, expected) in cases {
+            // Already at the target size, so no resampling is involved.
+            let img = Self.makeSolidImage(width: 896, height: 896, r: pixel, g: pixel, b: pixel)
+            let chw = try ImagePreprocessor.gemma3.preprocessCHW(cgImage: img)
+            #expect(chw.count == 3 * 896 * 896)
+            let maxError = chw.map { abs($0 - expected) }.max() ?? .infinity
+            #expect(maxError < 1e-4)
+        }
     }
 
     @Test("Multi-pixel stride: per-pixel and per-channel values are independent")

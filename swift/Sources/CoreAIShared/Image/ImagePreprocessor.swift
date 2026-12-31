@@ -55,11 +55,11 @@ public struct ImagePreprocessor: Sendable {
         self.rescaleFactor = rescaleFactor
     }
 
-    /// Gemma 3 / SigLIP preset (ImageNet normalization, 896x896).
+    /// Gemma 3 / SigLIP preset (mean and std 0.5, so pixels map to [-1, 1]; 896x896).
     public static let gemma3 = ImagePreprocessor(
         targetSize: CGSize(width: 896, height: 896),
-        mean: (0.485, 0.456, 0.406),
-        std: (0.229, 0.224, 0.225),
+        mean: (0.5, 0.5, 0.5),
+        std: (0.5, 0.5, 0.5),
         rescaleFactor: 1.0
     )
 
