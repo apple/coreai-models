@@ -540,4 +540,36 @@ struct SchedulerSessionSequenceTests {
         #expect(outcome == "finished")
         #expect(sequence.stopReason == .cancelled)
     }
+
+    @Test("A sink-thrown CancellationError records .cancelled, not .error")
+    func sinkCancellationRecordsStopReason() async {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: BatchSinkEvent.self)
+        continuation.yield(.token(10, logits: nil))
+        continuation.finish(throwing: CancellationError())
+
+        let sequence = SchedulerSession.GenerationSequence(
+            events: stream, cancellation: RequestCancellation())
+        await #expect(throws: CancellationError.self) {
+            for try await _ in sequence {}
+        }
+        #expect(sequence.stopReason == .cancelled)
+    }
+
+    @Test("A cancelled request ending without .finished records .cancelled")
+    func requestCancellationRecordsStopReason() async throws {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: BatchSinkEvent.self)
+        let cancellation = RequestCancellation()
+        let sequence = SchedulerSession.GenerationSequence(
+            events: stream, cancellation: cancellation)
+
+        // The scheduler finishes cancelled queued requests without a
+        // .finished event, and the consuming task is not cancelled: the
+        // request's own cancellation flag is what records .cancelled here
+        // instead of .maxTokens.
+        cancellation.cancel()
+        continuation.finish()
+
+        for try await _ in sequence {}
+        #expect(sequence.stopReason == .cancelled)
+    }
 }

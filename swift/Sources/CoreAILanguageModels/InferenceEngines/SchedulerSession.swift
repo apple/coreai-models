@@ -123,6 +123,11 @@ extension SchedulerSession.GenerationSequence {
                         stopReasonStore.setIfUnset(reason)
                     }
                 }
+            } catch is CancellationError {
+                // The sink threw the cancellation itself; that is a cancelled
+                // request, not a failed one.
+                stopReasonStore.setIfUnset(.cancelled)
+                throw CancellationError()
             } catch {
                 stopReasonStore.setIfUnset(.error)
                 throw error
