@@ -14,49 +14,6 @@ import Tokenizers
 
 @Suite("Past tool calls as chat templates take them")
 struct TemplateValuesTests {
-    // MARK: Tool definitions as the client wrote them
-
-    private func renderTool(_ sourceText: String) throws -> String? {
-        try TemplateValues.tool(sourceText: sourceText).map { try Template("{{ t | tojson }}").render(["t": $0]) }
-    }
-
-    @Test("A tool keeps the client's key order and its integers and floats, as json.loads reads them")
-    func toolAsWritten() throws {
-        let tool = #"""
-            {"type":"function", "function" : {"name": "search", "strict": true, "description": "Find \"files\"",
-              "parameters": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"},
-                "limit": {"minimum": 1, "maximum": 2.5, "default": 10.0, "enum": [null, -3, 1e2]}}}}}
-            """#
-        #expect(
-            try renderTool(tool) == #"""
-                {"type": "function", "function": {"name": "search", "strict": true, "description": "Find \"files\"", \#
-                "parameters": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}, \#
-                "limit": {"minimum": 1, "maximum": 2.5, "default": 10.0, "enum": [null, -3, 100.0]}}}}}
-                """#)
-    }
-
-    @Test("A function with no description, or a null one, gets an empty one")
-    func toolDescriptionDefault() throws {
-        #expect(
-            try renderTool(#"{"type": "function", "function": {"name": "a"}}"#)
-                == #"{"type": "function", "function": {"name": "a", "description": ""}}"#)
-        #expect(
-            try renderTool(#"{"function": {"description": null, "name": "a"}, "type": "function",}"#)
-                == #"{"function": {"description": "", "name": "a"}, "type": "function"}"#)
-    }
-
-    @Test(
-        "Text that is no tool, repeats a key or nests too deep gives nil, for the decoded tool to be used",
-        arguments: [
-            #"[1]"#, #"{"type": "function"}"#, #"{"function": "a"}"#, #"{"function": {"name": "a"}"#,
-            #"{"function": {"name": "a", "name": "b"}}"#,
-            #"{"function": {"name": "a", "parameters": {"x": 1, "x": 2}}}"#,
-            #"{"function": {"name": "a", "parameters": \#(String(repeating: "[", count: 200))\#(String(repeating: "]", count: 200))}}"#,
-        ])
-    func toolTextRefused(sourceText: String) throws {
-        #expect(TemplateValues.tool(sourceText: sourceText) == nil)
-    }
-
     // MARK: Past tool calls through each kind of template
 
     /// Renders `template` over one assistant message holding a past call with `arguments`, built

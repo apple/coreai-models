@@ -63,7 +63,7 @@ enum JSONSourceText {
     /// The bytes JSON counts as whitespace.
     static let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
 
-    private struct Scanner {
+    fileprivate struct Scanner {
         let bytes: [UInt8]
         var index = 0
 
@@ -106,6 +106,69 @@ enum JSONSourceText {
                 } else if !at("]") {
                     return nil
                 }
+            }
+        }
+
+        /// The value starting at `index`, moving past it. Nil for a key repeated in an object, a value
+        /// nested deeper than `maxDepth`, and text that is not a value.
+        mutating func orderedValue(depth: Int, maxDepth: Int) -> OrderedJSON? {
+            skipWhitespace()
+            if at("\"") { return stringRange().flatMap(unescaped).map(OrderedJSON.string) }
+            if at("{") {
+                guard depth < maxDepth else { return nil }
+                index += 1
+                var members: [OrderedJSON.Member] = []
+                var keys: Set<String> = []
+                while true {
+                    skipWhitespace()
+                    if at("}") {
+                        index += 1
+                        return .object(members)
+                    }
+                    guard let key = stringRange().flatMap(unescaped), keys.insert(key).inserted else { return nil }
+                    skipWhitespace()
+                    guard at(":") else { return nil }
+                    index += 1
+                    guard let value = orderedValue(depth: depth + 1, maxDepth: maxDepth) else { return nil }
+                    members.append(OrderedJSON.Member(key: key, value: value))
+                    skipWhitespace()
+                    if at(",") {
+                        index += 1
+                    } else if !at("}") {
+                        return nil
+                    }
+                }
+            }
+            if at("[") {
+                guard depth < maxDepth else { return nil }
+                index += 1
+                var elements: [OrderedJSON] = []
+                while true {
+                    skipWhitespace()
+                    if at("]") {
+                        index += 1
+                        return .array(elements)
+                    }
+                    guard let value = orderedValue(depth: depth + 1, maxDepth: maxDepth) else { return nil }
+                    elements.append(value)
+                    skipWhitespace()
+                    if at(",") {
+                        index += 1
+                    } else if !at("]") {
+                        return nil
+                    }
+                }
+            }
+            let start = index
+            guard skipValue(depth: depth) else { return nil }
+            let text = String(decoding: bytes[start..<index], as: UTF8.self)
+            switch text {
+            case "true": return .bool(true)
+            case "false": return .bool(false)
+            case "null": return .null
+            default:
+                if let integer = Int(text) { return .integer(integer) }
+                return Double(text).map(OrderedJSON.number)
             }
         }
 
@@ -215,6 +278,36 @@ enum JSONSourceText {
             }
             return try? JSONDecoder().decode(String.self, from: Data(raw))
         }
+    }
+}
+
+/// A JSON value read from its text, with what a decoded value loses: the order of an object's keys,
+/// and whether a number was written as an integer. Hugging Face's `apply_chat_template` passes a
+/// tool definition and a past call's arguments to the chat template with both, so llm-server reads
+/// them this way.
+package indirect enum OrderedJSON: Equatable, Sendable {
+    case object([Member])
+    case array([OrderedJSON])
+    case string(String)
+    case integer(Int)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    package struct Member: Equatable, Sendable {
+        package let key: String
+        package let value: OrderedJSON
+    }
+
+    /// Reads `text`, JSON that `JSONDecoder` accepts; like ``JSONSourceText``, this does not validate
+    /// it. Nil when an object repeats a key, since a decoder could have kept either member, when the
+    /// text nests deeper than `maxDepth`, and when it is not one value.
+    package init?(_ text: String, maxDepth: Int) {
+        var scanner = JSONSourceText.Scanner(bytes: Array(text.utf8))
+        guard let value = scanner.orderedValue(depth: 0, maxDepth: maxDepth) else { return nil }
+        scanner.skipWhitespace()
+        guard scanner.index == scanner.bytes.count else { return nil }
+        self = value
     }
 }
 

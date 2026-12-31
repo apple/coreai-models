@@ -66,16 +66,16 @@ struct ChatTemplateRenderingTests {
              "tools": [{"type": "function", "function": {"name": "search", "description": "Find files",
                "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 2.5}}}}}]}
             """#
-        // The schema's `minimum` an integer, not 1.0; the call's function name first; its arguments
-        // an object, keys sorted as swift-jinja decodes a `Value`. Jinja2 renders exactly this for the
-        // same template, given those values.
+        // The schema's `minimum` an integer, not 1.0, and the tools' keys sorted: this request is
+        // decoded without its text. The call's function name first; its arguments an object, keys in
+        // the client's order. Jinja2 renders exactly this for the same template, given those values.
         #expect(
             try await render(request) == """
                 [TOOLS][{"function": {"description": "Find files", "name": "search", "parameters": \
                 {"properties": {"limit": {"maximum": 2.5, "minimum": 1, "type": "integer"}}, "type": "object"}}, \
                 "type": "function"}]
                 [user]Find files
-                [CALL]{"name": "search", "arguments": {"limit": 3, "query": "files"}}<limit=3><query=files>[tool]a.txt
+                [CALL]{"name": "search", "arguments": {"query": "files", "limit": 3}}<query=files><limit=3>[tool]a.txt
 
                 """)
     }
@@ -104,6 +104,66 @@ struct ChatTemplateRenderingTests {
                 [user]Find files
 
                 """)
+    }
+
+    @Test("A tool with a null description gets an empty one; one that repeats a key is built from the decoded tool")
+    func toolsDefaultedAndRefused() async throws {
+        #expect(
+            try await renderWithSource(
+                #"[{"function": {"description": null, "name": "a"}, "type": "function",}]"#)
+                    == """
+                    [TOOLS][{"function": {"description": "", "name": "a"}, "type": "function"}]
+                    [user]Hi
+
+                    """)
+        // Both tools fall back, not just the one whose text can't be used.
+        #expect(
+            try await renderWithSource(
+                #"""
+                [{"type": "function", "function": {"name": "b", "parameters": {"x": 1, "x": 1}}},
+                 {"type": "function", "function": {"name": "a"}}]
+                """#)
+                    == """
+                    [TOOLS][{"function": {"description": "", "name": "b", "parameters": {"x": 1}}, "type": "function"}, \
+                    {"function": {"description": "", "name": "a"}, "type": "function"}]
+                    [user]Hi
+
+                    """)
+    }
+
+    /// The prompt for one user message and `tools`, decoded with the request's text as the server does.
+    private func renderWithSource(_ tools: String) async throws -> String {
+        let body = #"{"messages": [{"role": "user", "content": "Hi"}], "tools": \#(tools)}"#
+        let request = try ChatCompletionRequest(json: Data(body.utf8))
+        let directory = try ByteLevelTokenizerFixture.directory(chatTemplate: Self.template)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let tokens = try tokenizeMessages(
+            request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: nil)
+        return tokenizer.decode(tokens: tokens)
+    }
+
+    @Test(
+        "Past arguments keep the client's key order and number kinds; a repeated key or no JSON is read as before",
+        arguments: [
+            (
+                #"{\"z\": 1.0, \"a\": [2, {\"y\": null, \"b\": true}]}"#,
+                #"{"z": 1.0, "a": [2, {"y": null, "b": true}]}"#
+            ),
+            (#"{\"z\": 1, \"a\": 2, \"z\": 1}"#, #"{"a": 2, "z": 1}"#),
+            ("not json", #""not json""#),
+            ("", "{}"),
+            ("[3, 1]", "[3, 1]"),
+        ])
+    func pastArguments(arguments: String, rendered: String) async throws {
+        let template =
+            "{% for m in messages %}{% for tc in m.tool_calls %}{{ tc.function.arguments | tojson }}{% endfor %}"
+            + "{% endfor %}"
+        let request = #"""
+            {"messages": [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+              "function": {"name": "search", "arguments": "\#(arguments)"}}]}]}
+            """#
+        #expect(try await render(request, template: template) == rendered)
     }
 
     @Test(

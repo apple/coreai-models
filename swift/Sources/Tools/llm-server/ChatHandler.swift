@@ -1146,9 +1146,11 @@ func tokenizeMessages(
             }
         } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
             templateMessage["tool_calls"] = calls.map { call in
-                TemplateValues.toolCall(
-                    id: toolCallDetection?.templateCallId(call.id) ?? call.id, name: call.function.name,
-                    arguments: call.function.arguments)
+                let id = toolCallDetection?.templateCallId(call.id) ?? call.id
+                guard let arguments = orderedTemplateArguments(call.function.arguments) else {
+                    return TemplateValues.toolCall(id: id, name: call.function.name, arguments: call.function.arguments)
+                }
+                return TemplateValues.toolCall(id: id, name: call.function.name, arguments: arguments)
             }
             templateMessage["content"] = render(msg.content)
         } else {
@@ -1182,7 +1184,7 @@ func tokenizeMessages(
         var additionalContext = ReasoningEffort.templateContext(reasoningEffort)
         // `toolSpecs` are Swift dictionaries, which reach the template with their keys sorted. The
         // tools as the client wrote them replace them there, when every tool came with its text.
-        let writtenTools = tools?.compactMap { $0.sourceText.flatMap(TemplateValues.tool(sourceText:)) }
+        let writtenTools = tools?.compactMap { $0.sourceText.flatMap(orderedTemplateTool(sourceText:)) }
         if let writtenTools, !writtenTools.isEmpty, writtenTools.count == tools?.count {
             additionalContext["tools"] = Value.array(writtenTools)
         }
@@ -1350,6 +1352,55 @@ func buildStopSequences(
         additionalSequences: additionalSequences,
         additionalEosTokenIds: additionalEosTokenIds
     )
+}
+
+// MARK: - Template values in the client's order
+
+extension OrderedJSON {
+    /// The value as a chat template takes it: an object's keys in the order they were written, and
+    /// each number an integer or a float as written.
+    var templateValue: Value {
+        switch self {
+        case .object(let members):
+            var object = OrderedDictionary<ObjectKey, Value>(minimumCapacity: members.count)
+            for member in members { object[.string(member.key)] = member.value.templateValue }
+            return .object(object)
+        case .array(let elements): return .array(elements.map(\.templateValue))
+        case .string(let string): return .string(string)
+        case .integer(let integer): return .int(integer)
+        case .number(let number): return .double(number)
+        case .bool(let bool): return .boolean(bool)
+        case .null: return .null
+        }
+    }
+}
+
+/// A tool definition as the client wrote it, `sourceText`, for a chat template's `tools`. A client
+/// sends the same text on every request, so the rendered tools stay the same and a prompt's prefix
+/// can be reused.
+///
+/// A function with no description, or a null one, gets an empty one, for templates that write it
+/// without checking. Nil when the text is not an object with a `function` object, repeats a key or
+/// nests deeper than `TemplateValues.maxArgumentDepth`; the caller then builds the tool from the
+/// decoded values.
+func orderedTemplateTool(sourceText: String) -> Value? {
+    let written = OrderedJSON(sourceText, maxDepth: TemplateValues.maxArgumentDepth)
+    guard case .object(var tool)? = written?.templateValue, case .object(var function)? = tool[.string("function")]
+    else { return nil }
+    if function[.string("description")] ?? .null == .null {
+        function[.string("description")] = .string("")
+        tool[.string("function")] = .object(function)
+    }
+    return .object(tool)
+}
+
+/// A past tool call's `arguments` string as the value it encodes, an object's keys in the client's
+/// order. Nil when `TemplateValues.toolCall(id:name:arguments:)` should read the string itself: it
+/// is empty or not JSON, repeats a key, or nests too deep.
+func orderedTemplateArguments(_ json: String) -> Value? {
+    // The reader does not validate, and these are a client's words, not a decoded request's.
+    guard TemplateValues.arguments(json) != nil else { return nil }
+    return OrderedJSON(json, maxDepth: TemplateValues.maxArgumentDepth)?.templateValue
 }
 
 // MARK: - Sampling options

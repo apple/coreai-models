@@ -49,6 +49,38 @@ struct JSONSourceTextTests {
         #expect(JSONSourceText.elementTexts(at: [Key("a")], in: Data(#"{"a": [1, {"b": 2}"#.utf8)) == nil)
     }
 
+    @Test("A value read from its text keeps the order of its keys and its integers and floats")
+    func orderedValue() {
+        let text = #" {"b": [1, 1.0, -3, 1e2, true, null, "x\"\u00e9"], "a" : {"z": {}, "y": [],}, } "#
+        func member(_ key: String, _ value: OrderedJSON) -> OrderedJSON.Member { .init(key: key, value: value) }
+        #expect(
+            OrderedJSON(text, maxDepth: 8)
+                == .object([
+                    member(
+                        "b",
+                        .array([
+                            .integer(1), .number(1), .integer(-3), .number(100), .bool(true), .null, .string("x\"é"),
+                        ])),
+                    member("a", .object([member("z", .object([])), member("y", .array([]))])),
+                ]))
+        #expect(OrderedJSON("12345678901234567890", maxDepth: 8) == .number(12_345_678_901_234_567_890))
+    }
+
+    @Test(
+        "A repeated key, text past one value, text that is no value, or nesting past the limit gives nil",
+        arguments: [
+            #"{"a": 1, "a": 2}"#, #"{"a": {"b": 1, "b": 1}}"#, #"{"a": 1} x"#, #"{"a": }"#, #"{"a" 1}"#, #"[1 2]"#,
+            #"{"a": 1"#, "tru", "", "[[[1]]]",
+        ])
+    func orderedValueRefused(text: String) {
+        #expect(OrderedJSON(text, maxDepth: 2) == nil)
+    }
+
+    @Test("Nesting up to the limit is read")
+    func orderedValueAtTheLimit() {
+        #expect(OrderedJSON("[[1]]", maxDepth: 2) == .array([.array([.integer(1)])]))
+    }
+
     @Test("Strings holding braces, quotes and escapes don't end a value early")
     func stringsAreOpaque() {
         let json = #"{"s": "a } ] \" , {", "t": {"u": "\\"}, "v": 3}"#
