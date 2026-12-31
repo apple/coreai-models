@@ -70,7 +70,7 @@ struct JSONSourceTextTests {
         "A repeated key, text past one value, text that is no value, or nesting past the limit gives nil",
         arguments: [
             #"{"a": 1, "a": 2}"#, #"{"a": {"b": 1, "b": 1}}"#, #"{"a": 1} x"#, #"{"a": }"#, #"{"a" 1}"#, #"[1 2]"#,
-            #"{"a": 1"#, "tru", "", "[[[1]]]",
+            #"{"a": 1"#, "tru", "", "[[[1]]]", "1e400", "[-1e999]",
         ])
     func orderedValueRefused(text: String) {
         #expect(OrderedJSON(text, maxDepth: 2) == nil)

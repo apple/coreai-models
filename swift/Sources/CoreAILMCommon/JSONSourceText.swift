@@ -168,7 +168,8 @@ enum JSONSourceText {
             case "null": return .null
             default:
                 if let integer = Int(text) { return .integer(integer) }
-                return Double(text).map(OrderedJSON.number)
+                // A number past Double's range reads as infinity, which is no JSON value.
+                return Double(text).flatMap { $0.isFinite ? .number($0) : nil }
             }
         }
 
