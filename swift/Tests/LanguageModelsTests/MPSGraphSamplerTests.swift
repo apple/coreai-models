@@ -293,6 +293,34 @@ struct MPSGraphCompositeSamplerTests {
         }
     }
 
+    @Test(
+        "A top-k above the vocabulary size samples from the whole vocabulary",
+        arguments: [
+            SamplingConfiguration(temperature: 0.7, topK: 1_000_000),
+            // No top-k at all is 40, more than this vocabulary holds.
+            SamplingConfiguration(temperature: 0.7),
+        ])
+    func topKAboveVocabulary(config: SamplingConfiguration) async throws {
+        let device = try #require(Self.device)
+        let vocabSize = 16
+        let sampler = try #require(
+            try MPSGraphSamplerFactory.makeSampler(device: device, vocabSize: vocabSize, config: config)
+                as? MPSGraphCompositeSampler)
+        #expect(sampler.k == vocabSize)
+
+        let logitsBuffer = try #require(device.makeBuffer(length: vocabSize * 2, options: .storageModeShared))
+        let outputBuffer = try #require(device.makeBuffer(length: 64, options: .storageModeShared))
+        let logits = logitsBuffer.contents().assumingMemoryBound(to: Float16.self)
+        for token in 0..<vocabSize { logits[token] = Float16(token == 7 ? 10 : -100) }
+        let queue = try #require(device.makeCommandQueue())
+        await withCheckedContinuation { continuation in
+            try! sampler.encode(
+                to: queue, logitsBuffer: logitsBuffer, logitsOffset: 0, outputBuffer: outputBuffer, outputOffset: 0,
+                completion: { _, _ in continuation.resume() })
+        }
+        #expect(outputBuffer.contents().assumingMemoryBound(to: Int32.self).pointee == 7)
+    }
+
     @Test("Top-K with low temperature concentrates probability (deterministic)")
     func topKLowTemperature() async throws {
         let device = try #require(Self.device)
