@@ -46,7 +46,8 @@ public final class RequestQueue: Sendable {
 
     /// Acquire the exclusive slot, waiting in FIFO order if it is held. Throws
     /// `ServerError.queueFull` when `maxDepth` waiters are already queued, or
-    /// `CancellationError` if the awaiting task is cancelled while queued.
+    /// `CancellationError` if the awaiting task is cancelled before or while
+    /// waiting — a cancelled caller never acquires, even a free slot.
     public func acquire() async throws -> QueuePermit {
         if Task.isCancelled { throw CancellationError() }
         let needsWait: Bool = state.withLock { s in

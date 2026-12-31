@@ -238,7 +238,9 @@ struct RequestQueueTests {
         permit1.release()
     }
 
-    @Test("An already-cancelled task does not acquire a free queue")
+    @Test(
+        "An already-cancelled task does not acquire a free queue",
+        .timeLimit(.minutes(1)))
     func alreadyCancelledAcquireThrows() async throws {
         let queue = RequestQueue(maxDepth: 4)
         let task = Task { () async throws -> QueuePermit in
@@ -264,6 +266,7 @@ struct RequestQueueTests {
         "Cancelling a waiter as the slot is granted never corrupts the queue",
         .timeLimit(.minutes(1)))
     func cancelAtGrantKeepsQueueConsistent() async throws {
+        var cancelledCount = 0
         for _ in 0..<100 {
             let queue = RequestQueue(maxDepth: 4)
             let permit0 = try await queue.acquire()
@@ -274,9 +277,12 @@ struct RequestQueueTests {
             // but the slot must end up owned exactly once or free.
             permit0.release()
             waiter.cancel()
-            if let permit = try? await waiter.value {
+            do {
+                let permit = try await waiter.value
                 #expect(queue.isActive == true)
                 permit.release()
+            } catch is CancellationError {
+                cancelledCount += 1
             }
             #expect(queue.isActive == false)
             #expect(queue.queuedCount == 0)
@@ -284,5 +290,9 @@ struct RequestQueueTests {
             let permit = try await queue.acquire()
             permit.release()
         }
+        // Cancellation must win the race at least sometimes; without
+        // cancellable acquire() the waiter always ends up granted and this
+        // test would pass on the unfixed code too.
+        #expect(cancelledCount > 0)
     }
 }
