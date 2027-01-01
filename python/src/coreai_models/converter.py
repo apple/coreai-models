@@ -60,6 +60,7 @@ def export_stateless(
     Raises:
         ValueError: If ``input_names`` or ``dynamic_shapes`` disagrees in length with
             ``dummy_inputs``.
+        ValueError: If one tensor is passed for two of ``dummy_inputs``.
     """
     # This path traces positionally (args=), so all three tuples are bound by order
     # and a length mismatch misbinds silently. A dynamic spec would land on the
@@ -76,6 +77,7 @@ def export_stateless(
             "per input (None for a fully static one)."
         )
 
+    _check_distinct_args(dummy_inputs, input_names)
     wrapper.eval()
 
     def export_fn(module: torch.nn.Module) -> torch.export.ExportedProgram:
@@ -105,6 +107,25 @@ def make_converter(
     return coreai_torch.TorchConverter(mode=mode.DEBUG if include_debug_info else mode.RELEASE)
 
 
+def _check_distinct_args(args: tuple[torch.Tensor, ...], input_names: Sequence[str]) -> None:
+    # torch.export de-duplicates sample inputs by tensor identity: one tensor object passed for
+    # two inputs gets every use bound to one placeholder, and the other input is ignored. Distinct
+    # tensors that share storage (views, overlapping or disjoint slices) keep separate placeholders
+    # and convert correctly, so only identity is checked.
+    seen: dict[int, int] = {}
+    for i, arg in enumerate(args):
+        if not isinstance(arg, torch.Tensor):
+            continue
+        key = id(arg)
+        if key in seen:
+            names = [input_names[j] if j < len(input_names) else str(j) for j in (seen[key], i)]
+            raise ValueError(
+                f"sample inputs {names[0]!r} and {names[1]!r} are the same tensor; pass separate "
+                "tensors (torch.export would bind both names to one input)"
+            )
+        seen[key] = i
+
+
 def add_function(
     converter: coreai_torch.TorchConverter,
     name: str,
@@ -121,7 +142,12 @@ def add_function(
     ``args`` are sample inputs for tracing and ``dynamic_shapes`` marks dynamic axes, as in
     ``torch.export.export``. Functions added to one converter share weights. ``decompositions``
     defaults to Core AI's table.
+
+    Raises:
+        ValueError: If one tensor is passed for two of ``args``. ``torch.export`` then binds every
+            use of them to one of the inputs, and the other input is ignored by the program.
     """
+    _check_distinct_args(args, input_names)
     module.eval()
     with torch.no_grad():
         exported = torch.export.export(module, args=args, dynamic_shapes=dynamic_shapes)
