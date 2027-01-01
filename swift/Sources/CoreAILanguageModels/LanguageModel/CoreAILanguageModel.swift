@@ -49,6 +49,8 @@ public struct CoreAILanguageModel: LanguageModel {
     fileprivate let tokenizer: any Tokenizer
     fileprivate let thinkingFormat: ThinkTagParser.Format
     fileprivate let toolCallDetection: ToolCallDetection?
+    /// How past tool calls and results reach the chat template.
+    let toolHistory: ToolHistoryRendering
     private let supportsToolCalling: Bool
     fileprivate let supportsReasoning: Bool
     fileprivate let resources: ModelResources
@@ -163,6 +165,8 @@ public struct CoreAILanguageModel: LanguageModel {
         maxWhitespaceCount: Int?
     ) {
         let toolCallDetection = detectToolCallFormat(using: tokenizer)
+        let toolHistory = ToolHistoryRendering.resolve(
+            mode: .auto, tokenizer: tokenizer, detection: toolCallDetection)
         let thinkingFormat = detectThinkingFormat(using: tokenizer)
         self.url = configuration.url
         self.variant = configuration.variant
@@ -174,6 +178,7 @@ public struct CoreAILanguageModel: LanguageModel {
         self.tokenizer = tokenizer
         self.thinkingFormat = thinkingFormat
         self.toolCallDetection = toolCallDetection
+        self.toolHistory = toolHistory
         self.supportsToolCalling = toolCallDetection != nil
         self.supportsReasoning = Self.reasoningSupported(thinkingFormat, tokenizer: tokenizer)
         self.resources = resources
@@ -288,6 +293,7 @@ public struct CoreAILanguageModel: LanguageModel {
                     using: model.tokenizer,
                     tools: toolPlan.renderedTools,
                     toolCallDetection: model.toolCallDetection,
+                    toolHistory: model.toolHistory,
                     reasoningEffort: reasoningEffort,
                     component: "CoreAIExecutor"
                 )
@@ -747,7 +753,16 @@ public struct CoreAILanguageModel: LanguageModel {
         /// `tool_calls`, and tool output as tool turns. Instructions, prompts and responses with no
         /// text have no message, and prior reasoning is left out.
         static func makeMessages(from entries: [Transcript.Entry]) throws(LanguageModelError) -> [Message] {
+            try messagesAndPastCalls(from: entries).messages
+        }
+
+        /// `makeMessages(from:)` plus the raw (name, arguments) of each past call, by the index of its
+        /// assistant message, for `ToolHistoryRendering.apply`.
+        static func messagesAndPastCalls(
+            from entries: [Transcript.Entry]
+        ) throws(LanguageModelError) -> (messages: [Message], pastCalls: [Int: [(name: String, arguments: String)]]) {
             var messages: [Message] = []
+            var pastCalls: [Int: [(name: String, arguments: String)]] = [:]
 
             for entry in entries {
                 switch entry {
@@ -766,6 +781,11 @@ public struct CoreAILanguageModel: LanguageModel {
                 case .toolCalls(let toolCalls):
                     let calls = toolCalls.map {
                         ToolCallEntry(id: $0.id, name: $0.toolName, arguments: $0.arguments.jsonString)
+                    }
+                    // The same canonical text the `tool_calls` entry uses, so a transcript renders the same
+                    // `<tool_call>` text every turn and its prefix can be reused.
+                    pastCalls[messages.count] = calls.map {
+                        ($0.name, TemplateValues.canonicalJSON($0.arguments) ?? $0.arguments)
                     }
                     messages.append([
                         "role": "assistant",
@@ -791,7 +811,7 @@ public struct CoreAILanguageModel: LanguageModel {
                     continue
                 }
             }
-            return messages
+            return (messages, pastCalls)
         }
 
         /// Converts transcript entries to tokens using the provided tokenizer.
@@ -804,11 +824,15 @@ public struct CoreAILanguageModel: LanguageModel {
             using tokenizer: any Tokenizer,
             tools: [Transcript.ToolDefinition] = [],
             toolCallDetection: ToolCallDetection? = nil,
+            toolHistory: ToolHistoryRendering = .template,
             reasoningEffort: String? = nil,
             component: String = "CoreAIExecutor"
         ) throws(LanguageModelError) -> [Int] {
-            var messages = try makeMessages(from: entries)
+            let (rendered, pastCalls) = try messagesAndPastCalls(from: entries)
+            var messages = rendered
             if messages.isEmpty { return [] }
+
+            messages = toolHistory.apply(messages, calls: pastCalls)
 
             let toolSpecs: [ToolSpec]? = tools.isEmpty ? nil : tools.compactMap { makeToolSpec(from: $0) }
 

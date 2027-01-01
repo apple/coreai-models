@@ -285,33 +285,109 @@ public struct ToolCallParser: Sendable {
         if trimmed.hasPrefix("["),
             let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         {
-            return array.compactMap { Self.makeJSONToolCallEvent(from: $0) }
+            // Each element's own text isn't separated out, so a Mistral array's arguments are re-encoded.
+            return array.compactMap { Self.makeJSONToolCallEvent(from: $0, callText: nil) }
         }
 
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return Self.makeJSONToolCallEvent(from: obj).map { [$0] } ?? []
+            return Self.makeJSONToolCallEvent(from: obj, callText: trimmed).map { [$0] } ?? []
         }
 
         return []
     }
 
-    private static func makeJSONToolCallEvent(from obj: [String: Any]) -> Event? {
+    /// `callText` is the model's text for `obj`, or nil when it can't be isolated (array elements).
+    private static func makeJSONToolCallEvent(from obj: [String: Any], callText: String?) -> Event? {
         guard let name = obj["name"] as? String else { return nil }
 
         let argsJSON: String
-        if let argsDict = obj["arguments"] as? [String: Any],
-            let argsData = try? JSONSerialization.data(withJSONObject: argsDict),
-            let argsStr = String(data: argsData, encoding: .utf8)
-        {
-            argsJSON = argsStr
+        if let argsDict = obj["arguments"] as? [String: Any] {
+            if let raw = callText.flatMap({ rawArguments(in: $0, matching: argsDict) }) {
+                argsJSON = raw
+            } else {
+                let data = try? JSONSerialization.data(
+                    withJSONObject: argsDict, options: [.sortedKeys, .withoutEscapingSlashes])
+                argsJSON = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+            }
         } else if let argsStr = obj["arguments"] as? String {
-            argsJSON = argsStr
+            if hasRepeatedKey(argsStr),
+                let argsDict = try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any],
+                let data = try? JSONSerialization.data(
+                    withJSONObject: argsDict, options: [.sortedKeys, .withoutEscapingSlashes])
+            {
+                argsJSON = String(decoding: data, as: UTF8.self)
+            } else {
+                argsJSON = argsStr
+            }
         } else {
             argsJSON = "{}"
         }
 
         let callId = "call_\(UUID().uuidString.prefix(8).lowercased())"
         return .toolCall(id: callId, name: name, argsJSON: argsJSON)
+    }
+
+    /// The model's own text for the `arguments` object of the call `callText`, or nil.
+    ///
+    /// The JSON dialects write `{"name": ..., "arguments": {...}}` with `arguments` last, so its value is the text
+    /// from after `"arguments":` to just before the call's closing `}`. That text is kept only when it parses to
+    /// the same object as `decoded`. Anything else (a key after `arguments`, an `arguments` key spelled with escapes
+    /// or repeated, a trailing comma, which Foundation's parser accepts and strict JSON parsers reject, a key
+    /// repeated inside the arguments) returns nil, and the caller re-encodes.
+    static func rawArguments(in callText: String, matching decoded: [String: Any]) -> String? {
+        var searchStart = callText.startIndex
+        while let key = callText.range(of: "\"arguments\"", range: searchStart..<callText.endIndex) {
+            searchStart = key.upperBound
+            let afterKey = callText[key.upperBound...].drop(while: \.isWhitespace)
+            guard afterKey.first == ":" else { continue }
+            let value = afterKey.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard value.hasPrefix("{"),
+                value.range(of: #",\s*[}\]]"#, options: .regularExpression) == nil,
+                !hasRepeatedKey(value),
+                let parsed = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+                NSDictionary(dictionary: parsed).isEqual(to: decoded)
+            else { return nil }
+            return value
+        }
+        return nil
+    }
+
+    /// Whether an object anywhere in `json` has the same key twice, comparing keys after unescaping.
+    ///
+    /// Foundation keeps the first value of a repeated key and most clients (Python's `json`, JavaScript) keep the
+    /// last, so such text is re-encoded from the decoded value and every reader sees one object.
+    static func hasRepeatedKey(_ json: String) -> Bool {
+        let bytes = Array(json.utf8)
+        var objects: [Set<String>?] = []  // nil for an array
+        var i = 0
+        while i < bytes.count {
+            switch bytes[i] {
+            case UInt8(ascii: "{"): objects.append([])
+            case UInt8(ascii: "["): objects.append(nil)
+            case UInt8(ascii: "}"), UInt8(ascii: "]"): _ = objects.popLast()
+            case UInt8(ascii: "\""):
+                let start = i
+                i += 1
+                while i < bytes.count, bytes[i] != UInt8(ascii: "\"") {
+                    i += bytes[i] == UInt8(ascii: "\\") ? 2 : 1
+                }
+                guard i < bytes.count else { return false }
+                var next = i + 1
+                while next < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[next]) { next += 1 }
+                if next < bytes.count, bytes[next] == UInt8(ascii: ":"), let last = objects.indices.last,
+                    objects[last] != nil
+                {
+                    let literal = Data(bytes[start...i])
+                    let key =
+                        (try? JSONSerialization.jsonObject(with: literal, options: .fragmentsAllowed) as? String)
+                        ?? String(decoding: literal, as: UTF8.self)
+                    if objects[last]?.insert(key).inserted == false { return true }
+                }
+            default: break
+            }
+            i += 1
+        }
+        return false
     }
 
     // MARK: - ATEM Format

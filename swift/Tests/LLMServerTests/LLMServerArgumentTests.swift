@@ -40,4 +40,35 @@ struct LLMServerArgumentTests {
             }
         }
     }
+
+    @Test("--tool-history parses each mode, defaults to auto, and rejects anything else")
+    func parsesToolHistory() throws {
+        #expect(try LLMServer.parse(["--model", "bundle"]).toolHistory == .auto)
+        for mode in ToolHistoryMode.allCases {
+            #expect(try LLMServer.parse(["--model", "bundle", "--tool-history", mode.rawValue]).toolHistory == mode)
+        }
+        for both in ["response,markers", "markers, response"] {
+            #expect(
+                try LLMServer.parse(["--model", "bundle", "--tool-history", both]).toolHistory == .markersAndResponse)
+        }
+        #expect(try LLMServer.parse(["--model", "bundle", "--tool-history", "Template"]).toolHistory == .template)
+        for bad in [
+            "foo", "markers+response", "markers,template", "markers,markers", "auto,response", "auto,", ",template",
+            "a u t o",
+        ] {
+            #expect(throws: (any Error).self) {
+                try LLMServer.parse(["--model", "bundle", "--tool-history", bad])
+            }
+        }
+    }
+
+    @Test("--help lists auto and template, and leaves the forcing modes out")
+    func toolHistoryHelpListsPublicValues() {
+        let help = LLMServer.helpMessage(columns: 1000).replacingOccurrences(
+            of: " +", with: " ", options: .regularExpression)
+        #expect(help.contains("auto - Writes past calls in the model's tool-call markers"))
+        #expect(help.contains("template - No rewrite"))
+        #expect(!help.contains("markers -"))
+        #expect(!help.contains("response -"))
+    }
 }

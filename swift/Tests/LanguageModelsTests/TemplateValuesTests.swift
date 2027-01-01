@@ -130,6 +130,15 @@ struct TemplateValuesTests {
             ])
     }
 
+    @Test("The FoundationModels path records past-call arguments with sorted keys")
+    func pastCallArgumentsAreCanonical() throws {
+        let arguments = try GeneratedContent(json: #"{"zeta": 1, "alpha": 2}"#)
+        let call = Transcript.ToolCall(id: "c1", toolName: "lookup", arguments: arguments)
+        let (_, pastCalls) = try CoreAILanguageModel.CoreAIExecutor.messagesAndPastCalls(
+            from: [.toolCalls(Transcript.ToolCalls([call]))])
+        #expect(pastCalls.values.first?.first?.arguments == #"{"alpha":2,"zeta":1}"#)
+    }
+
     @Test("A tool output's structured segment reaches the template as JSON")
     func structuredToolOutputIsRendered() throws {
         let tokenizer = CapturingTokenizer()

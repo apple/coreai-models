@@ -1009,7 +1009,7 @@ func makeChatPrompt(
         try tokenizeMessages(
             chatRequest.messages, tools: chatRequest.tools, reasoningEffort: reasoningEffort,
             tokenizer: state.tokenizer, toolCallDetection: state.toolCallDetection, images: images,
-            templateKnowsDeveloperRole: state.templateKnowsDeveloperRole)
+            templateKnowsDeveloperRole: state.templateKnowsDeveloperRole, toolHistory: state.toolHistory)
     }
     if let vision = state.vision {
         let placeholder = ImagePlaceholders.text(imageTokenId: vision.config.imageTokenId, tokenizer: state.tokenizer)
@@ -1083,7 +1083,8 @@ enum ImagePartRendering {
 func tokenizeMessages(
     _ messages: [ChatMessage], tools: [ToolDefinition]? = nil,
     reasoningEffort: String? = nil, tokenizer: any Tokenizer, toolCallDetection: ToolCallDetection?,
-    images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false
+    images: ImagePartRendering = .omitted, templateKnowsDeveloperRole: Bool = false,
+    toolHistory: ToolHistoryRendering = .template
 ) throws -> [Int] {
     var imageIndex = 0
     /// The template value of `content`.
@@ -1139,6 +1140,8 @@ func tokenizeMessages(
     // `reasoning_effort` reaches the template only as context (`enable_thinking`, `reasoning_effort`),
     // as Python's `apply_chat_template(enable_thinking=False)` does; the messages stay as sent.
     var templateMessages: [[String: any Sendable]] = []
+    // The raw (name, arguments) of each past call, by the index of its assistant message, for `toolHistory`.
+    var pastCalls: [Int: [(name: String, arguments: String)]] = [:]
     for msg in messages {
         let role = msg.templateRole(templateKnowsDeveloper: templateKnowsDeveloperRole)
         var templateMessage: [String: any Sendable] = ["role": role]
@@ -1153,6 +1156,7 @@ func tokenizeMessages(
                 templateMessage["tool_call_id"] = toolCallDetection?.templateCallId(id) ?? id
             }
         } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
+            pastCalls[templateMessages.count] = calls.map { ($0.function.name, $0.function.arguments) }
             templateMessage["tool_calls"] = calls.map { call in
                 TemplateValues.toolCall(
                     id: toolCallDetection?.templateCallId(call.id) ?? call.id, name: call.function.name,
@@ -1164,6 +1168,8 @@ func tokenizeMessages(
         }
         templateMessages.append(templateMessage)
     }
+
+    templateMessages = toolHistory.apply(templateMessages, calls: pastCalls)
 
     let toolSpecs: [[String: any Sendable]]? = tools?.map { tool in
         var funcDict: [String: any Sendable] = [
