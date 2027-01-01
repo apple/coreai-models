@@ -8,7 +8,7 @@ import CoreAIShared
 /// An `InferenceEngine` that runs one request on a `RequestSink`, such as `BatchScheduler`.
 ///
 /// Create one per request. The sink ends the request only on `stopTokenIds` or `maxTokens`. Match
-/// multi-token stop sequences in the caller's `DecodingStrategy`.
+/// stop strings and longer token sequences in the caller's `DecodingStrategy`.
 ///
 /// ```swift
 /// let engine = SchedulerSession(sink: scheduler, config: modelConfig, stopTokenIds: eosIds)

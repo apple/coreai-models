@@ -4,6 +4,7 @@
 // be found in the LICENSE file or at https://opensource.org/licenses/BSD-3-Clause
 
 import Synchronization
+import TestUtilities
 import Testing
 
 @testable import CoreAILanguageModels
@@ -202,8 +203,7 @@ struct BatchSchedulerTests {
             sampling: .greedy,
             eosTokenIds: eos,
             maxTokens: maxTokens,
-            stopSequences: StopSequences(sequences: stops),
-            decodeStopText: { $0.map(String.init).joined(separator: ",") })
+            stopDecoder: StopSequenceDecoder(tokenizer: MockTokenizer(), stops: StopSequences(sequences: stops)))
     }
 
     @Test("Rows retire independently on EOS, max tokens and stop sequence")
@@ -215,7 +215,7 @@ struct BatchSchedulerTests {
             req(prompt: [5], maxTokens: 100, stops: [[8]]),
         ])
         #expect(results.map(\.tokens) == [[10, 11, 12], [21, 22, 23, 24, 25], [6, 7, 8]])
-        #expect(results.map(\.stopReason) == [.eos, .maxTokens, .stopSequence("8")])
+        #expect(results.map(\.stopReason) == [.eos, .maxTokens, .stopSequence("\u{8}")])
     }
 
     @Test("generateBatch returns each reply in request order, without its EOS, and counts the batch")

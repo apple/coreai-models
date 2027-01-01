@@ -87,7 +87,9 @@ When you change one, check and change its siblings in the same PR, or say why no
   (`CoreAISequentialEngine`, `StaticShapeEngine`, `CoreAIPipelinedEngine`) and the batched lane that
   `llm-server` uses (`SchedulerSession`, `BatchSessionAdapter`);
 - the decoding strategies (vanilla, constrained, pipelined constrained, `ConstrainedGenerator`) and
-  the speculative decoder, each of which runs its own stop check;
+  the speculative decoder. Stops go through `StopSequenceDecoder` in all but `ConstrainedGenerator`;
+  under a grammar a stop string applies only as one of its stop tokens
+  (`StopSequences.constrained`);
 - `llm-server` and `llm-runner` (`swift/Sources/Tools/`) for anything both do with a request:
   tokenization, stop strings, sampling options;
 - the `metadata.json` writers in each exporter and the Swift readers `ModelBundle` and

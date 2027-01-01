@@ -55,7 +55,8 @@ public struct PipelinedConstrainedDecodingStrategy: DecodingStrategy {
         options: InferenceOptions,
         decoderOptions: DecoderOptions
     ) async throws -> PipelinedConstrainedSequence {
-        let stopSequences = decoderOptions.stopSequences
+        // The grammar takes the stop strings it can: one matched as text could end the reply inside a value.
+        let stopSequences = decoderOptions.stopSequences.constrained
         guard let constrainedEngine = inferenceEngine as? any ConstrainedGenerationCapable else {
             throw InferenceRuntimeError.invalidArgument(
                 "PipelinedConstrainedDecodingStrategy requires a ConstrainedGenerationCapable engine")
@@ -157,10 +158,8 @@ extension PipelinedConstrainedSequence {
         public typealias Element = GenerationResult
         public typealias Failure = Error
 
-        private let tokenizer: any Tokenizer
         private let engine: any ConstrainedGenerationCapable
         private let samplingConfiguration: SamplingConfiguration
-        private let stopSequences: StopSequences
         private let session: ConstrainedSessionHandle
 
         private let inputTokens: [Int32]
@@ -170,12 +169,11 @@ extension PipelinedConstrainedSequence {
         /// The engine's stream, for why it ended when it ends without an error.
         private var engineStream: InferenceTokenSequence?
         private var generatedTokens: [Int32] = []
-        private var textDecoder: StreamingTextDecoder
-        private var recentTokens: [Int32] = []
+        private var textDecoder: StopSequenceDecoder
+        private var endReason: StopReason?
         private var finished: Bool = false
         private let outcome: StopReasonStore
         private let tokenCount: TokenCountStore
-        private let tokenIds: TokenIdStore?
 
         fileprivate init(
             session: ConstrainedSessionHandle,
@@ -191,22 +189,23 @@ extension PipelinedConstrainedSequence {
         ) {
             self.outcome = outcome
             self.tokenCount = tokenCount
-            self.tokenIds = tokenIds
             self.session = session
             self.inputTokens = inputTokens
             self.maxTokens = maxTokens
-            self.tokenizer = tokenizer
-            self.textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
+            self.textDecoder = StopSequenceDecoder(tokenizer: tokenizer, stops: stopSequences, tokenIds: tokenIds)
             self.engine = engine
             self.samplingConfiguration = samplingConfiguration
-            self.stopSequences = stopSequences
+        }
+
+        deinit {
+            textDecoder.recordRemainingIds()
         }
 
         public func next() async throws -> GenerationResult? {
             if finished { return nil }
 
             // Lazily start the engine stream on first iteration
-            if innerIterator == nil {
+            if innerIterator == nil && endReason == nil {
                 let stream = try await engine.generateConstrained(
                     with: inputTokens,
                     samplingConfiguration: samplingConfiguration,
@@ -219,56 +218,50 @@ extension PipelinedConstrainedSequence {
 
             do {
                 while true {
+                    if let endReason { return finish(endReason) }
+                    if let result = textDecoder.nextResult() { return result }
+                    // Only while the engine still has work: a reply that has ended is handed over whole.
                     try Task.checkCancellation()
 
                     // Safe to copy: AsyncThrowingStream.AsyncIterator is a class-backed
                     // reference type, so the copy shares the underlying stream state.
                     guard var iterator = self.innerIterator else {
-                        return finish()
+                        return finish(.eos)
                     }
 
                     guard let tokenId = try await iterator.next() else {
                         self.innerIterator = nil
                         // The engine says when it was cancelled. Otherwise it stopped at the limit, or once
                         // the grammar accepted the end of sequence.
-                        outcome.setIfUnset(
+                        return finish(
                             engineStream?.stopReason ?? (generatedTokens.count >= maxTokens ? .maxTokens : .eos))
-                        return finish()
                     }
                     self.innerIterator = iterator
                     tokenCount.set(generatedTokens.count + 1)
-                    tokenIds?.append(tokenId)
-
-                    // Check stop sequences
-                    recentTokens.append(tokenId)
-                    if recentTokens.count > stopSequences.maxLength {
-                        recentTokens.removeFirst()
-                    }
-                    if let matched = stopSequences.matchedSequence(recentTokens: recentTokens) {
+                    if let stop = textDecoder.append(InferenceOutput(tokenId: tokenId)) {
                         self.innerIterator = nil
-                        outcome.setIfUnset(.stopSequence(tokenizer.decode(tokens: matched.map(Int.init))))
-                        return finish()
+                        return finish(.stopSequence(stop))
                     }
 
                     generatedTokens.append(tokenId)
-                    if let delta = textDecoder.append(tokenId), !delta.isEmpty {
-                        return GenerationResult(text: delta, tokenId: tokenId, rawLogits: nil)
-                    }
                 }
             } catch {
                 finished = true
                 self.innerIterator = nil
-                outcome.setIfUnset(.error)
+                engineStream = nil
+                textDecoder.recordRemainingIds()
+                outcome.setIfUnset(error is CancellationError ? .cancelled : .error)
                 throw error
             }
         }
 
-        /// Ends the stream. Returns the text the decoder still holds because it ended in U+FFFD, if
-        /// there is any; the next call returns nil.
-        private func finish() -> GenerationResult? {
+        private func finish(_ reason: StopReason) -> GenerationResult? {
+            engineStream = nil
+            endReason = reason
+            if let result = textDecoder.flush() { return result }
             finished = true
-            let held = textDecoder.flush()
-            return held.isEmpty ? nil : GenerationResult(text: held, tokenId: 0, rawLogits: nil)
+            outcome.setIfUnset(reason)
+            return nil
         }
     }
 }

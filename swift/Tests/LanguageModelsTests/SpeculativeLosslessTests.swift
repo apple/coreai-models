@@ -145,19 +145,20 @@ struct SpeculativeLosslessTests {
         #expect(emitted == expected)
     }
 
-    @Test("A multi-token stop sequence does not end a run, not even at its first token")
-    func multiTokenStopIsIgnored() async throws {
+    @Test("shouldStop ends the run at the token it was called for, inside an accepted block too")
+    func shouldStopInsideAcceptedBlock() async throws {
         let model = HashModel(vocab: 32, levels: 1000, salt: 11)
         let prompt: [Int32] = [1, 2, 3]
         let unstopped = plainGreedy(model: model, prompt: prompt, maxNew: 40, stops: [])
-        // A sequence the run really produces, past its start.
-        let sequence = Array(unstopped[4...5])
-        let stops = SpeculativeDecodingOptions.stopTokenIds(StopSequences(sequences: [sequence]))
-        let decoder = SpeculativeDecoder(
-            draft: HashEngine(model: model), target: HashEngine(model: model), numDraftTokens: 6)
-        var emitted: [Int32] = []
-        _ = try await decoder.generateGreedy(
-            promptTokens: prompt, maxNewTokens: 40, stopTokenIds: stops.ids, onToken: { emitted.append($0) })
-        #expect(emitted == unstopped)
+        for count in 1...12 {
+            let decoder = SpeculativeDecoder(
+                draft: HashEngine(model: model), target: HashEngine(model: model), numDraftTokens: 6)
+            var emitted: [Int32] = []
+            let stats = try await decoder.generateGreedy(
+                promptTokens: prompt, maxNewTokens: 40, stopTokenIds: [], onToken: { emitted.append($0) },
+                shouldStop: { emitted.count == count })
+            #expect(emitted == Array(unstopped.prefix(count)))
+            #expect(stats.generatedTokens == count)
+        }
     }
 }

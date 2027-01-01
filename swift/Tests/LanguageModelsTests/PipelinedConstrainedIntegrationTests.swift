@@ -399,6 +399,25 @@ struct PipelinedConstrainedStopTests {
         #expect(stream.tokensGenerated == 3)
     }
 
+    @Test("A multi-token stop counts toward the limit but adds no text")
+    func multiTokenStop() async throws {
+        let engine = MockConstrainedEngine(scriptedTokens: [49, 50, 51, 52])
+        let stream = try await PipelinedConstrainedDecodingStrategy(jsonSchema: #"{"type": "integer"}"#, vocabSize: 256)
+            .decode(
+                from: .tokens([1]), tokenizer: MockTokenizer(), inferenceEngine: engine, samplingConfiguration: .greedy,
+                options: InferenceOptions(maxTokens: 4),
+                decoderOptions: DecoderOptions(
+                    stopSequences: StopSequences(sequences: [[49, 50, 52], [50, 51]]), recordTokenIds: true))
+        let iterator = stream.makeAsyncIterator()
+        #expect(try await iterator.next()?.text == "1")
+        #expect(stream.stopReason == nil)
+        #expect(try await iterator.next() == nil)
+        #expect(stream.stopReason == .stopSequence("23"))
+        #expect(stream.tokensGenerated == 3)
+        #expect(stream.generatedTokenIds == [49, 50, 51])
+        #expect(engine.generateCallCount == 1)
+    }
+
     @Test("The grammar accepting the end of sequence reports eos")
     func grammarEndReportsEos() async throws {
         // "1", then the end-of-sequence token (2), which completes the integer and ends the stream.

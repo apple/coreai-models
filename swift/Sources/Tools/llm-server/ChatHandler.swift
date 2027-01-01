@@ -132,6 +132,7 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     do {
         try checkMessageRoles(chatRequest)
         try checkContentParts(chatRequest)
+        try checkStopStrings(chatRequest)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -568,6 +569,7 @@ func prepareStreaming(
     }
     try checkMessageRoles(chatRequest)
     try checkContentParts(chatRequest)
+    try checkStopStrings(chatRequest)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -956,6 +958,27 @@ func checkMessageRoles(_ chatRequest: ChatCompletionRequest) throws {
     }
 }
 
+/// OpenAI's limit on a request's `stop` strings.
+private let maxStopStrings = 4
+
+/// Every token is matched against the text held back for a stop string, which can be as long as the
+/// string.
+private let maxStopStringBytes = 256
+
+/// Throws `ServerError.badRequest` for more than `maxStopStrings` stop strings, or one longer than
+/// `maxStopStringBytes` of UTF-8. The HTTP route checks before the request takes a slot;
+/// `prepareStreaming` checks again for `--replay` and other callers.
+func checkStopStrings(_ chatRequest: ChatCompletionRequest) throws {
+    let stop = chatRequest.stop ?? []
+    guard stop.count <= maxStopStrings else {
+        throw ServerError.badRequest("too many stop strings (\(stop.count)); maximum \(maxStopStrings)")
+    }
+    if let length = stop.map(\.utf8.count).max(), length > maxStopStringBytes {
+        throw ServerError.badRequest(
+            "stop string too long (\(length) bytes of UTF-8); maximum \(maxStopStringBytes)")
+    }
+}
+
 /// Throws `ServerError.badRequest` when any message has a content part whose `type` is not `text`
 /// or `image_url`. The HTTP route checks before the request takes a slot; `prepareStreaming` checks
 /// again for `--replay` and other callers.
@@ -1333,25 +1356,13 @@ func errorMessage(_ error: any Error) -> String {
     (error as? LocalizedError)?.errorDescription ?? "\(error)"
 }
 
-/// Encodes the request's `stop` strings without special tokens, as llm-runner does: with them,
-/// a tokenizer that adds a BOS puts it in front of every stop sequence, and the stop never matches.
+/// The request's `stop` strings, matched as text, and the end-of-sequence tokens, matched by ID.
 func buildStopSequences(
     stop: [String]?,
     tokenizer: any Tokenizer,
     additionalEosTokenIds: Set<Int32>
 ) -> StopSequences {
-    var additionalSequences: [[Int32]] = []
-    for s in stop ?? [] {
-        let tokens = tokenizer.encode(text: s, addSpecialTokens: false).map { Int32($0) }
-        if !tokens.isEmpty {
-            additionalSequences.append(tokens)
-        }
-    }
-    return StopSequences(
-        for: tokenizer,
-        additionalSequences: additionalSequences,
-        additionalEosTokenIds: additionalEosTokenIds
-    )
+    StopSequences(for: tokenizer, texts: stop ?? [], additionalEosTokenIds: additionalEosTokenIds)
 }
 
 // MARK: - Sampling options

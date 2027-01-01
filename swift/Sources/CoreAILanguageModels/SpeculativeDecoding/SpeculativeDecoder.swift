@@ -171,6 +171,9 @@ package final class SpeculativeDecoder: @unchecked Sendable {
     ///
     /// Throws before anything is prefilled when `sampling` holds an option that would be dropped (see
     /// ``validateSamplingStrategy(_:)``), or when `constraint` is given without greedy decoding.
+    ///
+    /// `shouldStop` is read after each `onToken`. Returning true ends the run at that token, as a token
+    /// of `stopTokenIds` does; the caller matches stop strings with it.
     package func generate(
         promptTokens: [Int32],
         maxNewTokens: Int,
@@ -178,13 +181,14 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         sampling: SamplingConfiguration,
         constraint: GrammarConstraint? = nil,
         onPrefillReady: (() async throws -> Void)? = nil,
-        onToken: (Int32) -> Void
+        onToken: (Int32) -> Void,
+        shouldStop: () -> Bool = { false }
     ) async throws -> Stats {
         try Self.validateSamplingStrategy(sampling)
         if sampling.isGreedy {
             return try await generateGreedy(
                 promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
-                constraint: constraint, onPrefillReady: onPrefillReady, onToken: onToken)
+                constraint: constraint, onPrefillReady: onPrefillReady, onToken: onToken, shouldStop: shouldStop)
         }
         guard constraint == nil else {
             throw InferenceRuntimeError.requestRefused(
@@ -193,7 +197,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         return try await generateSampling(
             promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
             temperature: sampling.temperature, seed: sampling.seed, onPrefillReady: onPrefillReady,
-            onToken: onToken)
+            onToken: onToken, shouldStop: shouldStop)
     }
 
     /// Run greedy speculative decoding (lossless; token-for-token identical to the
@@ -210,14 +214,15 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         stopTokenIds: Set<Int32>,
         constraint: GrammarConstraint? = nil,
         onPrefillReady: (() async throws -> Void)? = nil,
-        onToken: (Int32) -> Void
+        onToken: (Int32) -> Void,
+        shouldStop: () -> Bool = { false }
     ) async throws -> Stats {
         // Greedy decoding draws nothing; the run takes a generator all the same.
         var rng = SystemRandomNumberGenerator()
         return try await run(
             policy: .greedy, promptTokens: promptTokens, maxNewTokens: maxNewTokens,
             stopTokenIds: stopTokenIds, constraint: constraint, onPrefillReady: onPrefillReady,
-            onToken: onToken, rng: &rng)
+            onToken: onToken, shouldStop: shouldStop, rng: &rng)
     }
 
     /// Run speculative **sampling** at the given temperature (distributionally
@@ -234,12 +239,13 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         temperature: Double,
         using rng: inout some RandomNumberGenerator,
         onPrefillReady: (() async throws -> Void)? = nil,
-        onToken: (Int32) -> Void
+        onToken: (Int32) -> Void,
+        shouldStop: () -> Bool = { false }
     ) async throws -> Stats {
         try await run(
             policy: .sampling(temperature: temperature), promptTokens: promptTokens,
             maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
-            onPrefillReady: onPrefillReady, onToken: onToken, rng: &rng)
+            onPrefillReady: onPrefillReady, onToken: onToken, shouldStop: shouldStop, rng: &rng)
     }
 
     /// Run speculative sampling with a generator made once for the run: a
@@ -252,19 +258,21 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         temperature: Double,
         seed: UInt64? = nil,
         onPrefillReady: (() async throws -> Void)? = nil,
-        onToken: (Int32) -> Void
+        onToken: (Int32) -> Void,
+        shouldStop: () -> Bool = { false }
     ) async throws -> Stats {
         if let seed {
             var rng = CoreAIShared.SeededRandomNumberGenerator(seed: seed)
             return try await generateSampling(
                 promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
                 temperature: temperature, using: &rng, onPrefillReady: onPrefillReady,
-                onToken: onToken)
+                onToken: onToken, shouldStop: shouldStop)
         }
         var rng = SystemRandomNumberGenerator()
         return try await generateSampling(
             promptTokens: promptTokens, maxNewTokens: maxNewTokens, stopTokenIds: stopTokenIds,
-            temperature: temperature, using: &rng, onPrefillReady: onPrefillReady, onToken: onToken)
+            temperature: temperature, using: &rng, onPrefillReady: onPrefillReady, onToken: onToken,
+            shouldStop: shouldStop)
     }
 
     // MARK: - Core loop
@@ -277,6 +285,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
         constraint: GrammarConstraint? = nil,
         onPrefillReady: (() async throws -> Void)? = nil,
         onToken: (Int32) -> Void,
+        shouldStop: () -> Bool,
         rng: inout some RandomNumberGenerator
     ) async throws -> Stats {
         var stats = Stats()
@@ -453,7 +462,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
                     onToken(token)
                     generated += 1
                     stats.generatedTokens += 1
-                    if stopTokenIds.contains(token) || generated >= maxNewTokens {
+                    if stopTokenIds.contains(token) || shouldStop() || generated >= maxNewTokens {
                         if let constraint {
                             let advanced = constraint.acceptedCount - grammarAcceptedBefore
                             try constraint.rollback(advanced - (index + 1))
@@ -466,7 +475,7 @@ package final class SpeculativeDecoder: @unchecked Sendable {
                 onToken(correction)
                 generated += 1
                 stats.generatedTokens += 1
-                if stopTokenIds.contains(correction) { break generate }
+                if stopTokenIds.contains(correction) || shouldStop() { break generate }
             }
         }
 

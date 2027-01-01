@@ -65,20 +65,62 @@ public struct StopSequences: Sendable {
     /// All stop sequences (each is an array of token IDs)
     public let sequences: [[Int32]]
 
+    /// Stop strings, matched against the decoded text. The model can write one with other tokens
+    /// than the tokenizer encodes it to: "END" after a space, or the "é" of "café".
+    package let texts: [String]
+
+    /// The token of each stop string that is one token, for a grammar: see ``constrained``.
+    private let textTokenIds: [Int32]
+
     /// Maximum length of any sequence (used for sliding window buffer size)
     public let maxLength: Int
 
     /// Initialize with token sequences
     /// - Parameter sequences: Array of token ID sequences
     public init(sequences: [[Int32]]) {
+        self.init(sequences: sequences, texts: [])
+    }
+
+    package init(sequences: [[Int32]], texts: [String]) {
+        self.init(sequences: sequences, texts: texts, textTokenIds: [])
+    }
+
+    private init(sequences: [[Int32]], texts: [String], textTokenIds: [Int32]) {
         self.sequences = sequences
+        self.texts = texts.filter { !$0.isEmpty }
+        self.textTokenIds = textTokenIds
         self.maxLength = sequences.map { $0.count }.max() ?? 0
     }
 
-    /// The stops that are one token each, as a JSON-schema grammar takes them: it allows them only
-    /// once the JSON is complete. Nil when there are none. A grammar cannot take longer sequences.
+    /// The tokenizer's EOS token and `additionalEosTokenIds`, matched by ID, and the stop strings `texts`.
+    package init(for tokenizer: any Tokenizer, texts: [String], additionalEosTokenIds: Set<Int32>) {
+        let eos = StopSequences(for: tokenizer, additionalEosTokenIds: additionalEosTokenIds)
+        // Without special tokens: a tokenizer that adds a BOS puts it in front of every string.
+        let tokens = texts.map { tokenizer.encode(text: $0, addSpecialTokens: false) }
+        self.init(
+            sequences: eos.sequences, texts: texts,
+            textTokenIds: tokens.filter { $0.count == 1 }.map { Int32($0[0]) })
+    }
+
+    /// The stops of a reply a JSON-schema grammar constrains: the token sequences, and each stop
+    /// string that is one token, as that token. The grammar allows a stop token only once the JSON
+    /// is complete, where a stop string matched as text would end the reply inside a value.
+    package var constrained: StopSequences {
+        var sequences = sequences
+        for token in textTokenIds where !sequences.contains([token]) { sequences.append([token]) }
+        return StopSequences(sequences: sequences)
+    }
+
+    /// Whether a stop is longer than one token, a stop string included.
+    package var hasMultiTokenStops: Bool {
+        sequences.contains { $0.count > 1 } || texts.count > textTokenIds.count
+    }
+
+    /// The stops that are one token each, a stop string of one token included, as a JSON-schema
+    /// grammar takes them: it allows them only once the JSON is complete. Nil when there are none.
+    /// A grammar cannot take longer sequences.
     public var singleTokenStopIds: [Int32]? {
-        let ids = sequences.filter { $0.count == 1 }.map { $0[0] }
+        let ids = constrained.sequences.filter { $0.count == 1 }.map { $0[0] }
         return ids.isEmpty ? nil : ids
     }
 
@@ -120,8 +162,7 @@ public struct StopSequences: Sendable {
             }
         }
 
-        self.sequences = allSequences
-        self.maxLength = allSequences.map { $0.count }.max() ?? 0
+        self.init(sequences: allSequences)
     }
 
     /// Check if recent tokens end with any stop sequence
@@ -154,12 +195,12 @@ public struct StopSequences: Sendable {
 
     /// Check if empty (no stop sequences)
     public var isEmpty: Bool {
-        sequences.isEmpty
+        sequences.isEmpty && texts.isEmpty
     }
 
     /// Number of stop sequences
     public var count: Int {
-        sequences.count
+        sequences.count + texts.count
     }
 }
 

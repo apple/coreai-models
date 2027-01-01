@@ -252,7 +252,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @Option(
         name: .customLong("stop-tokens"),
-        help: "Additional stop tokens that will halt generation. Can be specified multiple times."
+        help: ArgumentHelp(
+            "Text that ends generation where it first appears in the reply. Can be specified multiple times.",
+            discussion: "With --json-schema only text that is a single token applies, once the JSON is complete.")
     )
     var stopTokens: [String] = []
 
@@ -850,18 +852,11 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
 
         let tokenizer = try await targetBundle.loadTokenizer()
-        // The stops a plain run uses: the end-of-sequence tokens and `--stop-tokens`. Speculative
-        // decoding stops at those that are one token; see `SpeculativeDecodingOptions.stopTokenIds`.
-        let stopSequences = try validateAndEncodeStopTokens(
+        // The stops a plain run uses: the end-of-sequence tokens and `--stop-tokens`.
+        let stopSequences = try validatedStopSequences(
             stopTokens: stopTokens, tokenizer: tokenizer,
             additionalEosTokenIds: RunnerPrompting.additionalStopTokenIds(bundle: targetBundle, tokenizer: tokenizer))
-        let stops = SpeculativeDecodingOptions.stopTokenIds(stopSequences)
-        if let warning = SpeculativeDecodingOptions.multiTokenStopWarning(
-            stops.ignored.map { tokenizer.decode(tokens: $0.map(Int.init)) })
-        {
-            print(warning)
-        }
-        let stopTokenIds = stops.ids
+        let stopTokenIds = Set(stopSequences.singleTokenStopIds ?? [])
 
         let promptInput = try resolvePromptInput()
         let promptTokens: [Int32]
@@ -997,10 +992,14 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(sampling.isGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
         )
 
-        var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
+        // Under a grammar the stop strings are its stop tokens, not text to find inside the JSON.
+        var textDecoder = StopSequenceDecoder(
+            tokenizer: tokenizer, stops: constraint == nil ? stopSequences : stopSequences.constrained)
+        var stopped = false
         let onToken: (Int32) -> Void = { token in
-            if !stopTokenIds.contains(token), let delta = textDecoder.append(token) {
-                print(delta, terminator: "")
+            stopped = textDecoder.append(InferenceOutput(tokenId: token)) != nil
+            while let result = textDecoder.nextResult() {
+                print(result.text, terminator: "")
                 fflush(stdout)
             }
         }
@@ -1010,12 +1009,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             stats = try await decoder.generate(
                 promptTokens: promptTokensForGen, maxNewTokens: maxTokens,
                 stopTokenIds: stopTokenIds, sampling: sampling, constraint: constraint,
-                onPrefillReady: onPrefillReady, onToken: onToken)
+                onPrefillReady: onPrefillReady, onToken: onToken, shouldStop: { stopped })
         } catch {
             print("\n[spec-decode] error: \(error)  |  reflected: \(String(reflecting: error))")
             throw error
         }
-        print(textDecoder.flush(), terminator: "")
+        while let result = textDecoder.flush() { print(result.text, terminator: "") }
         await PerformanceMetrics.shared.endOverallTiming()
         await PerformanceMetrics.shared.recordPromptTokens(promptTokensForGen.count)
         await PerformanceMetrics.shared.recordGeneratedTokens(stats.generatedTokens)
@@ -1421,7 +1420,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             if let schemaInput = jsonSchema {
                 // The grammar generation would use: the same stop tokens, allowed once the JSON is
                 // complete, and the same whitespace limit.
-                let stopSequences = try validateAndEncodeStopTokens(
+                let stopSequences = try validatedStopSequences(
                     stopTokens: stopTokens, tokenizer: tokenizer, additionalEosTokenIds: additionalEosTokenIds)
                 var grammar = try ConstrainedGenerationSession(
                     jsonSchema: try loadJSONSchema(schemaInput), tokenizer: tokenizer, vocabSize: bundle.vocabSize,
@@ -1506,7 +1505,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             let stopSequences =
                 ignoreEos
                 ? StopSequences(sequences: [])
-                : try validateAndEncodeStopTokens(
+                : try validatedStopSequences(
                     stopTokens: stopTokens,
                     tokenizer: tokenizer,
                     additionalEosTokenIds: additionalEosTokenIds
@@ -1643,7 +1642,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         CLILogger.log("Constrained generation with JSON schema", component: "Main")
 
-        let stopSequences = try validateAndEncodeStopTokens(
+        let stopSequences = try validatedStopSequences(
             stopTokens: stopTokens,
             tokenizer: tokenizer,
             additionalEosTokenIds: additionalEosTokenIds
@@ -1758,53 +1757,22 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         return config
     }
 
-    /// Validate and encode stop tokens to token sequences
+    /// The `--stop-tokens` strings, matched as text, and the tokenizer's EOS tokens, matched by ID.
     /// - Parameters:
-    ///   - stopTokens: Array of stop token strings from CLI
-    ///   - tokenizer: Tokenizer to use for encoding
+    ///   - stopTokens: Array of stop strings from CLI
+    ///   - tokenizer: Tokenizer whose EOS token also ends generation
     ///   - additionalEosTokenIds: Additional EOS token IDs from tokenizer config
-    /// - Returns: StopSequences containing all valid sequences plus tokenizer EOS tokens
-    func validateAndEncodeStopTokens(
+    func validatedStopSequences(
         stopTokens: [String],
         tokenizer: any Tokenizer,
         additionalEosTokenIds: Set<Int32> = []
     ) throws -> StopSequences {
-        var sequences: [[Int32]] = []
-
-        for stopString in stopTokens {
-            // Encode without adding BOS/EOS so special token strings like
-            // "<end_of_turn>" resolve to their single token ID, not [BOS, id].
-            let tokens = tokenizer.encode(text: stopString, addSpecialTokens: false).map { Int32($0) }
-
-            // Fatal error for empty encodings - user explicitly requested this stop token
-            guard !tokens.isEmpty else {
-                print("Error: Stop token '\(stopString)' encodes to 0 tokens")
-                print("Please check your stop token and ensure it contains valid characters")
-                throw ExitCode.failure
-            }
-
-            sequences.append(tokens)
-
-            // Log based on sequence length
-            if tokens.count == 1 {
-                CLILogger.log(
-                    "Added stop token: '\(stopString)' → token ID \(tokens[0])",
-                    component: "Main"
-                )
-            } else {
-                CLILogger.log(
-                    "Added stop sequence: '\(stopString)' → \(tokens.count) tokens \(tokens)",
-                    component: "Main"
-                )
-            }
+        // Fatal error for an empty string - user explicitly requested this stop
+        guard !stopTokens.contains("") else {
+            print("Error: --stop-tokens cannot be empty")
+            throw ExitCode.failure
         }
-
-        // Use new initializer that automatically includes EOS tokens from tokenizer
-        return StopSequences(
-            for: tokenizer,
-            additionalSequences: sequences,
-            additionalEosTokenIds: additionalEosTokenIds
-        )
+        return StopSequences(for: tokenizer, texts: stopTokens, additionalEosTokenIds: additionalEosTokenIds)
     }
 
     // MARK: - VLM Inference
@@ -1978,18 +1946,11 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "VLM prompt: \(vlmTokens.count) tokens (\(embeddedInput.tokenCount) visual placeholders)",
             component: "VLM")
 
-        var eosTokenIds = Set<Int32>()
-        if let eos = tokenizer.eosTokenId { eosTokenIds.insert(Int32(eos)) }
-        eosTokenIds.formUnion(additionalEosTokenIds)
-
-        let stopSequences = try validateAndEncodeStopTokens(
+        let stopSequences = try validatedStopSequences(
             stopTokens: stopTokens,
             tokenizer: tokenizer,
             additionalEosTokenIds: additionalEosTokenIds
         )
-        for seq in stopSequences.sequences where seq.count == 1 {
-            eosTokenIds.insert(seq[0])
-        }
 
         let inferenceID = InstrumentsProfiler.beginInference(
             promptTokens: vlmTokens.count, maxTokens: maxTokens)
@@ -2013,7 +1974,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         var generatedTokens: [Int] = []
         var allTokenLogits: [TokenLogits] = []
-        var textDecoder = StreamingTextDecoder(tokenizer: tokenizer)
+        var textDecoder = StopSequenceDecoder(tokenizer: tokenizer, stops: stopSequences)
         for try await output in tokenStream {
             if promptSpan != nil {
                 promptSpan?.end()
@@ -2022,7 +1983,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             }
 
             let token = output.tokenId
-            if eosTokenIds.contains(token) { break }
+            if textDecoder.append(output) != nil { break }
             generatedTokens.append(Int(token))
 
             if needsLogits, let logits = output.logits {
@@ -2042,12 +2003,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 }
             }
 
-            if let delta = textDecoder.append(token) {
-                print(delta, terminator: "")
+            while let result = textDecoder.nextResult() {
+                print(result.text, terminator: "")
                 fflush(stdout)
             }
         }
-        print(textDecoder.flush(), terminator: "")
+        while let result = textDecoder.flush() { print(result.text, terminator: "") }
         promptSpan?.end()
         extendSpan?.end()
         print()
