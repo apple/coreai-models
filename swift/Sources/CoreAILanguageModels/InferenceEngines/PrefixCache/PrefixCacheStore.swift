@@ -21,7 +21,7 @@ import Synchronization
 /// geometry      the layout the files were written for; a directory written for another is emptied
 /// index.jsonl   one record per line, appended to, and compacted when the store opens and as it grows
 /// <key>.kv.safetensors          a chunk's attention KV: keys and values for its positions
-/// <key>.recurrent.safetensors   a hybrid model's recurrent state at the chunk's end, one tensor per buffer
+/// <key>.recurrent.safetensors   additional state at the chunk's end, one tensor per buffer
 /// lock          held while a store has the directory open
 /// ```
 ///
@@ -244,7 +244,7 @@ package final class PrefixCacheStore: Sendable {
         }
     }
 
-    /// Writes the recurrent state at the end of `key`'s chunk, in the background, unless the node is
+    /// Writes additional state at the end of `key`'s chunk, in the background, unless the node is
     /// gone or already has one, or the budget can't make room beside its chain.
     package func write(snapshot: [Data], for key: Key) {
         queue.async { [self] in

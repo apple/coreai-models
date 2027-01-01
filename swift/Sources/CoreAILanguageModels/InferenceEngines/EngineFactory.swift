@@ -538,14 +538,14 @@ public struct EngineOptions: Sendable {
     /// restores that prefix rather than computing it again; zero turns this off.
     ///
     /// The engine keeps the KV of every full chunk of tokens it has processed, keyed by the exact
-    /// tokens before it, and on a model with recurrent state a snapshot of that state at chunk
+    /// tokens before it, and for recurrent or sliding state a snapshot of that state at chunk
     /// boundaries, dropping the least recently used when the budget is spent. A second conversation
     /// sharing a system prompt, or a turn that edits an earlier one, then starts from the deepest chunk
     /// it shares. Off by default; ``suggestedPrefixCacheBytes`` suits a server.
     ///
-    /// Only the pipelined engine keeps one, and only for a model whose state it can copy (not one with
-    /// a sliding-window ring); every other engine ignores this. ``InferenceEngine/prefixCacheEnabled``
-    /// says whether an engine took it. On a model with recurrent state, prefill also holds the snapshots
+    /// Only the pipelined engine keeps one, and only for a model whose state it can copy;
+    /// every other engine ignores this. ``InferenceEngine/prefixCacheEnabled``
+    /// says whether an engine took it. On a model with snapshotted state, prefill also holds the snapshots
     /// it has taken until the reply is out, up to half this again.
     public var prefixCacheBytes: Int
 

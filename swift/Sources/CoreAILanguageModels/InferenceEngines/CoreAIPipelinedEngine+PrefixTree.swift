@@ -9,7 +9,7 @@ import Foundation
 import Metal
 
 // The pipelined engine's prefix cache: publishing what it computed into a ``PrefixTree``, restoring a
-// shared prefix from it, and the recurrent-state snapshots a hybrid model needs to resume.
+// shared prefix from it, and the state snapshots a hybrid or sliding-window model needs to resume.
 
 extension CoreAIPipelinedEngine {
     /// Tokens per prefix-cache chunk: the granularity a later prompt can resume at.
@@ -35,7 +35,7 @@ extension CoreAIPipelinedEngine {
         return freed
     }
 
-    /// Publishes the current history's full chunks not yet in the tree, and the recurrent snapshot
+    /// Publishes the current history's full chunks not yet in the tree, and any state snapshot
     /// its last prompt saved. Call holding the engine, before anything discards the history.
     func publishHistory() async {
         guard prefixTree != nil else { return }
@@ -94,7 +94,7 @@ extension CoreAIPipelinedEngine {
         let fromDisk = loadFromDisk(input, limit: input.count - 1, atLeast: kept + chunk)
         guard
             let match = prefixTree?.match(
-                input, limit: input.count - 1, needsSnapshot: engine.hasNonTruncatableStates)
+                input, limit: input.count - 1, needsSnapshot: engine.prefixCacheNeedsSnapshot)
         else { return nil }
         guard match.reusedTokens >= kept + chunk else {
             prefixTree?.record(match, restored: false)
@@ -129,7 +129,7 @@ extension CoreAIPipelinedEngine {
     private func loadFromDisk(_ input: [TokenId], limit: Int, atLeast minimum: Int) -> Int {
         guard let store = prefixStore, prefixTree != nil else { return 0 }
         let chunk = Self.prefixChunkTokens
-        let needsSnapshot = engine.hasNonTruncatableStates
+        let needsSnapshot = engine.prefixCacheNeedsSnapshot
         // Name the chain first, reading nothing: where it stops, and the deepest a match could use.
         var keys: [PrefixTree.Key] = []
         var usable = 0
@@ -148,7 +148,7 @@ extension CoreAIPipelinedEngine {
 
         var loaded = 0
         for (offset, key) in keys.prefix(usable).enumerated() {
-            // A hybrid only needs the snapshot the match will stop at.
+            // A model with snapshotted state only needs the snapshot the match will stop at.
             let wantsSnapshot = needsSnapshot && offset == usable - 1 && prefixTree?.hasSnapshot(at: key) != true
             let inMemory = prefixTree?.contains(key) ?? false
             guard !inMemory || wantsSnapshot else { continue }
@@ -178,16 +178,16 @@ extension CoreAIPipelinedEngine {
         return loaded
     }
 
-    /// Where prefill should snapshot a hybrid's recurrent state for `input`, of which the engine holds
+    /// Where prefill should snapshot additional state for `input`, of which the engine holds
     /// the first `processedTokenCount`: the ``PrefixSnapshotPlan`` boundaries it reaches, but not one
     /// whose node already has a snapshot.
     func planSnapshots(for input: [TokenId]) {
         engine.snapshotPositions = []
-        guard let tree = prefixTree, engine.hasNonTruncatableStates else { return }
+        guard let tree = prefixTree, engine.prefixCacheNeedsSnapshot else { return }
         let chunk = Self.prefixChunkTokens
         let start = engine.processedTokenCount
         let boundaries = PrefixSnapshotPlan.boundaries(start: start, promptTokens: input.count - start)
-        // Each costs a copy of the recurrent state. The boundaries lie past what is published, so
+        // Each costs a copy of the additional state. The boundaries lie past what is published, so
         // their keys chain on from its last.
         var key = publishedKeys.last ?? PrefixTree.rootKey
         var depth = publishedKeys.count
@@ -212,14 +212,15 @@ extension CoreAIPipelinedEngine {
 }
 
 extension EngineImpl {
+    var prefixCacheNeedsSnapshot: Bool {
+        hasNonTruncatableStates || hasSlidingStates
+    }
+
     /// Why this engine's state can't go into the prefix cache, or nil when it can.
     var prefixCacheUnsupportedReason: String? {
-        // A ring holds positions modulo its size, so its contents are no chunk of the sequence.
-        if slidingRingCapacity != nil { return "its sliding-window cache is a ring" }
-        // A KV pair beyond the first sits in `additionalStates` and would not be restored with it.
+        // A KV pair beyond the first sits in `additionalStates` and would not be restored from chunks.
         if hasExtraGrowingStates { return "it has a second growing KV cache" }
-        // Only `.fixed` states are snapshotted; a sliding one would be left as zeros by a restore.
-        if hasSlidingStates { return "it keeps a sliding-window state outside its KV cache" }
+        // Sliding state is restored from a snapshot at the same prefix boundary.
         // A fixed query length cannot take the split a snapshot needs.
         if case .fixed(let length) = inputLayout.queryPolicy, length > 1 {
             return "its graph takes a fixed query length of \(length)"
@@ -240,7 +241,7 @@ extension EngineImpl {
     }
 
     /// What the prefix cache's files depend on, besides the model: the chunk length, the KV's layout
-    /// without its capacity, and the recurrent states' sizes.
+    /// without its capacity, and the additional states' sizes.
     func prefixCacheGeometry(chunkTokens: Int) -> String {
         func describe(_ binding: TensorBinding) -> String {
             var shape = binding.shape.map(String.init)
@@ -263,7 +264,7 @@ extension EngineImpl {
         ]
     }
 
-    /// Whether `snapshot` is one of these recurrent states.
+    /// Whether `snapshot` fits these additional states.
     func fitsSnapshot(_ snapshot: [Data]) -> Bool {
         additionalStates?.snapshotLayout.map(\.bytes) == snapshot.map(\.count)
     }
@@ -274,18 +275,18 @@ extension EngineImpl {
             + KVChunk.Layout(kvCache.valueBinding).chunkBytes(count: count)
     }
 
-    /// `plan`, prefill steps of up to `stepTokens` from ``processedTokenCount``. A recurrent model takes
+    /// `plan`, prefill steps of up to `stepTokens` from ``processedTokenCount``. A model needing snapshots takes
     /// ``PrefixSnapshotPlan/steps(from:to:stepTokens:ringCapacity:)`` over the same span instead: steps
     /// between the same absolute positions wherever it starts, so its output does not depend on what the
     /// prefix cache restored, and every snapshot position is one of them. Other models run `plan`.
     func splittingAtStops(_ plan: [Int], stepTokens: Int) -> [Int] {
-        guard hasNonTruncatableStates else { return plan }
+        guard prefixCacheNeedsSnapshot else { return plan }
         let start = processedTokenCount
         return PrefixSnapshotPlan.steps(
             from: start, to: start + plan.reduce(0, +), stepTokens: stepTokens, ringCapacity: slidingRingCapacity)
     }
 
-    /// Saves the recurrent state when prefill has just reached the next of ``snapshotPositions``.
+    /// Saves the additional state when prefill has just reached the next of ``snapshotPositions``.
     ///
     /// A copy on the GPU, so nothing is read back here. It waits for the stream first: nothing promises
     /// that the step which got here has reached the queue when its encode returns, and a copy queued
@@ -316,7 +317,7 @@ extension EngineImpl {
     }
 
     /// Installs a cached prefix after ``reset()``: its chunks become the KV cache's first positions,
-    /// its snapshot the recurrent state, and its tokens the token buffer's, so prefill resumes after it.
+    /// its snapshot the additional state, and its tokens the token buffer's, so prefill resumes after it.
     /// Caller must ensure no in-flight GPU work references any of them.
     mutating func restorePrefix(_ match: PrefixTree.Match, tokens: [Int32], chunkTokens: Int) throws {
         let count = tokens.count
@@ -346,7 +347,7 @@ extension EngineImpl {
     }
 }
 
-/// A copy of the recurrent states that prefill queued on the GPU at `position`, for the prefix cache.
+/// A copy of the additional states that prefill queued on the GPU at `position`, for the prefix cache.
 struct PendingSnapshot {
     let position: Int
     let copies: [MTLBuffer]
