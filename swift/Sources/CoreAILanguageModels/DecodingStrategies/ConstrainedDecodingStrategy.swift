@@ -52,12 +52,19 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
         options: InferenceOptions,
         decoderOptions: DecoderOptions
     ) async throws -> ConstrainedDecodedSequence {
-        // The grammar takes the stop strings it can: one matched as text could end the reply inside a value.
-        let stopSequences = decoderOptions.stopSequences.constrained
+        // Only the stops the grammar takes: it allows them once the JSON is complete, where a longer one
+        // matched in the reply could end it inside a value.
+        let stopSequences = StopSequences(
+            sequences: (decoderOptions.stopSequences.singleTokenStopIds ?? []).map { [$0] })
         CLILogger.log(
             "Starting constrained decoding strategy with schema",
             component: "ConstrainedDecodingStrategy"
         )
+        if decoderOptions.stopSequences.hasMultiTokenStops {
+            CLILogger.log(
+                "Warning: Multi-token stop sequences not supported by xgrammar, using single-token stops only",
+                component: "ConstrainedDecodingStrategy")
+        }
 
         // Eager setup
         let session = try Self.createSession(

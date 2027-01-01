@@ -117,6 +117,19 @@ struct VanillaDecodingStopTests {
         #expect(stream.stopReason == .maxTokens)
     }
 
+    @Test("A stop string that held tokens complete at the token limit is the reply's stop")
+    func stopStringInHeldTokensAtTheLimit() async throws {
+        // "h", then "i" held for the sequence "i!" until the limit. As text it completes the stop "i".
+        let stream = try await VanillaDecodingStrategy().decode(
+            from: .tokens([1]), tokenizer: MockTokenizer(), inferenceEngine: MockEngine(tokens: [104, 105]),
+            samplingConfiguration: .greedy, options: InferenceOptions(maxTokens: 2),
+            decoderOptions: DecoderOptions(stopSequences: StopSequences(sequences: [[105, 33]], texts: ["i"])))
+        let (text, _) = try await read(stream)
+        #expect(text == "h")
+        #expect(stream.stopReason == .stopSequence("i"))
+        #expect(stream.tokensGenerated == 2)
+    }
+
     @Test("A cancelled read reports cancelled, not an error")
     func cancellation() async throws {
         let stopReason = try await Task {

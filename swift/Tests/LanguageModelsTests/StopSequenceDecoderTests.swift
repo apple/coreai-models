@@ -52,6 +52,7 @@ struct StopSequenceDecoderTests {
             if reply.stop != nil { break }
         }
         while let result = decoder.flush() { reply.results.append(result) }
+        reply.stop = reply.stop ?? decoder.stopAtFlush
         reply.ids = store.ids(from: 0)
         return reply
     }
@@ -147,6 +148,13 @@ struct StopSequenceDecoderTests {
         #expect(whole.text == "zab")
         #expect(whole.stop == nil)
         #expect(whole.ids == vocabulary.ids("zab"))
+
+        let ended = decode(
+            vocabulary.ids("zab"), tokenizer: vocabulary.tokenizer,
+            stops: StopSequences(sequences: [vocabulary.ids("abc")], texts: ["ab"]))
+        #expect(ended.text == "z")
+        #expect(ended.stop == "ab")
+        #expect(ended.ids == vocabulary.ids("zab"))
     }
 
     @Test("A stop with no text of its own still matches by ID")

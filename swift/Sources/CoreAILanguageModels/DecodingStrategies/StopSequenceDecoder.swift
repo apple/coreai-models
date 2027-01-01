@@ -13,7 +13,7 @@ import Tokenizers
 /// sequence decoded on its own is not always the text it has inside a reply.
 ///
 /// After each `append(_:)`, call `nextResult()` until it returns nil. At the end of the reply, do the
-/// same with `flush()`.
+/// same with `flush()`, then read `stopAtFlush`.
 package struct StopSequenceDecoder: Sendable {
     private let tokenizer: any Tokenizer
     private let idStops: StopSequences
@@ -33,6 +33,9 @@ package struct StopSequenceDecoder: Sendable {
     private var held: [UInt8] = []
     /// The tokens of the stop that ended the reply. They add no text, only their IDs.
     private var stopTokens: [Int32] = []
+    /// The stop string `flush()` found in the tokens held for a sequence, which are text once the
+    /// reply has ended.
+    private(set) var stopAtFlush: String?
     private var matchedText = false
 
     package init(tokenizer: any Tokenizer, stops: StopSequences) {
@@ -125,7 +128,7 @@ package struct StopSequenceDecoder: Sendable {
 
     /// The rest of the reply once no more tokens follow: an unfinished stop is ordinary text.
     package mutating func flush() -> GenerationResult? {
-        _ = decode(first: pending.count)
+        if let stop = decode(first: pending.count) { stopAtFlush = stop }
         safeCount = queue.count
         held = []
         if let result = nextResult() { return result }

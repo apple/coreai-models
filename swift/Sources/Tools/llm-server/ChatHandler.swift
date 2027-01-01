@@ -132,6 +132,7 @@ func handleChatCompletion(_ chatRequest: ChatCompletionRequest, state: ServerSta
     do {
         try checkMessageRoles(chatRequest)
         try checkContentParts(chatRequest)
+        try checkStopStrings(chatRequest)
         outputSchema = replySchema(chatRequest, toolCallMode: try chatRequest.toolCallMode())
     } catch let error as ServerError {
         return try badRequestResponse(error.localizedDescription)
@@ -568,6 +569,7 @@ func prepareStreaming(
     }
     try checkMessageRoles(chatRequest)
     try checkContentParts(chatRequest)
+    try checkStopStrings(chatRequest)
     let toolCallMode = try chatRequest.toolCallMode()
     let outputSchema = replySchema(chatRequest, toolCallMode: toolCallMode)
     let requestID = RequestID.next()
@@ -953,6 +955,27 @@ func checkMessageRoles(_ chatRequest: ChatCompletionRequest) throws {
         throw ServerError.badRequest(
             "unsupported message role '\(message.role)'; expected one of: "
                 + ChatMessage.roles.sorted().joined(separator: ", "))
+    }
+}
+
+/// OpenAI's limit on a request's `stop` strings.
+private let maxStopStrings = 4
+
+/// Every token is matched against the text held back for a stop string, which can be as long as the
+/// string.
+private let maxStopStringBytes = 256
+
+/// Throws `ServerError.badRequest` for more than `maxStopStrings` stop strings, or one longer than
+/// `maxStopStringBytes` of UTF-8. The HTTP route checks before the request takes a slot;
+/// `prepareStreaming` checks again for `--replay` and other callers.
+func checkStopStrings(_ chatRequest: ChatCompletionRequest) throws {
+    let stop = chatRequest.stop ?? []
+    guard stop.count <= maxStopStrings else {
+        throw ServerError.badRequest("too many stop strings (\(stop.count)); maximum \(maxStopStrings)")
+    }
+    if let length = stop.map(\.utf8.count).max(), length > maxStopStringBytes {
+        throw ServerError.badRequest(
+            "stop string too long (\(length) bytes of UTF-8); maximum \(maxStopStringBytes)")
     }
 }
 

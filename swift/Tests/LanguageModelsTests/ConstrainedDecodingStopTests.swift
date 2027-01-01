@@ -83,9 +83,19 @@ struct ConstrainedDecodingStopTests {
         #expect(stream.generatedTokenIds == [49, 33])
     }
 
+    @Test("A token sequence longer than one token does not end the reply: the grammar cannot take it")
+    func multiTokenSequenceInsideTheJSON() async throws {
+        let constrained = try await decode(
+            MockEngine(tokens: [49, 50, 51, 52], vocabSize: 256), maxTokens: 4,
+            stops: StopSequences(sequences: [[50, 51]]))
+        #expect(try await text(constrained) == "1234")
+        #expect(constrained.stopReason == .maxTokens)
+    }
+
     @Test("A reader that stops early still gets the IDs of the tokens held for a stop sequence")
     func earlyExitKeepsHeldIds() async throws {
-        // "1", "2", "2": the last "2" can begin the stop "23", so it is held when the reader leaves.
+        // "1", "2", "2": the last "2" can begin the stop "23", so the pipelined strategy holds it when
+        // the reader leaves. The constrained one takes no such sequence and holds nothing.
         let scripted: [Int32] = [49, 50, 50, 52, 53]
         let tokenizer = MockTokenizer()
         let options = InferenceOptions(maxTokens: 10)
@@ -99,7 +109,7 @@ struct ConstrainedDecodingStopTests {
             results += 1
             if results == 2 { break }
         }
-        #expect(constrained.generatedTokenIds == [49, 50, 50])
+        #expect(constrained.generatedTokenIds == [49, 50])
         #expect(constrained.generatedTokenIds?.count == constrained.tokensGenerated)
 
         let pipelined = try await PipelinedConstrainedDecodingStrategy(
@@ -120,7 +130,7 @@ struct ConstrainedDecodingStopTests {
 
     @Test("A reply that has ended is handed over whole: cancelling before its last read does not fail it")
     func cancelledAfterTheEnd() async throws {
-        // "1", then "2" held for the stop "23" until the limit ends the reply.
+        // "1", then "2", which the pipelined strategy holds for the stop "23" until the limit ends the reply.
         let tokenizer = MockTokenizer()
         let stops = StopSequences(sequences: [[50, 51]])
         let decoderOptions = DecoderOptions(stopSequences: stops)

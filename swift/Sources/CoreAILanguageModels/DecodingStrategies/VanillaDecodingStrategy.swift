@@ -319,7 +319,8 @@ extension VanillaDecodingStrategy.VanillaDecodedSequence {
         private func flushTrailingText() async -> GenerationResult? {
             if let result = textDecoder.flush() { return result }
             flushed = true
-            if let endReason { outcome.setIfUnset(endReason) }
+            let stop = textDecoder.stopAtFlush.map { StopReason.stopSequence($0) }
+            if let reason = stop ?? endReason { outcome.setIfUnset(reason) }
             await PerformanceMetrics.shared.recordGeneratedTokens(generatedTokenCount)
             return nil
         }

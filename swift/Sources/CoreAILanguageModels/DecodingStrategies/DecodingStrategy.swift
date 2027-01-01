@@ -111,6 +111,11 @@ public struct StopSequences: Sendable {
         return StopSequences(sequences: sequences)
     }
 
+    /// Whether a stop is longer than one token, a stop string included.
+    package var hasMultiTokenStops: Bool {
+        sequences.contains { $0.count > 1 } || texts.count > textTokenIds.count
+    }
+
     /// The stops that are one token each, a stop string of one token included, as a JSON-schema
     /// grammar takes them: it allows them only once the JSON is complete. Nil when there are none.
     /// A grammar cannot take longer sequences.
