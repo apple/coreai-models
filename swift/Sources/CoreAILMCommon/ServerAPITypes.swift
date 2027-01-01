@@ -39,7 +39,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
     /// default, and then the response has neither and generation records nothing.
     public let returnTokenIds: Bool?
     /// `stream_options.include_usage`: end the stream with a chunk that has no choices and the request's
-    /// usage. Nil when the request has no `stream_options`, which is only allowed with `stream: true`.
+    /// usage. Nil when the request has no `stream_options` or sends it as `null`; an object is only
+    /// allowed with `stream: true`.
     public let includeUsage: Bool?
 
     enum CodingKeys: String, CodingKey {
@@ -84,7 +85,8 @@ public struct ChatCompletionRequest: Decodable, Sendable {
         raw = try container.decodeIfPresent(Bool.self, forKey: .raw)
         reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort)
         returnTokenIds = try container.decodeIfPresent(Bool.self, forKey: .returnTokenIds)
-        if container.contains(.streamOptions) {
+        // OpenAI's schema allows `stream_options: null`, which means the same as leaving it out.
+        if container.contains(.streamOptions), try !container.decodeNil(forKey: .streamOptions) {
             let options = try container.nestedContainer(keyedBy: StreamOptionsKeys.self, forKey: .streamOptions)
             includeUsage = try options.decodeIfPresent(Bool.self, forKey: .includeUsage) ?? false
         } else {
@@ -240,12 +242,15 @@ public struct ChatMessage: Decodable, Sendable {
 
     public let role: String
     public let content: MessageContent
+    /// Read only on assistant messages. Other roles ignore the field, whatever its type.
+    package let reasoningContent: String?
     public let toolCalls: [ToolCall]?
     public let toolCallId: String?
     public let name: String?
 
     enum CodingKeys: String, CodingKey {
         case role, content, name
+        case reasoningContent = "reasoning_content"
         case toolCalls = "tool_calls"
         case toolCallId = "tool_call_id"
     }
@@ -260,16 +265,25 @@ public struct ChatMessage: Decodable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         role = try container.decode(String.self, forKey: .role)
+        reasoningContent =
+            role.lowercased() == "assistant"
+            ? try container.decodeIfPresent(String.self, forKey: .reasoningContent) : nil
         toolCalls = try container.decodeIfPresent([ToolCall].self, forKey: .toolCalls)
         toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
         name = try container.decodeIfPresent(String.self, forKey: .name)
 
-        if let text = try? container.decode(String.self, forKey: .content) {
-            content = .text(text)
-        } else if let parts = try? container.decode([ContentPart].self, forKey: .content) {
-            content = .parts(parts)
-        } else {
+        // Missing or null content (an assistant turn with only tool calls) is empty text. Anything else
+        // must decode, so one malformed part refuses the request instead of emptying the whole message.
+        if try !container.contains(.content) || container.decodeNil(forKey: .content) {
             content = .text("")
+        } else if let text = try? container.decode(String.self, forKey: .content) {
+            content = .text(text)
+        } else if (try? container.nestedUnkeyedContainer(forKey: .content)) != nil {
+            content = .parts(try container.decode([ContentPart].self, forKey: .content))
+        } else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .content, in: container,
+                debugDescription: "content must be a string, an array of content parts, or null")
         }
     }
 }

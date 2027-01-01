@@ -133,6 +133,24 @@ struct ConstrainedGenerationSessionTests {
         #expect(result == .terminated)
     }
 
+    @Test("A step that allows every token does not end the session, and later steps are still masked")
+    func unconstrainedStepIsNotTermination() throws {
+        // Inside the string, both the quote and the letter may follow, and there are no other tokens.
+        var session = try createTestSession(
+            schema: #"{"type": "string", "maxLength": 1}"#, vocabulary: ["\"", "a"])
+        session.acceptToken(0)
+        var logits: [Float] = [1, 2]
+        let masked = session.applyMask(to: &logits)
+        #expect(masked)
+        #expect(logits == [1, 2])
+        let isTerminated = session.isTerminated
+        #expect(!isTerminated)
+
+        session.acceptToken(1)
+        session.applyMask(to: &logits)
+        #expect(logits == [1, -.infinity], "The string is full, so only the quote may follow")
+    }
+
     // MARK: - Token Acceptance Tests
 
     @Test func acceptToken() throws {
@@ -191,6 +209,21 @@ struct ConstrainedGenerationSessionTests {
 
         let afterRollback = allowedTokenIDs(session: &session)
         #expect(afterRollback == initialAllowed)
+    }
+
+    @Test("Rolling back from the end of the JSON opens the session again")
+    func rollbackAfterTermination() throws {
+        var session = try createTestSession()
+        driveToCompletion(session: &session)
+        session.rollback(0)
+        let isTerminatedBefore = session.isTerminated
+        #expect(isTerminatedBefore)
+
+        let success = session.rollback(1)
+        #expect(success)
+        let isTerminatedAfter = session.isTerminated
+        #expect(!isTerminatedAfter)
+        #expect(allowedTokenIDs(session: &session).contains(TestConstants.closeBraceToken))
     }
 
     // MARK: - Jump Forward Tests

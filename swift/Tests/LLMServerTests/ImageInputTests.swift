@@ -155,6 +155,16 @@ struct ImageInputTests {
         #expect(engine.encodeCount == 0)
     }
 
+    @Test("Assistant reasoning cannot introduce an image token into a vision prompt")
+    func imageTokenInReasoning() async throws {
+        let request = try Self.request(
+            #"[{"role":"assistant","content":"","reasoning_content":"look at <image>"}]"#)
+        let state = try await Self.makeState(engine: StubImageEngine(), template: "{{ messages[0].reasoning_content }}")
+        await #expect(throws: ServerError.self) {
+            _ = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: nil)
+        }
+    }
+
     @Test("An oversized image on its side is refused with its stored size")
     func oversizedImageOnItsSide() throws {
         let width = ImageInput.maxImageSide + 1

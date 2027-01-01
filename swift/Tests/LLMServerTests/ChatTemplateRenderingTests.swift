@@ -80,6 +80,44 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
+    @Test("Assistant reasoning reaches the template separately from content and tool calls")
+    func assistantReasoningHistory() async throws {
+        let request = #"""
+            {"messages": [
+              {"role": "user", "content": "Hi", "reasoning_content": "ignored"},
+              {"role": "Assistant", "content": "Hello", "reasoning_content": "greet"},
+              {"role": "user", "content": "Run it"},
+              {"role": "assistant", "content": null, "reasoning_content": "check first",
+               "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+              {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+              {"role": "assistant", "content": "Done", "reasoning_content": null}]}
+            """#
+        let template = """
+            {%- for m in messages -%}
+            [{{ m.role }}]
+            {%- if m.reasoning_content is defined %}<think>{{ m.reasoning_content }}</think>{% endif -%}
+            {{ m.content }}
+            {%- if m.tool_calls %}<call>{{ m.tool_calls[0].function.name }}</call>{% endif -%}
+            {%- endfor -%}
+            """
+        #expect(
+            try await render(request, template: template)
+                == "[user]Hi[assistant]<think>greet</think>Hello[user]Run it"
+                + "[assistant]<think>check first</think><call>run</call>[tool]ok[assistant]Done")
+        // A template that ignores reasoning must still see only the answer in content.
+        #expect(
+            try await render(request, template: "{% for m in messages %}{{ m.content }}{% endfor %}")
+                == "HiHelloRun itokDone")
+    }
+
+    @Test("Assistant reasoning_content must be a string or null")
+    func malformedAssistantReasoning() {
+        let request = #"{"messages":[{"role":"assistant","content":"Hi","reasoning_content":[]}]}"#
+        #expect(throws: DecodingError.self) {
+            try ChatCompletionRequest(json: Data(request.utf8))
+        }
+    }
+
     @Test(
         "reasoning_effort none reaches the template only as enable_thinking, with the messages as sent",
         arguments: [

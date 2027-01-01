@@ -6,6 +6,9 @@
 """Tests for macOS Gemma 3n model parity with HuggingFace."""
 
 import copy
+import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -115,6 +118,59 @@ class TestGemma3nForCausalLM:
             )
 
         torch.testing.assert_close(our_out, hf_out.logits, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.parametrize(
+        "edits",
+        [
+            # transformers 5 writes `rope_parameters` and leaves out `rope_scaling`.
+            pytest.param({}, id="transformers-5"),
+            pytest.param(
+                {
+                    "rope_parameters": None,
+                    "rope_scaling": None,
+                    "rope_theta": 5e5,
+                    "rope_local_base_freq": 5e3,
+                },
+                id="transformers-4",
+            ),
+            # One size for all layers, which Hugging Face expands to a list.
+            pytest.param({"rope_scaling": None, "intermediate_size": 128}, id="one-mlp-size"),
+        ],
+    )
+    def test_load_parity_config_layouts(self, tmp_path: Path, edits: dict[str, Any]) -> None:
+        """The loader reads the raw ``config.json``, so it must accept every published layout."""
+        config = _make_gemma3n_config(num_hidden_layers=5, rope_theta=5e5, rope_local_base_freq=5e3)
+        torch.manual_seed(42)
+        hf_model = HFGemma3nForCausalLM(config).to(torch.float32).eval()
+        hf_model.save_pretrained(tmp_path)
+        config_file = tmp_path / "config.json"
+        config_file.write_text(json.dumps(json.loads(config_file.read_text()) | edits))
+
+        our_model = Gemma3nForCausalLM.from_hf_memory_efficient(
+            str(tmp_path), target_dtype=torch.float32, hf_state_dict_prefix="model."
+        ).eval()
+
+        seq_len = 12  # longer than the sliding window
+        input_ids = torch.randint(0, 200, (1, seq_len))
+        position_ids = torch.arange(seq_len, dtype=torch.int32).unsqueeze(0)
+        k_cache, v_cache = KVCache.create_cache_tensors(config, dtype=torch.float32)
+
+        with torch.no_grad():
+            our_out = our_model(input_ids, position_ids, k_cache, v_cache)
+            hf_out = hf_model(
+                input_ids=input_ids, position_ids=position_ids.long(), use_cache=False
+            )
+
+        torch.testing.assert_close(our_out, hf_out.logits, atol=1e-4, rtol=1e-4)
+
+    def test_reauthored_config_keeps_rope_theta(self) -> None:
+        """On a real config ``rope_scaling`` is an alias of ``rope_parameters``: do not clear it."""
+        config = _make_gemma3n_config(num_hidden_layers=5, rope_theta=5e5, rope_local_base_freq=5e3)
+
+        rope = Gemma3nForCausalLM._get_reauthored_config(config).rope_parameters
+
+        assert rope["full_attention"]["rope_theta"] == 5e5
+        assert rope["sliding_attention"]["rope_theta"] == 5e3
 
     def test_forward_parity_with_chunked_per_layer_table(self, monkeypatch):
         """A lowered limit splits the [200, 80] per-layer table; the HF checkpoint still loads."""

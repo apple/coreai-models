@@ -588,8 +588,11 @@ class Gemma3nForCausalLM(BaseForCausalLM):
             text_config.max_position_embeddings = max_context_length
         if num_layers is not None:
             text_config.num_hidden_layers = num_layers
-        if text_config.rope_scaling is not None:
-            text_config.rope_scaling = None
+        # config.json may give one size for all layers, which Hugging Face expands to a list.
+        if isinstance(text_config.intermediate_size, int):
+            text_config.intermediate_size = [
+                text_config.intermediate_size
+            ] * text_config.num_hidden_layers
         return text_config
 
     @override

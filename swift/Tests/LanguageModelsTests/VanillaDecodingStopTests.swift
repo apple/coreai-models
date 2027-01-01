@@ -131,6 +131,16 @@ struct VanillaDecodingStopTests {
         #expect(text == "h")
         #expect(stream.stopReason == .stopSequence(""))
     }
+
+    @Test("Held partial UTF-8 bytes before a stop token are flushed rather than dropped")
+    func stopSequenceFlushesHeldPartialBytes() async throws {
+        // 0xF0 0x9F is an incomplete UTF-8 sequence held back by the decoder; "!" (33) stops generation.
+        let stream = try await decode(MockEngine(tokens: [104, 0xF0, 0x9F, 33]), maxTokens: 10, stops: [[33]])
+        let (text, _) = try await read(stream)
+        #expect(text == MockTokenizer().decode(tokens: [104, 0xF0, 0x9F]))
+        #expect(stream.stopReason == .stopSequence("!"))
+        #expect(stream.tokensGenerated == 4)
+    }
 }
 
 #endif
