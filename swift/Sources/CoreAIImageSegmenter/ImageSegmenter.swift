@@ -11,13 +11,20 @@ import Foundation
 public struct ImageSegmenter {
     private let engine: CoreAISegmentationEngine
     private let tokenizer: CLIPTokenizer?
+    /// Decoding parameters applied when no per-call override is given.
+    public let parameters: SegmentationParameters
 
     /// Designated init: takes a pre-initialized engine and a tokenizer.
     ///
     /// `tokenizer` is required when `engine.supportsTextQuery` is `true` (throws otherwise),
     /// and ignored when the engine is point-only.
-    public init(engine: CoreAISegmentationEngine, tokenizer: CLIPTokenizer? = nil) throws {
+    public init(
+        engine: CoreAISegmentationEngine,
+        tokenizer: CLIPTokenizer? = nil,
+        parameters: SegmentationParameters = .default
+    ) throws {
         self.engine = engine
+        self.parameters = parameters
         if engine.supportsTextQuery {
             guard let tokenizer else {
                 throw SegmentationRuntimeError.modelLoadFailed(
@@ -36,7 +43,8 @@ public struct ImageSegmenter {
     /// `tokenizerFolder` may be `nil` when the engine is point-only.
     public init(
         engine: CoreAISegmentationEngine,
-        tokenizerFolder: URL?
+        tokenizerFolder: URL?,
+        parameters: SegmentationParameters = .default
     ) throws {
         let tokenizer: CLIPTokenizer?
         if engine.supportsTextQuery, let folder = tokenizerFolder {
@@ -44,7 +52,7 @@ public struct ImageSegmenter {
         } else {
             tokenizer = nil
         }
-        try self.init(engine: engine, tokenizer: tokenizer)
+        try self.init(engine: engine, tokenizer: tokenizer, parameters: parameters)
     }
 
     /// Warm up the engine with a dummy forward pass to trigger kernel compilation.
@@ -69,8 +77,9 @@ public struct ImageSegmenter {
     public func segment(
         image: CGImage,
         textQuery: TextQuery,
-        parameters: SegmentationParameters = .default
+        parameters: SegmentationParameters? = nil
     ) async throws -> SegmentationResponse {
+        let parameters = parameters ?? self.parameters
         guard let tokenizer else {
             throw SegmentationRuntimeError.unsupportedEngine(
                 "The loaded model does not support text queries. Use segment(image:pointQuery:) instead."
@@ -92,7 +101,7 @@ public struct ImageSegmenter {
     public func segment(
         image: CGImage,
         prompt: String,
-        parameters: SegmentationParameters = .default
+        parameters: SegmentationParameters? = nil
     ) async throws -> SegmentationResponse {
         try await segment(image: image, textQuery: .prompt(prompt), parameters: parameters)
     }
@@ -114,8 +123,9 @@ public struct ImageSegmenter {
     public func segment(
         image: CGImage,
         pointQuery: PointQuery = PointQuery(),
-        parameters: SegmentationParameters = .default
+        parameters: SegmentationParameters? = nil
     ) async throws -> SegmentationResponse {
+        let parameters = parameters ?? self.parameters
         guard engine.supportsPointQuery else {
             throw SegmentationRuntimeError.unsupportedEngine(
                 "The loaded model does not support point queries. Use segment(image:textQuery:) instead."
@@ -143,6 +153,6 @@ public struct ImageSegmenter {
         let bundle = try ImageSegmentationBundle(from: path)
         let engine = try await CoreAISegmentationEngine(
             parameters: parameters, modelURL: bundle.modelURL)
-        try self.init(engine: engine, tokenizerFolder: bundle.tokenizerFolder)
+        try self.init(engine: engine, tokenizerFolder: bundle.tokenizerFolder, parameters: parameters)
     }
 }
