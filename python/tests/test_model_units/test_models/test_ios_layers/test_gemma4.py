@@ -13,7 +13,10 @@ single HF forward (which applies sliding-window attention internally). The key
 case is a prompt longer than both W and S so the ring wraps.
 """
 
+import asyncio
+import copy
 import tempfile
+from pathlib import Path
 
 import pytest
 import torch
@@ -47,6 +50,7 @@ from coreai_models.models.ios.gemma4_text import (  # noqa: E402
     _native_mlp_nbits,
     _native_module_name,
     _native_ple_table,
+    _rms_norm,
     sliding_ring_size,
 )
 from coreai_models.primitives.ios.quantization import (  # noqa: E402
@@ -55,8 +59,13 @@ from coreai_models.primitives.ios.quantization import (  # noqa: E402
     unpack_signed_subbyte,
     unpack_unsigned_subbyte,
 )
+from coreai_models.primitives.ios.rms_norm import MaxAbsRMSNormNoScale, RMSNorm  # noqa: E402
 from coreai_models.primitives.ios.rope import RoPECache  # noqa: E402
 from tests._runner_infra._deps import _hf_hub_reachable  # noqa: E402
+from tests._runner_infra.testing_utils import (  # noqa: E402
+    _async_get_coreai_program,
+    skip_if_neural_engine_refused,
+)
 
 DTYPE = torch.float32
 NEG = float("-inf")
@@ -657,6 +666,65 @@ def test_untied_lm_head_needs_a_native_quantized_checkpoint():
     cfg.tie_word_embeddings = False
     with pytest.raises(NotImplementedError, match="untied lm_head"):
         Gemma4Extend(cfg)
+
+
+def test_native_quantized_norms_fold_eps_to_a_normal_float16():
+    """Every max-abs RMSNorm of a native-quantized decoder folds its ``eps`` into a constant that
+    is a normal float16 value; ``eps = 1e-6`` itself is a float16 subnormal."""
+    cfg = _make_config()
+    cfg.native_quantized = True
+    model = Gemma4ForCausalLMForiOS(cfg, model_device="meta").half()
+    norms = [m for m in model.modules() if isinstance(m, MaxAbsRMSNormNoScale)]
+    assert model.extend.model.per_layer_projection_norm in norms
+    tiny = torch.finfo(torch.float16).tiny
+    for norm in norms:
+        assert norm.eps == cfg.rms_norm_eps
+        assert float(norm._eps_sqrt * norm._eps_sqrt) >= tiny
+    assert cfg.rms_norm_eps < tiny
+
+    cfg.native_quantized = False
+    assert isinstance(_rms_norm(cfg, 16, cfg.rms_norm_eps), RMSNorm)
+
+
+async def _core_ai_outputs(model: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """``model(x)`` exported and run in Core AI (default placement); float16 in and out."""
+    from coreai.runtime import NDArray
+
+    program = await _async_get_coreai_program(model=model, inputs=(x,))
+    with tempfile.TemporaryDirectory(suffix=".aimodel") as tmpdir:
+        asset = program.save_asset(Path(tmpdir))
+        async with asset.executable() as aimodel:
+            function = aimodel.load_function("main")
+            (name,) = function.desc.input_names
+            outputs = await function({name: NDArray(data=x.contiguous())})
+            return torch.from_numpy(outputs[function.desc.output_names[0]].numpy().copy())
+
+
+def test_native_quantized_ple_projection_norm_matches_float64_in_core_ai():
+    """The PLE projection norm normalizes activations with an RMS near 1.5e-3 (the scaled
+    per-layer projection of the token embeddings), where ``eps`` is a large part of the
+    denominator. Eager float16 and Core AI are each compared with the float64 result; an ``eps``
+    10% off moves the rows with an RMS of 3e-4 by about 4%, past the 1% tolerance."""
+    cfg = _make_config()
+    cfg.native_quantized = True
+    torch.manual_seed(0)
+    norm = _rms_norm(cfg, 256, cfg.rms_norm_eps).eval()
+    with torch.no_grad():
+        norm.weight.uniform_(0.5, 1.5)
+    x = torch.randn(1, 8, 35, 256) * 1.5e-3
+    x[0, :, ::5] *= 0.2  # rows with an RMS of 3e-4
+    x16 = x.half()
+    with torch.no_grad():
+        xd = x16.double()
+        want = xd * torch.rsqrt(xd.pow(2).mean(-1, keepdim=True) + 1e-6) * norm.weight.double()
+        eager = copy.deepcopy(norm).half()(x16).double()
+    torch.testing.assert_close(eager, want, atol=1e-2, rtol=1e-2)
+    try:
+        got = asyncio.run(_core_ai_outputs(norm.half(), x16)).double()
+    except RuntimeError as error:
+        skip_if_neural_engine_refused(error)
+        raise
+    torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
 
 
 def test_native_widths_must_cover_the_checkpoint():
