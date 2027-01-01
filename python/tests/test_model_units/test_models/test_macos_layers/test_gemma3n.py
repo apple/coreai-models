@@ -163,6 +163,42 @@ class TestGemma3nForCausalLM:
 
         torch.testing.assert_close(our_out, hf_out.logits, atol=1e-4, rtol=1e-4)
 
+    @pytest.mark.parametrize(
+        ("edits", "layer_type"),
+        [
+            pytest.param(
+                {"rope_parameters": {"full_attention": {"rope_type": "linear", "factor": 4.0}}},
+                "full_attention",
+                id="transformers-5-full",
+            ),
+            pytest.param(
+                {"rope_parameters": {"sliding_attention": {"rope_type": "linear", "factor": 4.0}}},
+                "sliding_attention",
+                id="transformers-5-sliding",
+            ),
+            # transformers 4 writes one flat dict, for the full-attention layers.
+            pytest.param(
+                {"rope_parameters": None, "rope_scaling": {"rope_type": "linear", "factor": 4.0}},
+                "full_attention",
+                id="transformers-4",
+            ),
+            pytest.param(
+                {"rope_parameters": None, "rope_scaling": {"type": "linear", "factor": 4.0}},
+                "full_attention",
+                id="older-type-key",
+            ),
+        ],
+    )
+    def test_load_rejects_scaled_rope(
+        self, tmp_path: Path, edits: dict[str, Any], layer_type: str
+    ) -> None:
+        """The model builds default RoPE, so a config that scales it must not load."""
+        config = _make_gemma3n_config(num_hidden_layers=5).to_dict() | edits
+        (tmp_path / "config.json").write_text(json.dumps(config))
+
+        with pytest.raises(ValueError, match=f"Unsupported rope_type 'linear' for {layer_type}"):
+            Gemma3nForCausalLM.from_hf_memory_efficient(str(tmp_path))
+
     def test_reauthored_config_keeps_rope_theta(self) -> None:
         """On a real config ``rope_scaling`` is an alias of ``rope_parameters``: do not clear it."""
         config = _make_gemma3n_config(num_hidden_layers=5, rope_theta=5e5, rope_local_base_freq=5e3)
