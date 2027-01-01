@@ -313,12 +313,21 @@ struct MPSGraphCompositeSamplerTests {
         let logits = logitsBuffer.contents().assumingMemoryBound(to: Float16.self)
         for token in 0..<vocabSize { logits[token] = Float16(token == 7 ? 10 : -100) }
         let queue = try #require(device.makeCommandQueue())
-        await withCheckedContinuation { continuation in
-            try! sampler.encode(
-                to: queue, logitsBuffer: logitsBuffer, logitsOffset: 0, outputBuffer: outputBuffer, outputOffset: 0,
-                completion: { _, _ in continuation.resume() })
+        sampler.testingOnlyRandomOverride = 0.5
+        func sample(applyBitmask: Bool) async -> Int32 {
+            await withCheckedContinuation { continuation in
+                try! sampler.encode(
+                    to: queue, logitsBuffer: logitsBuffer, logitsOffset: 0, outputBuffer: outputBuffer,
+                    outputOffset: 0, applyBitmask: applyBitmask, completion: { _, _ in continuation.resume() })
+            }
+            return outputBuffer.contents().assumingMemoryBound(to: Int32.self).pointee
         }
-        #expect(outputBuffer.contents().assumingMemoryBound(to: Int32.self).pointee == 7)
+        #expect(await sample(applyBitmask: false) == 7)
+
+        // The graph a grammar's mask goes through takes the same k. Only token 3 is allowed.
+        let bitmaskBuffer = try #require(try sampler.bitmaskBuffer)
+        bitmaskBuffer.contents().assumingMemoryBound(to: Int32.self).pointee = 1 << 3
+        #expect(await sample(applyBitmask: true) == 3)
     }
 
     @Test("Top-K with low temperature concentrates probability (deterministic)")
