@@ -32,7 +32,7 @@ from coreai_models._constants import (
     TRANSFORMER_INPUT_NAME,
     VALUE_CACHE_INPUT_NAME,
 )
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLMForiOS
 from coreai_models.primitives.ios.cache import KVCacheHandler
 from coreai_models.primitives.ios.mlp import MLP
@@ -603,6 +603,9 @@ class _Qwen3_5ExtendBase(nn.Module):
 
     def __init__(self, config) -> None:
         super().__init__()
+        # Checked here because the gather table and the host rows are both unscaled.
+        if not is_default_rope_scaling(config):
+            raise ValueError(f"Unsupported RoPE scaling: {config.rope_parameters}")
         self.model = Qwen3_5Model(config)
         self.prefill_mode = False
 

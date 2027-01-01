@@ -699,6 +699,14 @@ class TestmacOSQwen3_5ForCausalLM:
         torch.testing.assert_close(prefill, hf_logits[:, :6], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(decode, hf_logits[:, 6:], atol=1e-4, rtol=1e-4)
 
+    @pytest.mark.parametrize("rope_type", ["linear", "yarn"])
+    def test_rejects_scaled_rope(self, rope_type: str) -> None:
+        """The model builds default RoPE, so a config that scales it must not load."""
+        config = _make_qwen3_5_config()
+        config.rope_parameters = {"rope_type": rope_type, "rope_theta": 10000.0, "factor": 4.0}
+        with pytest.raises(ValueError, match=f"Unsupported RoPE scaling.*{rope_type}"):
+            Qwen3_5ForCausalLM(config, model_device="meta")
+
     def test_num_layers_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="not currently supported for hybrid models"):
             Qwen3_5ForCausalLM._get_reauthored_config(_make_qwen3_5_config(), num_layers=1)

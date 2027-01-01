@@ -34,6 +34,7 @@ from coreai_models._constants import (
     SLIDING_KEY_CACHE_NAME,
     SLIDING_VALUE_CACHE_NAME,
 )
+from coreai_models._hf import is_default_rope_scaling
 from coreai_models.hub import BackendName, resolve_checkpoint_dir
 from coreai_models.models.base import (
     BaseForCausalLM,
@@ -69,6 +70,8 @@ class Attention(nn.Module):
 
         self.sdpa = SDPA(is_causal=False)
 
+        if not is_default_rope_scaling(config):
+            raise ValueError(f"Unsupported RoPE scaling: {config.rope_parameters}")
         rope_theta = (
             config.rope_parameters.get("rope_theta", 500000.0)
             if isinstance(config.rope_parameters, dict)
