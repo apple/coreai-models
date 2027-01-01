@@ -1184,7 +1184,7 @@ func tokenizeMessages(
         var additionalContext = ReasoningEffort.templateContext(reasoningEffort)
         // `toolSpecs` are Swift dictionaries, which reach the template with their keys sorted. The
         // tools as the client wrote them replace them there, when every tool came with its text.
-        let writtenTools = tools?.compactMap { $0.sourceText.flatMap(orderedTemplateTool(sourceText:)) }
+        let writtenTools = tools?.written?.compactMap(orderedTemplateTool)
         if let writtenTools, !writtenTools.isEmpty, writtenTools.count == tools?.count {
             additionalContext["tools"] = Value.array(writtenTools)
         }
@@ -1375,22 +1375,23 @@ extension OrderedJSON {
     }
 }
 
-/// A tool definition as the client wrote it, `sourceText`, for a chat template's `tools`. A client
+/// A tool definition as the client wrote it, `written`, for a chat template's `tools`. A client
 /// sends the same text on every request, so the rendered tools stay the same and a prompt's prefix
 /// can be reused.
 ///
 /// A function with no description, or a null one, gets an empty one, for templates that write it
-/// without checking. Nil when the text is not an object with a `function` object, repeats a key or
-/// nests deeper than `TemplateValues.maxArgumentDepth`; the caller then builds the tool from the
-/// decoded values.
-func orderedTemplateTool(sourceText: String) -> Value? {
-    let written = OrderedJSON(sourceText, maxDepth: TemplateValues.maxArgumentDepth)
-    guard case .object(var tool)? = written?.templateValue, case .object(var function)? = tool[.string("function")]
+/// without checking, and null parameters are left out: both as in the tool built from the decoded
+/// values. Nil when `written` is not an object with a `function` object.
+func orderedTemplateTool(_ written: OrderedJSON) -> Value? {
+    guard case .object(var tool) = written.templateValue, case .object(var function)? = tool[.string("function")]
     else { return nil }
     if function[.string("description")] ?? .null == .null {
         function[.string("description")] = .string("")
-        tool[.string("function")] = .object(function)
     }
+    if function[.string("parameters")] == .null {
+        function[.string("parameters")] = nil
+    }
+    tool[.string("function")] = .object(function)
     return .object(tool)
 }
 

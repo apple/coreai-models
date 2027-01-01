@@ -310,6 +310,70 @@ package indirect enum OrderedJSON: Equatable, Sendable {
         guard scanner.index == scanner.bytes.count else { return nil }
         self = value
     }
+
+    /// A decoded value, which has no key order, with its keys sorted, as a chat template gets them.
+    init(sortingKeysOf value: JSONValue) {
+        switch value {
+        case .object(let members):
+            self = .object(
+                members.sorted { $0.key < $1.key }
+                    .map { Member(key: $0.key, value: OrderedJSON(sortingKeysOf: $0.value)) })
+        case .array(let elements): self = .array(elements.map(OrderedJSON.init(sortingKeysOf:)))
+        case .string(let string): self = .string(string)
+        case .number(let number): self = Int(exactly: number).map(OrderedJSON.integer) ?? .number(number)
+        case .bool(let bool): self = .bool(bool)
+        case .null: self = .null
+        }
+    }
+
+    /// The member `key` of an object. Nil when there is none, and for any other value.
+    package subscript(key: String) -> OrderedJSON? {
+        guard case .object(let members) = self else { return nil }
+        return members.first { $0.key == key }?.value
+    }
+
+    /// The value as JSON text without spaces, each object's keys in their order.
+    package var text: String {
+        switch self {
+        case .object(let members):
+            let written = members.map { OrderedJSON.string($0.key).text + ":" + $0.value.text }
+            return "{" + written.joined(separator: ",") + "}"
+        case .array(let elements): return "[" + elements.map(\.text).joined(separator: ",") + "]"
+        case .string(let string):
+            var text = "\""
+            for scalar in string.unicodeScalars {
+                switch scalar {
+                case "\"": text += "\\\""
+                case "\\": text += "\\\\"
+                case _ where scalar.value < 0x20:
+                    let digits = String(scalar.value, radix: 16)
+                    text += "\\u" + String(repeating: "0", count: 4 - digits.count) + digits
+                default: text.unicodeScalars.append(scalar)
+                }
+            }
+            return text + "\""
+        case .integer(let integer): return String(integer)
+        case .number(let number): return "\(number)"
+        case .bool(let bool): return bool ? "true" : "false"
+        case .null: return "null"
+        }
+    }
+}
+
+extension ToolDefinition {
+    /// Deepest nesting of a tool read as the client wrote it.
+    package static let maxWrittenDepth = 128
+}
+
+extension [ToolDefinition] {
+    /// The tools as the client wrote them, each object's keys in its order, for the prompt and for a
+    /// forced call's schema, so both show the parameters in one order. Nil when a tool has no
+    /// `sourceText`, repeats a key or nests deeper than ``ToolDefinition/maxWrittenDepth``: the
+    /// decoded tools, whose keys are sorted, are then used for all of them.
+    package var written: [OrderedJSON]? {
+        let written = compactMap { $0.sourceText.flatMap { OrderedJSON($0, maxDepth: ToolDefinition.maxWrittenDepth) } }
+        return written.count == count ? written : nil
+    }
 }
 
 extension ChatCompletionRequest {

@@ -66,6 +66,33 @@ struct ToolCallModeTests {
         #expect(try request(tools(weatherTool, timeTool) + named).toolCallMode() == .forced(schema: optionWeather))
     }
 
+    @Test("A request decoded with its text keeps the parameters' key order in the forced schema, $defs included")
+    func clientsKeyOrder() throws {
+        let tool =
+            ##"{"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"$ref":"#/$defs/Limit"}},"required":["query","limit"],"$defs":{"Limit":{"type":"integer","minimum":1,"maximum":2.5}}}}}"##
+        func body(_ tools: String) -> Data {
+            Data(
+                ##"{"messages":[{"role":"user","content":"Hi"}],"tools":[\##(tools)],"tool_choice":"required","parallel_tool_calls":false}"##
+                    .utf8)
+        }
+        let written =
+            ##"{"type":"object","properties":{"name":{"const":"search"},"arguments":{"type":"object","properties":{"query":{"type":"string"},"limit":{"$ref":"#/$defs/tool0_Limit"}},"required":["query","limit"]}},"required":["name","arguments"],"additionalProperties":false,"$defs":{"tool0_Limit":{"type":"integer","minimum":1,"maximum":2.5}}}"##
+        #expect(try ChatCompletionRequest(json: body(tool)).toolCallMode() == .forced(schema: written))
+
+        // Without the text the keys are sorted, as the prompt then has them.
+        let sorted =
+            ##"{"type":"object","properties":{"name":{"const":"search"},"arguments":{"properties":{"limit":{"$ref":"#/$defs/tool0_Limit"},"query":{"type":"string"}},"required":["query","limit"],"type":"object"}},"required":["name","arguments"],"additionalProperties":false,"$defs":{"tool0_Limit":{"maximum":2.5,"minimum":1,"type":"integer"}}}"##
+        #expect(
+            try JSONDecoder().decode(ChatCompletionRequest.self, from: body(tool)).toolCallMode()
+                == .forced(schema: sorted))
+
+        // One tool that repeats a key sorts them all, in the schema as in the prompt.
+        let repeats = #"{"type":"function","function":{"name":"b","parameters":{"x":1,"x":1}}}"#
+        let schema = try #require(
+            try ChatCompletionRequest(json: body(tool + "," + repeats)).toolCallMode().forcedSchema)
+        #expect(schema.contains(##""arguments":{"properties":{"limit":{"$ref":"#/$defs/tool0_Limit"},"query""##))
+    }
+
     @Test("A tool without parameters, or with an empty object, takes an empty arguments object")
     func emptyParameters() throws {
         let expected =

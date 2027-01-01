@@ -132,13 +132,23 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
-    @Test("A tool with a null description gets an empty one; one that repeats a key is built from the decoded tool")
+    @Test(
+        "A null description becomes an empty one, null parameters are left out; a repeated key falls back to the decoded tools"
+    )
     func toolsDefaultedAndRefused() async throws {
         #expect(
             try await renderWithSource(
                 #"[{"function": {"description": null, "name": "a"}, "type": "function",}]"#)
                     == """
                     [TOOLS][{"function": {"description": "", "name": "a"}, "type": "function"}]
+                    [user]Hi
+
+                    """)
+        #expect(
+            try await renderWithSource(
+                #"[{"type": "function", "function": {"name": "a", "parameters": null, "description": "d"}}]"#)
+                    == """
+                    [TOOLS][{"type": "function", "function": {"name": "a", "description": "d"}}]
                     [user]Hi
 
                     """)

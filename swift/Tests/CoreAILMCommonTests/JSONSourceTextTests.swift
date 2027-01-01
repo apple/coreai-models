@@ -170,6 +170,7 @@ struct JSONSourceTextTests {
             let value = randomValue(depth: 0, &rng)
             let text = " " + write(value, &rng) + "\n"
             #expect(OrderedJSON(text, maxDepth: 16) == value, "seed \(seed): \(text)")
+            #expect(OrderedJSON(value.text, maxDepth: 16) == value, "seed \(seed): \(value.text)")
             let reference = try JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)
             #expect((foundationObject(value) as AnyObject).isEqual(reference), "seed \(seed): \(text)")
             // The request's tools, as the server finds them.
@@ -181,6 +182,17 @@ struct JSONSourceTextTests {
                 #expect(JSONSourceText.elementTexts(at: [Key("tools")], in: body) == nil)
             }
         }
+    }
+
+    @Test("A value is written without spaces in its key order; a decoded value is written with its keys sorted")
+    func orderedValueText() {
+        let text = #"{"b":[1,1.0,-3,true,null,"x\"\\\u0001\u00e9/"],"a":{"z":{},"y":[]}}"#
+        let written = #"{"b":[1,1.0,-3,true,null,"x\"\\\u0001\#u{E9}/"],"a":{"z":{},"y":[]}}"#
+        #expect(OrderedJSON(text, maxDepth: 8)?.text == written)
+        #expect(OrderedJSON(text, maxDepth: 8)?["a"]?["y"] == .array([]))
+        #expect(OrderedJSON(text, maxDepth: 8)?["b"]?["a"] == nil)
+        let decoded = JSONValue.object(["b": .number(2), "a": .object(["d": .null, "c": .number(0.5)])])
+        #expect(OrderedJSON(sortingKeysOf: decoded).text == #"{"a":{"c":0.5,"d":null},"b":2}"#)
     }
 
     @Test("Damaged text is refused or read as Foundation reads it, and never read past its end")
