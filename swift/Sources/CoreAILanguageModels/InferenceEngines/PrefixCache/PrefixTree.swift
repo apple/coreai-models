@@ -12,13 +12,13 @@ import Foundation
 /// from the start of the sequence to the end of that chunk. A chunk's KV is a function of exactly that
 /// prefix, so the key identifies it, and two conversations that share a system prompt share its nodes.
 ///
-/// A node holds its chunk's KV rows as bytes, and on a hybrid model it may also hold a snapshot of the
-/// recurrent state at its end. The recurrent state at one position cannot be rebuilt without replaying
-/// every token before it, so on a hybrid reuse stops at the deepest snapshot at or above the match:
+/// A node holds its chunk's KV rows as bytes, and on a model with recurrent or sliding state it may
+/// also hold a snapshot of that state at its end. That state cannot be rebuilt from the growing KV
+/// chunks alone, so reuse stops at the deepest snapshot at or above the match:
 ///
 /// ```
 /// attention only   reuse = matched chunks
-/// hybrid           reuse = deepest snapshot at or above the match   (0 if there is none)
+/// state snapshot   reuse = deepest snapshot at or above the match   (0 if there is none)
 /// ```
 ///
 /// Everything a node holds counts against one byte budget. When an insert would pass it, the least
@@ -38,7 +38,7 @@ package struct PrefixTree: Sendable {
         let tokens: [Int32]
         /// The chunk's KV rows, one blob per KV state, as ``KVChunk`` lays them out.
         let chunk: [Data]
-        /// The recurrent state at the end of this chunk, one blob per state, or nil.
+        /// Additional state at the end of this chunk, one blob per state, or nil.
         var snapshot: [Data]?
         /// Nodes whose parent this is. Only a childless node is evictable, so no chain is stranded.
         var children = 0
@@ -115,11 +115,11 @@ package struct PrefixTree: Sendable {
         package var keys: [Key] = []
         /// Their chunks, in order, to copy into the KV cache.
         package var chunks: [[Data]] = []
-        /// The recurrent state at exactly `reusedTokens`, for a hybrid; nil otherwise.
+        /// Additional state at exactly `reusedTokens`, when required; nil otherwise.
         package var snapshot: [Data]?
         /// Prompt tokens the caller will not have to compute.
         package var reusedTokens = 0
-        /// Tokens matched past `reusedTokens`, which a hybrid replays for want of a snapshot there.
+        /// Tokens matched past `reusedTokens`, replayed for want of a snapshot there.
         package var replayedTokens = 0
 
         package var isEmpty: Bool { reusedTokens == 0 }
@@ -131,7 +131,7 @@ package struct PrefixTree: Sendable {
     /// - Parameters:
     ///   - limit: Tokens the caller may skip at most: `prompt.count - 1`, since at least one token has to
     ///     run to produce the first logits.
-    ///   - needsSnapshot: True for a hybrid. Caps the result at the deepest snapshot on the path.
+    ///   - needsSnapshot: True for recurrent or sliding state. Caps the result at the deepest snapshot on the path.
     package func match(_ tokens: [Int32], limit: Int, needsSnapshot: Bool) -> Match {
         var result = Match()
         guard !nodes.isEmpty, limit >= chunkTokens else { return result }
@@ -241,7 +241,7 @@ package struct PrefixTree: Sendable {
         nodes[key]?.snapshot != nil
     }
 
-    /// Hangs the recurrent state at the end of `key`'s chunk on it.
+    /// Hangs additional state at the end of `key`'s chunk on it.
     ///
     /// - Parameter tip: The deepest node of the chain `key` is on, kept with everything above it
     ///   while room is made, so the snapshot does not cost the chain it belongs to. `key` when nil.
