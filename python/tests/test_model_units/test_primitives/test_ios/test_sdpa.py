@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
-from coreai_models.primitives.ios.sdpa import SDPA, BlockedSDPA
+from coreai_models.primitives.ios.sdpa import SDPA, BatchedSDPA, BlockedSDPA
 from tests._runner_infra.testing_utils import (
     assert_close,
     run_compare_coreai,
@@ -293,4 +293,62 @@ class TestBlockedSDPA:
         assert value * (n_blocks - 1) * block**0.5 > torch.finfo(torch.float16).max
         self._check(
             ctx, ctx - 8, torch.float16, block=block, query_scale=0.0, value_fill=value, atol=4.0
+        )
+
+
+class TestBatchedSDPA:
+    """BatchedSDPA computes SDPA's attention with all heads in batched matmuls."""
+
+    @pytest.mark.parametrize("n_heads,n_kv_heads", [(4, 4), (8, 2), (32, 4)])
+    @pytest.mark.parametrize("seq_len", [1, 3])
+    def test_matches_per_head_sdpa(self, n_heads: int, n_kv_heads: int, seq_len: int) -> None:
+        torch.manual_seed(0)
+        head_dim, max_seq_len, offset = 16, 12, 5
+        query = torch.randn(1, n_heads * head_dim, 1, seq_len)
+        key = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len)
+        value = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len)
+        keys = torch.arange(max_seq_len).view(1, -1, 1, 1)
+        queries = torch.arange(seq_len).view(1, 1, 1, -1)
+        mask = torch.zeros(1, max_seq_len, 1, seq_len).masked_fill(
+            keys > offset + queries, float("-inf")
+        )
+        expected = SDPA(head_dim=head_dim)(query, key, value, mask)
+        actual = BatchedSDPA(head_dim)(query, key, value, mask)
+        assert actual.shape == expected.shape
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+    def test_float16(self) -> None:
+        torch.manual_seed(1)
+        head_dim, n_heads, n_kv_heads, max_seq_len = 16, 8, 2, 10
+        query = torch.randn(1, n_heads * head_dim, 1, 1).half()
+        key = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len).half()
+        value = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len).half()
+        mask = torch.zeros(1, max_seq_len, 1, 1).half()
+        mask[:, 6:] = float("-inf")
+        expected = SDPA(head_dim=head_dim)(query.float(), key.float(), value.float(), mask.float())
+        actual = BatchedSDPA(head_dim)(query, key, value, mask)
+        assert actual.dtype == torch.float16
+        torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-3)
+
+    @pytest.mark.parametrize("precision", [torch.float32, torch.float16])
+    @pytest.mark.parametrize("seq_len", [1, 3])
+    def test_coreai(self, precision: torch.dtype, seq_len: int) -> None:
+        """The 5-D reshapes, the transposed mask and the batched matmuls convert and give the
+        eager numbers in Core AI (grouped-query attention, 8 query heads over 2 key/value heads).
+        The mask uses -40000, the finite value of ``TestSDPA.test_coreai``."""
+        torch.manual_seed(2)
+        head_dim, n_heads, n_kv_heads, max_seq_len, offset = 16, 8, 2, 12, 5
+        query = torch.randn(1, n_heads * head_dim, 1, seq_len, dtype=precision)
+        key = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len, dtype=precision)
+        value = torch.randn(1, n_kv_heads * head_dim, 1, max_seq_len, dtype=precision)
+        keys = torch.arange(max_seq_len).view(1, -1, 1, 1)
+        queries = torch.arange(seq_len).view(1, 1, 1, -1)
+        mask = torch.zeros(1, max_seq_len, 1, seq_len, dtype=precision).masked_fill(
+            keys > offset + queries, -40000.0
+        )
+        model = BatchedSDPA(head_dim).to(precision).eval()
+        run_compare_coreai(
+            model=model,
+            inputs=(query, key, value, mask),
+            atol=5e-3 if precision == torch.float16 else 1e-5,
         )

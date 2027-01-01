@@ -77,9 +77,10 @@ public struct LanguageModelBundle: Sendable {
     /// role. Only roles the bundle declares are present.
     public var tensorData: [String: URL] {
         var resolved: [String: URL] = [:]
-        let key = EngineOptions.TensorDataKey.perLayerEmbeddings
-        if let url = modelBundle.auxiliaryAssetURL(for: key) {
-            resolved[key] = url
+        for key in [EngineOptions.TensorDataKey.perLayerEmbeddings, EngineOptions.TensorDataKey.experts] {
+            if let url = modelBundle.auxiliaryAssetURL(for: key) {
+                resolved[key] = url
+            }
         }
         return resolved
     }

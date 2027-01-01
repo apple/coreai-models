@@ -108,6 +108,8 @@ struct LLMServer: AsyncParsableCommand {
 
     @OptionGroup var prefixCache: PrefixCacheOptions
 
+    @OptionGroup var expertStreaming: ExpertStreamingArguments
+
     /// Megabytes of prefix cache the server keeps when `--prefix-cache-mb` isn't given.
     static let defaultPrefixCacheMB = EngineOptions.suggestedPrefixCacheBytes >> 20
 
@@ -230,7 +232,7 @@ struct LLMServer: AsyncParsableCommand {
         let resolvedChunkSize = chunkSize ?? bundle.language.prefillChunkSize
         let resolvedChunkThreshold = chunkThreshold ?? bundle.language.prefillChunkThreshold
 
-        let engineOptions = EngineOptions(
+        var engineOptions = EngineOptions(
             variant: inferenceEngineVariant,
             kvCacheStrategy: kvCacheStrategy,
             kvCacheSize: kvCacheInitialCapacity,
@@ -243,6 +245,7 @@ struct LLMServer: AsyncParsableCommand {
             prefixCacheDirectory: prefixCache.diskBytes > 0
                 ? EngineOptions.defaultPrefixCacheDirectory(forModelAt: bundle.bundlePath) : nil
         )
+        engineOptions.experts = expertStreaming.options
 
         let modelURL = try bundle.modelBundle.requireModelURL(for: ModelBundle.ComponentKey.main)
 

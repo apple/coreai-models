@@ -188,6 +188,49 @@ class KVCacheHandler:
         return self._v_cache
 
 
+class SinglePositionKVCacheHandler(KVCacheHandler):
+    """KV cache for one query position at any offset, written as a whole-row rewrite.
+
+    A Neural Engine slice update along the sequence axis of the interleaved iOS cache needs an
+    aligned offset (a multiple of 4 positions on the devices measured), so a one-position write
+    at an arbitrary ``in_step`` fails at run time. This handler blends the new key and value into
+    the layer's cached row with a one-hot mask, ``row * (1 - onehot) + new * onehot``, and writes
+    the whole row at offset 0. The result is exact (the blend multiplies by 0 and 1). The one-hot
+    comes from the additive causal mask: ``exp(mask)`` is 1 up to the query position and 0 after
+    it, so its difference with itself shifted by one position is 1 only at the query position.
+
+    Call :meth:`set_write_position` with the causal mask before ``update_and_fetch``.
+    """
+
+    def set_write_position(self: Self, causal_mask: torch.Tensor) -> None:
+        """Derive the write one-hot from a ``(1, max_seq, 1, 1)`` additive causal mask."""
+        valid = torch.exp(causal_mask.reshape(1, 1, 1, -1))
+        shifted = torch.cat([valid[..., 1:], torch.zeros_like(valid[..., :1])], dim=-1)
+        self._write_onehot = valid - shifted
+
+    @property
+    def write_onehot(self: Self) -> torch.Tensor:
+        """``(1, 1, 1, max_seq)``: 1 at the position being written, 0 elsewhere."""
+        return self._write_onehot
+
+    def update_and_fetch(
+        self: Self,
+        layer_idx: int,
+        offset: torch.IntTensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        num_token_updates: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if num_token_updates != 1:
+            raise ValueError(f"writes one position per call, got {num_token_updates}")
+        onehot = self._write_onehot.to(k.dtype)
+        keep = 1.0 - onehot
+        k_row = self._k_cache[layer_idx] * keep + k * onehot
+        v_row = self._v_cache[layer_idx] * keep + v * onehot
+        max_seq = self._k_cache.shape[-1]
+        return super().update_and_fetch(layer_idx, torch.zeros_like(offset), k_row, v_row, max_seq)
+
+
 def causal_mask(
     max_context_length: int,
     query_len: int,

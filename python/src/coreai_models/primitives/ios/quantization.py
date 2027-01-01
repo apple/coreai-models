@@ -16,6 +16,7 @@ import logging
 # (see the native quantized weights section below).
 import coreai_torch._compression.custom_layers  # noqa: F401
 import torch
+from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -225,3 +226,165 @@ def dequantize_native_dense(
     return torch.ops.coreai.constexpr_blockwise_shift_scale(
         dense_data, scale, None, None, None, target_dtype
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-output-channel palettization (one look-up table per weight row)
+# ---------------------------------------------------------------------------
+
+
+def kmeans_palettize_rows(
+    weight: torch.Tensor, nbits: int = 4, iterations: int = 16, chunk_rows: int = 2048
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cluster each row of ``weight`` into ``2**nbits`` values (1-D k-means per row).
+
+    Args:
+        weight: ``[rows, columns]`` float weights.
+        nbits: Index width; the look-up table of each row has ``2**nbits`` entries.
+        iterations: Lloyd iterations, started from the row's evenly spaced quantiles.
+        chunk_rows: Rows clustered at a time (bounds the temporaries).
+
+    Returns:
+        ``(indices, lut)``: ``indices`` is uint8 ``[rows, columns]``, ``lut`` is float16
+        ``[rows, 2**nbits]``, sorted ascending per row. ``lut.gather(1, indices)`` is the
+        palettized weight.
+    """
+    levels = 1 << nbits
+    rows, columns = weight.shape
+    indices = torch.empty(rows, columns, dtype=torch.uint8)
+    lut = torch.empty(rows, levels, dtype=torch.float16)
+    probes = (torch.arange(levels, dtype=torch.float32) + 0.5) / levels
+    for start in range(0, rows, chunk_rows):
+        w = weight[start : start + chunk_rows].to(torch.float32)
+        centers = torch.quantile(w, probes, dim=1).T.contiguous()  # [r, levels]
+        for _ in range(iterations):
+            assign = _nearest_center(w, centers)
+            sums = torch.zeros_like(centers).scatter_add_(1, assign, w)
+            counts = torch.zeros_like(centers).scatter_add_(1, assign, torch.ones_like(w))
+            centers = torch.where(counts > 0, sums / counts.clamp(min=1), centers)
+            centers = centers.sort(dim=1).values
+        centers = centers.to(torch.float16)
+        lut[start : start + chunk_rows] = centers
+        indices[start : start + chunk_rows] = _nearest_center(w, centers.to(torch.float32)).to(
+            torch.uint8
+        )
+    return indices, lut
+
+
+def _nearest_center(w: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
+    """Index of the nearest of each row's sorted ``centers`` for every element of ``w``."""
+    midpoints = (centers[:, 1:] + centers[:, :-1]) / 2
+    return torch.searchsorted(midpoints.contiguous(), w.contiguous())
+
+
+def _palettized_weight(module: nn.Module) -> torch.Tensor:
+    """``lut_to_dense`` of ``module``'s buffers; cached in eager mode, recomputed when traced.
+
+    The cache key holds the buffers' version counters, so an in-place write (``load_state_dict``,
+    ``copy_``) recomputes the weight. Inference-mode buffers have no version counter and are not
+    cached.
+    """
+    lut, indices = module.lut, module.indices
+    if (
+        torch.compiler.is_compiling()
+        or torch.compiler.is_exporting()
+        or torch.is_inference(lut)
+        or torch.is_inference(indices)
+    ):
+        return torch.ops.coreai.lut_to_dense(indices, lut, 0)
+    key = (lut.dtype, lut.data_ptr(), indices.data_ptr(), lut._version, indices._version)
+    cached = getattr(module, "_dense_cache", None)
+    if cached is None or cached[0] != key:
+        cached = (key, torch.ops.coreai.lut_to_dense(indices, lut, 0))
+        module._dense_cache = cached
+    return cached[1]
+
+
+class PalettizedConv1x1(nn.Module):
+    """A bias-free 1x1 convolution whose weight is a per-row look-up table and indices.
+
+    Lowers to Core AI's ``lut_to_dense``, which the Neural Engine keeps compressed: 4-bit
+    indices take a quarter of the float16 weight's space. The buffer names must contain
+    ``indices`` and ``lut`` for the converter to pack the indices to their bit width.
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, nbits: int = 4) -> None:
+        super().__init__()
+        self.register_buffer(
+            "indices", torch.zeros(out_channels, in_channels, 1, 1, dtype=torch.uint8)
+        )
+        self.register_buffer(
+            "lut", torch.zeros(out_channels, 1, 1, 1, 1 << nbits, 1, dtype=torch.float16)
+        )
+
+    @classmethod
+    def from_weight(cls, weight: torch.Tensor, nbits: int = 4) -> "PalettizedConv1x1":
+        """Palettize an ``[out, in, 1, 1]`` or ``[out, in]`` weight (``kmeans_palettize_rows``)."""
+        out_channels, in_channels = weight.shape[:2]
+        module = cls(in_channels, out_channels, nbits)
+        indices, lut = kmeans_palettize_rows(weight.reshape(out_channels, in_channels), nbits)
+        module.indices.copy_(indices.reshape(out_channels, in_channels, 1, 1))
+        module.lut.copy_(lut.reshape(out_channels, 1, 1, 1, -1, 1))
+        return module
+
+    def weight(self) -> torch.Tensor:
+        return _palettized_weight(self)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return nn.functional.conv2d(x, self.weight().to(x.dtype))
+
+
+class PalettizedLinear(nn.Module):
+    """``nn.Linear`` (no bias) counterpart of ``PalettizedConv1x1``."""
+
+    def __init__(self, in_features: int, out_features: int, nbits: int = 4) -> None:
+        super().__init__()
+        self.register_buffer("indices", torch.zeros(out_features, in_features, dtype=torch.uint8))
+        self.register_buffer(
+            "lut", torch.zeros(out_features, 1, 1 << nbits, 1, dtype=torch.float16)
+        )
+
+    @classmethod
+    def from_weight(cls, weight: torch.Tensor, nbits: int = 4) -> "PalettizedLinear":
+        out_features, in_features = weight.shape
+        module = cls(in_features, out_features, nbits)
+        indices, lut = kmeans_palettize_rows(weight, nbits)
+        module.indices.copy_(indices)
+        module.lut.copy_(lut.reshape(out_features, 1, -1, 1))
+        return module
+
+    def weight(self) -> torch.Tensor:
+        return _palettized_weight(self)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return nn.functional.linear(x, self.weight().to(x.dtype))
+
+
+class BlockedPalettizedLinear(nn.Module):
+    """A ``PalettizedLinear`` split into blocks of output rows, outputs concatenated.
+
+    One ``lut_to_dense`` over a very large weight (an LM head over a 150k vocabulary) exceeds
+    the Neural Engine's per-op size limit, which moves the whole program to the GPU; blocks of
+    ``block_rows`` rows each stay under it. Each block keeps its own unsliced buffers so the
+    converter packs its indices.
+    """
+
+    def __init__(self, blocks: list[PalettizedLinear]) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList(blocks)
+
+    @classmethod
+    def from_weight(
+        cls, weight: torch.Tensor, nbits: int = 4, block_rows: int = 8192
+    ) -> "BlockedPalettizedLinear":
+        blocks = [
+            PalettizedLinear.from_weight(weight[start : start + block_rows], nbits)
+            for start in range(0, weight.shape[0], block_rows)
+        ]
+        return cls(blocks)
+
+    def weight(self) -> torch.Tensor:
+        return torch.cat([block.weight() for block in self.blocks], dim=0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cat([block(x) for block in self.blocks], dim=-1)

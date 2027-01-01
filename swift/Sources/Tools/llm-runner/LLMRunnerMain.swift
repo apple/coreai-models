@@ -432,6 +432,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @OptionGroup var memoryOptions: MemoryOptions
 
+    @OptionGroup var expertStreaming: ExpertStreamingArguments
+
     @Option(
         name: .customLong("trace-json-output"),
         help: "Latent reasoning: write the trajectory result (output, end_reason, counters, timing) as JSON here.")
@@ -659,6 +661,12 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             ].compactMap { $0 }
             if let problem = SpeculativeDecodingOptions.unsupportedProblem(used: unsupported) {
                 throw ValidationError(problem)
+            }
+            // The speculative engines are not the streaming mixture-of-experts engine.
+            if !expertStreaming.givenFlags.isEmpty {
+                throw ValidationError(
+                    "\(expertStreaming.givenFlags.joined(separator: ", ")) apply to plain generation of a streaming "
+                        + "mixture-of-experts model, not to speculative decoding")
             }
             let greedy = samplingStrategy.lowercased() == "greedy" || temperature == 0
             if let problem = SpeculativeDecodingOptions.grammarSamplingProblem(
@@ -1236,7 +1244,8 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         // Create inference engine
         CLILogger.log("Creating inference engine...", component: "Main")
 
-        let engineOptions = plainEngineOptions(bundle: bundle)
+        var engineOptions = plainEngineOptions(bundle: bundle)
+        engineOptions.experts = expertStreaming.options
 
         measurement?.begin("prepare")
         // Parallel loading: engine compilation + tokenizer are independent.
@@ -1577,6 +1586,10 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
         // Print performance summary
         await PerformanceMetrics.shared.printSummary(verbose: CLILogger.isVerbose)
+        if let streaming = inferenceEngine as? any ExpertStreamingEngine {
+            print("\n🧩 Expert streaming:")
+            for line in streaming.expertStreamingReport { print("   " + line) }
+        }
         // Which CPU sampler implementation sampled the tokens (a backend can hand rows to another).
         if sampler != .default || verbose {
             print(SamplerUsage.snapshot().summary)

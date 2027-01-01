@@ -68,7 +68,7 @@ extension LLMRunner {
 
     /// Options neither latent-reasoning path reads: the latent sampler has no min-p and penalizes
     /// the whole context, the bundle's metadata sets stops, and the latent engines take no variant,
-    /// warmup or memory measurement.
+    /// warmup, memory measurement or expert streaming options.
     var latentIgnoredOptions: [String] {
         [
             minP != nil ? "--min-p" : nil,
@@ -79,7 +79,7 @@ extension LLMRunner {
             warmup != .defaultMode ? "--warmup" : nil,
             memoryOptions.measuresMemory ? "memory measurement" : nil,
             promptList != nil ? "--prompt-list" : nil,
-        ].compactMap { $0 }
+        ].compactMap { $0 } + expertStreaming.givenFlags
     }
 
     /// Why a latent-reasoning run cannot start with these options, or nil.

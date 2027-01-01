@@ -161,6 +161,7 @@ def _get_registry() -> dict[str, ModelEntry]:
     from coreai_models.models.ios.qwen2 import Qwen2ForCausalLMForiOS
     from coreai_models.models.ios.qwen3 import Qwen3ForCausalLMForiOS
     from coreai_models.models.ios.qwen3_5 import Qwen3_5ForCausalLMForiOS
+    from coreai_models.models.ios.qwen3_moe import Qwen3MoeStreamingForCausalLMForiOS
     from coreai_models.models.macos.diffusion_gemma import DiffusionGemmaEncoder
     from coreai_models.models.macos.gemma3_text import Gemma3ForCausalLM
     from coreai_models.models.macos.gemma3n import Gemma3nForCausalLM
@@ -246,8 +247,12 @@ def _get_registry() -> dict[str, ModelEntry]:
             macos_class=Qwen3ForCausalLM,
             ios_class=Qwen3ForCausalLMForiOS,
         ),
+        # iOS: streaming block functions with the routed experts as program inputs, exported
+        # with their expert sidecar by its own script.
         "qwen3_moe": ModelEntry(
             macos_class=Qwen3MoeForCausalLM,
+            ios_class=Qwen3MoeStreamingForCausalLMForiOS,
+            ios_export_script="models/qwen3_moe/export_ios.py",
         ),
         # Qwen3.5 / Qwen3.5-MoE: hybrid full-attention + gated-delta-net decoders.
         # Both checkpoints wrap the decoder under `text_config` / `model.language_model.`.

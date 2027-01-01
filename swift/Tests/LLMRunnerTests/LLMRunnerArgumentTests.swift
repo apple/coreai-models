@@ -5,6 +5,7 @@
 
 import ArgumentParser
 import CoreAILanguageModels
+import CoreAIMemoryMeasurement
 import CoreAIShared
 import Foundation
 import Testing
@@ -394,5 +395,61 @@ struct LLMRunnerArgumentTests {
         let draft = runner.speculativeDecodingProblem(target: plain, draft: ngram)
         #expect(draft?.contains("draft ngram") == true)
         #expect(draft?.contains("ngram_hash") == true)
+    }
+
+    @Test("The --expert-* defaults are the engine's default options")
+    func expertDefaults() throws {
+        #expect(try LLMRunner.parse(["--model", "bundle"]).expertStreaming.options == ExpertStreamingOptions())
+        #expect(try ExpertStreamingArguments.parse([]).givenFlags.isEmpty)
+    }
+
+    @Test("--expert-* values parse into the engine's options; invalid ones are refused")
+    func expertOptions() throws {
+        let model = ["--model", "bundle"]
+        for unit in ExpertStreamingOptions.ComputeUnit.allCases {
+            let runner = try LLMRunner.parse(model + ["--expert-compute-unit", unit.rawValue])
+            #expect(runner.expertStreaming.options.computeUnit == unit)
+        }
+        #expect(
+            try LLMRunner.parse(model + ["--expert-compute-unit", "neural-engine"]).expertStreaming.options.computeUnit
+                == .neuralEngine)
+        let options = try LLMRunner.parse(
+            model + [
+                "--expert-cache-mb", "2048", "--expert-policy", "lfu", "--prefetch", "off", "--expert-slot-order",
+                "stable", "--expert-page-cache", "--expert-input-sets", "0", "--expert-fill-ahead", "off",
+            ]
+        ).expertStreaming.options
+        #expect(
+            options
+                == ExpertStreamingOptions(
+                    computeUnit: .neuralEngine, cacheBytes: 2048 << 20, policy: .lfu, prefetch: false,
+                    slotOrder: .stable, bypassPageCache: false, inputSets: 0, fillAhead: false))
+        #expect(try LLMRunner.parse(model).expertStreaming.options.bypassPageCache)
+        #expect(try LLMRunner.parse(model + ["--expert-cache-mb", "0"]).expertStreaming.options.cacheBytes == 0)
+        for invalid in [
+            ["--expert-compute-unit", "ane"], ["--expert-policy", "fifo"], ["--expert-slot-order", "sorted"],
+            // `=` keeps a negative value from reading as a flag.
+            ["--expert-cache-mb=-1"], ["--expert-cache-mb", "\(Int.max >> 19)"], ["--expert-input-sets=-1"],
+        ] {
+            #expect(throws: (any Error).self, "\(invalid)") { try LLMRunner.parse(model + invalid) }
+        }
+    }
+
+    @Test("--expert-* options are refused where no streaming engine runs: speculative decoding and latent reasoning")
+    func expertOptionsNeedPlainGeneration() throws {
+        let plain = ["--model", "bundle", "--prompt", "q", "--expert-compute-unit", "gpu"]
+        #expect(throws: Never.self) { try LLMRunner.parse(plain) }
+        for mode in [["--speculative"], ["--prompt-lookup"], ["--draft-model", "draft"]] {
+            #expect {
+                try LLMRunner.parse(plain + mode)
+            } throws: { error in
+                LLMRunner.message(for: error).contains("--expert-compute-unit apply to plain generation")
+            }
+        }
+        // A speculative run with every expert option at its default is fine.
+        #expect(throws: Never.self) { try LLMRunner.parse(["--model", "bundle", "--prompt", "q", "--prompt-lookup"]) }
+        let latent = try LLMRunner.parse(plain)
+        #expect(latent.latentIgnoredOptions.contains("--expert-compute-unit"))
+        #expect(latent.latentReasoningRunProblem(speculating: false)?.contains("--expert-compute-unit") == true)
     }
 }
