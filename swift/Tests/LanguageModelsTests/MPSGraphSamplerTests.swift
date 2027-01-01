@@ -293,6 +293,43 @@ struct MPSGraphCompositeSamplerTests {
         }
     }
 
+    @Test(
+        "A top-k above the vocabulary size samples from the whole vocabulary",
+        arguments: [
+            SamplingConfiguration(temperature: 0.7, topK: 1_000_000),
+            // No top-k at all is 40, more than this vocabulary holds.
+            SamplingConfiguration(temperature: 0.7),
+        ])
+    func topKAboveVocabulary(config: SamplingConfiguration) async throws {
+        let device = try #require(Self.device)
+        let vocabSize = 16
+        let sampler = try #require(
+            try MPSGraphSamplerFactory.makeSampler(device: device, vocabSize: vocabSize, config: config)
+                as? MPSGraphCompositeSampler)
+        #expect(sampler.k == vocabSize)
+
+        let logitsBuffer = try #require(device.makeBuffer(length: vocabSize * 2, options: .storageModeShared))
+        let outputBuffer = try #require(device.makeBuffer(length: 64, options: .storageModeShared))
+        let logits = logitsBuffer.contents().assumingMemoryBound(to: Float16.self)
+        for token in 0..<vocabSize { logits[token] = Float16(token == 7 ? 10 : -100) }
+        let queue = try #require(device.makeCommandQueue())
+        sampler.testingOnlyRandomOverride = 0.5
+        func sample(applyBitmask: Bool) async -> Int32 {
+            await withCheckedContinuation { continuation in
+                try! sampler.encode(
+                    to: queue, logitsBuffer: logitsBuffer, logitsOffset: 0, outputBuffer: outputBuffer,
+                    outputOffset: 0, applyBitmask: applyBitmask, completion: { _, _ in continuation.resume() })
+            }
+            return outputBuffer.contents().assumingMemoryBound(to: Int32.self).pointee
+        }
+        #expect(await sample(applyBitmask: false) == 7)
+
+        // The graph a grammar's mask goes through takes the same k. Only token 3 is allowed.
+        let bitmaskBuffer = try #require(try sampler.bitmaskBuffer)
+        bitmaskBuffer.contents().assumingMemoryBound(to: Int32.self).pointee = 1 << 3
+        #expect(await sample(applyBitmask: true) == 3)
+    }
+
     @Test("Top-K with low temperature concentrates probability (deterministic)")
     func topKLowTemperature() async throws {
         let device = try #require(Self.device)

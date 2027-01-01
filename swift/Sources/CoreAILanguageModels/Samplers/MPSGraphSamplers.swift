@@ -981,7 +981,7 @@ final class MPSGraphCompositeSampler: @unchecked Sendable {
     /// - Parameters:
     ///   - device: Metal device
     ///   - vocabSize: Vocabulary size (fixed for compilation)
-    ///   - k: Number of top tokens to consider
+    ///   - k: Number of top tokens to consider, at most `vocabSize`: a larger value means all of them
     ///   - temperature: Sampling temperature
     ///   - topP: Nucleus sampling threshold (1.0 = disabled)
     ///   - minP: Minimum probability threshold (0.0 = disabled)
@@ -991,6 +991,8 @@ final class MPSGraphCompositeSampler: @unchecked Sendable {
     )
         throws
     {
+        // MPSGraph asserts, and takes the process with it, when asked for more than the row holds.
+        let k = min(k, vocabSize)
         self.device = device
         self.mpsDevice = MPSGraphDevice(mtlDevice: device)
         self.vocabSize = vocabSize
