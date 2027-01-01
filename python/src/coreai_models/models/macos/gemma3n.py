@@ -26,6 +26,7 @@ from transformers.models.gemma3n.modeling_gemma3n import (
 from typing_extensions import Self, override
 
 from coreai_models._constants import MAX_GATHER_CONSTANT_ELEMENTS
+from coreai_models._hf import resolve_rope_type
 from coreai_models.hub import BackendName
 from coreai_models.models.base import BaseForCausalLM, EagerState
 from coreai_models.primitives.macos.cache import KVCache
@@ -123,6 +124,14 @@ class Attention(nn.Module):
             self.k_norm = RMSNorm(head_dim, eps=config.rms_norm_eps)
 
         rope_params = getattr(config, "rope_parameters", None) or {}
+        # Both RoPEs below are unscaled. transformers 4 keeps the scaling of the full-attention
+        # layers in a flat `rope_scaling`.
+        layer_type = "sliding_attention" if self.is_sliding else "full_attention"
+        flat_scaling = None if self.is_sliding else getattr(config, "rope_scaling", None)
+        for params in (rope_params.get(layer_type), flat_scaling):
+            rope_type = resolve_rope_type(params)
+            if rope_type != "default":
+                raise ValueError(f"Unsupported rope_type {rope_type!r} for {layer_type}")
         if self.is_sliding:
             self.sdpa = SDPA(is_causal=True, scale=1.0, window_size=config.sliding_window)
             local_theta = rope_params.get("sliding_attention", {}).get(
