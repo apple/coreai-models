@@ -1036,13 +1036,13 @@ func makeChatPrompt(
         images.contains { $0.key == key }
     }
     for image in images where embeddings[image.key] == nil {
-        embeddings[image.key] = try await vision.engine.encodeImage(cgImage: image.image)
+        embeddings[image.key] = try await vision.engine.encodeImage(cgImage: image.decode())
     }
     let ordered = images.compactMap { embeddings[$0.key] }
 
     let infos = images.map {
         vision.config.includeImageInfo
-            ? ImagePlaceholders.imageInfoText(width: $0.image.width, height: $0.image.height) : ""
+            ? ImagePlaceholders.imageInfoText(width: $0.width, height: $0.height) : ""
     }
     // The template's own image parts first, then the image token in the message text.
     let renderings: [ImagePartRendering] = [.parts(infos: infos), .text(infos.map { placeholder + "\n" + $0 })]

@@ -8,6 +8,7 @@ import Foundation
 import ImageIO
 import TestUtilities
 import Testing
+import UniformTypeIdentifiers
 
 @testable import CoreAIShared
 
@@ -40,6 +41,101 @@ struct CGImageUtilsTests {
         #expect(throws: ImagePreprocessorError.self) {
             _ = try CGImageUtils.load(from: "/nonexistent/\(UUID().uuidString).png")
         }
+    }
+
+    @Test(
+        "load: every loader turns a photo upright by its EXIF orientation",
+        arguments: 1...8, [UTType.png, .jpeg])
+    func loadAppliesOrientation(orientation: Int, type: UTType) throws {
+        // Upright, the picture is 4x2 cells: a white top-left cell, red on the left, blue on the right.
+        // JPEG blends the colors of neighboring pixels, so a cell is 16x16 pixels and its center counts.
+        let (width, height, cellSide) = (4, 2, 16)
+        func upright(_ x: Int, _ y: Int) -> [UInt8] {
+            x == 0 && y == 0 ? [255, 255, 255, 255] : x < width / 2 ? [255, 0, 0, 255] : [0, 0, 255, 255]
+        }
+        // Where the cell stored at (x, y) belongs in the upright picture.
+        func stored(_ x: Int, _ y: Int) -> [UInt8] {
+            switch orientation {
+            case 2: upright(width - 1 - x, y)
+            case 3: upright(width - 1 - x, height - 1 - y)
+            case 4: upright(x, height - 1 - y)
+            case 5: upright(y, x)
+            case 6: upright(width - 1 - y, x)
+            case 7: upright(width - 1 - y, height - 1 - x)
+            case 8: upright(y, height - 1 - x)
+            default: upright(x, y)
+            }
+        }
+        let (storedWidth, storedHeight) = orientation >= 5 ? (height, width) : (width, height)
+        let image = try makeImage(width: storedWidth, height: storedHeight, cellSide: cellSide, color: stored)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cgimageutils-orientation-\(UUID().uuidString)", conformingTo: type)
+        let dest = try #require(
+            CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let preprocessor = ImagePreprocessor(
+            targetSize: CGSize(width: width * cellSide, height: height * cellSide),
+            mean: (0, 0, 0), std: (1, 1, 1), rescaleFactor: 1)
+        // The RGBA values at the center of each cell.
+        func colors(_ output: (Data, Int, Int)) -> [Float] {
+            let values = output.0.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            return (0..<height).flatMap { y in
+                (0..<width).flatMap { x in
+                    let pixel = (y * cellSide + cellSide / 2) * width * cellSide + x * cellSide + cellSide / 2
+                    return values[pixel * 4..<pixel * 4 + 4]
+                }
+            }
+        }
+        let loaded = [
+            try CGImageUtils.load(from: url),
+            try CGImageUtils.load(data: Data(contentsOf: url)),
+            try ImagePreprocessor.loadCGImage(contentsOf: url),
+        ]
+        for image in loaded {
+            #expect(image.width == width * cellSide)
+            #expect(image.height == height * cellSide)
+        }
+
+        let expected = colors(
+            try preprocessor.preprocess(
+                cgImage: makeImage(width: width, height: height, cellSide: cellSide, color: upright)))
+        let tolerance: Float = type == .jpeg ? 0.05 : 0
+        let outputs = try loaded.map(preprocessor.preprocess(cgImage:)) + [preprocessor.preprocess(imageURL: url)]
+        for output in outputs.map(colors) {
+            #expect(zip(output, expected).allSatisfy { abs($0 - $1) <= tolerance })
+        }
+    }
+
+    @Test("load: turning a very large photo upright keeps its full size")
+    func loadKeepsFullSize() throws {
+        let image = try makeImage(width: 10001, height: 1) { _, _ in [255, 0, 0, 255] }
+        let data = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let loaded = try CGImageUtils.load(data: data as Data)
+        #expect(loaded.width == 1)
+        #expect(loaded.height == 10001)
+    }
+
+    /// An image of `width` x `height` cells, each a square of `cellSide` pixels in one RGBA color.
+    private func makeImage(
+        width: Int, height: Int, cellSide: Int = 1, color: (Int, Int) -> [UInt8]
+    ) throws -> CGImage {
+        let (width, height) = (width * cellSide, height * cellSide)
+        let bytes = (0..<height).flatMap { y in (0..<width).flatMap { x in color(x / cellSide, y / cellSide) } }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        return try #require(
+            CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
     }
 
     // MARK: - toNormalizedPlanarRGB

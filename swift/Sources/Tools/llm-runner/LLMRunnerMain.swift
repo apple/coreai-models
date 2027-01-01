@@ -2074,7 +2074,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     /// The prompt text sent with an image: `displayPrompt`, preceded by the image's resolution when
     /// `--image-info` asks for it (`auto` follows the model's metadata). Used by plain and speculative
     /// runs so both put the same text in front of the model.
-    private func imagePromptText(
+    func imagePromptText(
         _ displayPrompt: String, imagePath: String, visionConfig: VisionConfig
     ) -> String {
         let shouldIncludeInfo =
@@ -2084,7 +2084,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             case .auto: visionConfig.includeImageInfo
             }
         guard shouldIncludeInfo,
-            let ciImage = CIImage(contentsOf: URL(fileURLWithPath: imagePath))
+            let ciImage = ImagePreprocessor.loadCIImage(contentsOf: URL(fileURLWithPath: imagePath))
         else { return displayPrompt }
         let w = Int(ciImage.extent.width)
         let h = Int(ciImage.extent.height)

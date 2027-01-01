@@ -86,8 +86,8 @@ struct ImageInputTests {
         {% elif p.type == 'image' %}<image>{% endif %}{% endfor %}{% endfor -%}
         """
 
-    /// A `width` x `height` PNG as a data URL.
-    static func pngURL(width: Int = 1, height: Int = 1) throws -> String {
+    /// A PNG that stores `width` x `height` pixels, with an EXIF orientation if given, as a data URL.
+    static func pngURL(width: Int = 1, height: Int = 1, orientation: Int? = nil) throws -> String {
         let context = try #require(
             CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -95,7 +95,9 @@ struct ImageInputTests {
         let data = NSMutableData()
         let destination = try #require(
             CGImageDestinationCreateWithData(data as CFMutableData, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, try #require(context.makeImage()), nil)
+        CGImageDestinationAddImage(
+            destination, try #require(context.makeImage()),
+            orientation.map { [kCGImagePropertyOrientation: $0] as CFDictionary })
         #expect(CGImageDestinationFinalize(destination))
         return "data:image/png;base64,\((data as Data).base64EncodedString())"
     }
@@ -161,6 +163,27 @@ struct ImageInputTests {
         await #expect(throws: ServerError.self) {
             _ = try await makeChatPrompt(request, reasoningEffort: nil, state: state, sessionID: nil)
         }
+    }
+
+    @Test("An oversized image on its side is refused with its stored size")
+    func oversizedImageOnItsSide() throws {
+        let width = ImageInput.maxImageSide + 1
+        let url = try Self.pngURL(width: width, orientation: 6)
+        let request = try Self.request(#"[{"role":"user","content":[\#(Self.imagePart(url))]}]"#)
+        let error = #expect(throws: ServerError.self) { try ImageInput.images(in: request.messages) }
+        #expect("\(try #require(error))".contains("image_url image is \(width)x1 pixels"))
+    }
+
+    @Test("An image reports the size that it has once it is decoded upright", arguments: 1...8)
+    func uprightSize(orientation: Int) throws {
+        let url = try Self.pngURL(width: 3, height: 2, orientation: orientation)
+        let request = try Self.request(#"[{"role":"user","content":[\#(Self.imagePart(url))]}]"#)
+        let image = try #require(try ImageInput.images(in: request.messages).first)
+        #expect(image.width == (orientation < 5 ? 3 : 2))
+        #expect(image.height == (orientation < 5 ? 2 : 3))
+        let decoded = try image.decode()
+        #expect(decoded.width == image.width)
+        #expect(decoded.height == image.height)
     }
 
     @Test("A session's later turns and rewinds decode with its cached embeddings; other sessions encode")

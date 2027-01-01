@@ -10,35 +10,58 @@ import ImageIO
 
 /// Shared CGImage conversion utilities for diffusion and other vision pipelines.
 public enum CGImageUtils {
-    /// Load and decode the first image in a file into a `CGImage`. Expands a leading `~`.
+    /// Load and decode the first image in a file into a `CGImage`, turned upright by its EXIF
+    /// orientation. Expands a leading `~`.
     ///
     /// Throws `ImagePreprocessorError.loadFailed` when the file cannot be opened or decoded.
     public static func load(from path: String) throws -> CGImage {
         try load(from: URL(fileURLWithPath: NSString(string: path).expandingTildeInPath))
     }
 
-    /// Load and decode the first image at `url` into a `CGImage`.
+    /// Load and decode the first image at `url` into a `CGImage`, turned upright by its EXIF
+    /// orientation.
     ///
     /// Throws `ImagePreprocessorError.loadFailed` when the file cannot be opened or decoded.
     public static func load(from url: URL) throws -> CGImage {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let image = uprightImage(from: source)
         else {
             throw ImagePreprocessorError.loadFailed(url)
         }
         return image
     }
 
-    /// Decode the first image in `data` (any format ImageIO reads) into a `CGImage`.
+    /// Decode the first image in `data` (any format ImageIO reads) into a `CGImage`, turned upright
+    /// by its EXIF orientation.
     ///
     /// Throws `ImagePreprocessorError.decodeFailed` when the data cannot be decoded.
     public static func load(data: Data) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            let image = uprightImage(from: source)
         else {
             throw ImagePreprocessorError.decodeFailed
         }
         return image
+    }
+
+    /// The first image of `source`, turned upright by its EXIF orientation.
+    ///
+    /// `CGImageSourceCreateImageAtIndex` returns the pixels as stored, which for a photo taken with
+    /// the phone upright is on its side.
+    private static func uprightImage(from source: CGImageSource) -> CGImage? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            let orientation = properties[kCGImagePropertyOrientation] as? Int, (2...8).contains(orientation),
+            let width = properties[kCGImagePropertyPixelWidth] as? Int,
+            let height = properties[kCGImagePropertyPixelHeight] as? Int
+        else { return CGImageSourceCreateImageAtIndex(source, 0, nil) }
+        // The maximum pixel size makes the "thumbnail" the full-size image. Without it, ImageIO scales
+        // a JPEG or PNG down to 10000 pixels on the longer side.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     /// Resize a CGImage to `side × side` using CGContext with high-quality interpolation.
