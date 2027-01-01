@@ -1154,9 +1154,11 @@ func tokenizeMessages(
             }
         } else if role == "assistant", let calls = msg.toolCalls, !calls.isEmpty {
             templateMessage["tool_calls"] = calls.map { call in
-                TemplateValues.toolCall(
-                    id: toolCallDetection?.templateCallId(call.id) ?? call.id, name: call.function.name,
-                    arguments: call.function.arguments)
+                let id = toolCallDetection?.templateCallId(call.id) ?? call.id
+                guard let arguments = orderedTemplateArguments(call.function.arguments) else {
+                    return TemplateValues.toolCall(id: id, name: call.function.name, arguments: call.function.arguments)
+                }
+                return TemplateValues.toolCall(id: id, name: call.function.name, arguments: arguments)
             }
             templateMessage["content"] = render(msg.content)
         } else {
@@ -1180,14 +1182,26 @@ func tokenizeMessages(
         return spec
     }
 
+    // The tools as the client wrote them, when every tool came with its text. `toolSpecs` are Swift
+    // dictionaries, which reach the template with their keys sorted.
+    var writtenTools = tools?.written?.compactMap(orderedTemplateTool)
+    if writtenTools?.isEmpty == true || writtenTools?.count != tools?.count { writtenTools = nil }
+
     // Phi-family templates read tools from a system message's `tools` key, not the top-level
     // `tools` variable. Attach the specs there (and synthesize a system message if none exists)
     // only for that dialect, so top-level-`tools` families (e.g. Qwen3) are not perturbed.
-    templateMessages = injectToolsIntoSystemMessageIfNeeded(
-        templateMessages, toolSpecs: toolSpecs, detection: toolCallDetection)
+    if toolCallDetection?.toolsInSystemMessage == true, let writtenTools {
+        templateMessages = applyToolsToSystemMessage(templateMessages, toolsJSON: OrderedJSON.array(writtenTools).text)
+    } else {
+        templateMessages = injectToolsIntoSystemMessageIfNeeded(
+            templateMessages, toolSpecs: toolSpecs, detection: toolCallDetection)
+    }
 
     do {
-        let additionalContext = ReasoningEffort.templateContext(reasoningEffort)
+        var additionalContext = ReasoningEffort.templateContext(reasoningEffort)
+        if let writtenTools {
+            additionalContext["tools"] = Value.array(writtenTools.map(\.templateValue))
+        }
         let tokens = try tokenizer.applyChatTemplate(
             messages: templateMessages, tools: toolSpecs,
             additionalContext: additionalContext.isEmpty ? nil : additionalContext)
@@ -1352,6 +1366,56 @@ func buildStopSequences(
         additionalSequences: additionalSequences,
         additionalEosTokenIds: additionalEosTokenIds
     )
+}
+
+// MARK: - Template values in the client's order
+
+extension OrderedJSON {
+    /// The value as a chat template takes it: an object's keys in the order they were written, and
+    /// each number an integer or a float as written.
+    var templateValue: Value {
+        switch self {
+        case .object(let members):
+            var object = OrderedDictionary<ObjectKey, Value>(minimumCapacity: members.count)
+            for member in members { object[.string(member.key)] = member.value.templateValue }
+            return .object(object)
+        case .array(let elements): return .array(elements.map(\.templateValue))
+        case .string(let string): return .string(string)
+        case .integer(let integer): return .int(integer)
+        case .number(let number): return .double(number)
+        case .bool(let bool): return .boolean(bool)
+        case .null: return .null
+        }
+    }
+}
+
+/// A tool definition as the client wrote it, `written`, for a chat template's tools. A client
+/// sends the same text on every request, so the rendered tools stay the same and a prompt's prefix
+/// can be reused.
+///
+/// A function with no description, or a null one, gets an empty one, for templates that write it
+/// without checking, and null parameters are left out: both as in the tool built from the decoded
+/// values. Nil when `written` is not an object with a `function` object.
+func orderedTemplateTool(_ written: OrderedJSON) -> OrderedJSON? {
+    guard case .object(let tool) = written, case .object(var function)? = written["function"] else { return nil }
+    function.removeAll { $0.key == "parameters" && $0.value == .null }
+    let description = OrderedJSON.Member(key: "description", value: .string(""))
+    if let index = function.firstIndex(where: { $0.key == "description" }) {
+        if function[index].value == .null { function[index] = description }
+    } else {
+        function.append(description)
+    }
+    return .object(
+        tool.map { $0.key == "function" ? OrderedJSON.Member(key: $0.key, value: .object(function)) : $0 })
+}
+
+/// A past tool call's `arguments` string as the value it encodes, an object's keys in the client's
+/// order. Nil when `TemplateValues.toolCall(id:name:arguments:)` should read the string itself: it
+/// is empty or not JSON, repeats a key, or nests too deep.
+func orderedTemplateArguments(_ json: String) -> Value? {
+    // The reader does not validate, and these are a client's words, not a decoded request's.
+    guard TemplateValues.arguments(json) != nil else { return nil }
+    return OrderedJSON(json, maxDepth: TemplateValues.maxArgumentDepth)?.templateValue
 }
 
 // MARK: - Sampling options

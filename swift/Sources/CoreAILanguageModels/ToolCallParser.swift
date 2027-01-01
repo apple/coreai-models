@@ -493,7 +493,8 @@ public struct ToolCallDetection: Sendable {
 /// leading one. Gate the call on `toolsInSystemMessage` so top-level-`tools` families (e.g. Qwen3)
 /// are not perturbed by a synthetic system message.
 /// Serializes tool specs to a JSON string for the `applyToolsToSystemMessage` injection.
-/// Keys are sorted so the server and FM paths produce identical output.
+/// Keys are sorted, so the same tools always give the same text. llm-server writes the client's order
+/// itself when it has the request's text.
 public func toolsJSONForSystemMessage(_ toolSpecs: [[String: any Sendable]]) -> String? {
     guard
         let data = try? JSONSerialization.data(withJSONObject: toolSpecs, options: [.sortedKeys]),

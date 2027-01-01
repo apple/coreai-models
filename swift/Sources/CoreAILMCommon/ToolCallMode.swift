@@ -68,12 +68,14 @@ extension ChatCompletionRequest {
                 throw ServerError.badRequest(#"tool_choice "required" needs at least one tool in tools"#)
             }
             try requireForcedToolChoiceAllowed(#"tool_choice "required""#)
-            let calls = try tools.enumerated().map { try ToolCallSchema.call(for: $1.function, index: $0) }
+            let written = tools.written
+            let calls = try tools.enumerated().map {
+                try ToolCallSchema.call(for: $1.function, written: written?[$0], index: $0)
+            }
             let schemas = calls.map(\.schema)
             let one = schemas.count == 1 ? schemas[0] : #"{"anyOf":["# + schemas.joined(separator: ",") + "]}"
             let schema = parallelToolCalls ?? true ? #"{"type":"array","items":"# + one + #","minItems":1}"# : one
-            let defs = calls.reduce(into: [String: Any]()) { all, call in all.merge(call.defs) { first, _ in first } }
-            return .forced(schema: try ToolCallSchema.withDefs(schema, defs))
+            return .forced(schema: ToolCallSchema.withDefs(schema, calls.flatMap(\.defs)))
         case .function(let name):
             guard let index = tools.firstIndex(where: { $0.function.name == name }) else {
                 if tools.isEmpty {
@@ -85,8 +87,9 @@ extension ChatCompletionRequest {
                     #"tool_choice names function ""# + name + #"", which is not in tools ("# + names + ")")
             }
             try requireForcedToolChoiceAllowed(#"tool_choice function ""# + name + #"""#)
-            let call = try ToolCallSchema.call(for: tools[index].function, index: index)
-            return .forced(schema: try ToolCallSchema.withDefs(call.schema, call.defs))
+            let call = try ToolCallSchema.call(
+                for: tools[index].function, written: tools.written?[index], index: index)
+            return .forced(schema: ToolCallSchema.withDefs(call.schema, call.defs))
         }
     }
 
@@ -107,11 +110,17 @@ enum ToolCallSchema {
     /// schema: a `$ref` is a JSON pointer from the root, and the parameters are no longer the root. `index`
     /// keeps the names of different tools apart. Throws `ServerError.badRequest` when `parameters` is not an
     /// object schema.
-    static func call(for function: FunctionDefinition, index: Int) throws -> (schema: String, defs: [String: Any]) {
+    ///
+    /// The grammar takes a call's arguments in the order of the schema's properties. `written`, the tool as
+    /// the client wrote it, gives the order the prompt shows; without it the keys are sorted, as the prompt
+    /// then has them.
+    static func call(
+        for function: FunctionDefinition, written: OrderedJSON? = nil, index: Int
+    ) throws -> (schema: String, defs: [OrderedJSON.Member]) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let name = String(decoding: try encoder.encode(function.name), as: UTF8.self)
-        var defs: [String: Any] = [:]
+        var defs: [OrderedJSON.Member] = []
         let arguments: String
         switch function.parameters {
         case nil, .null?:
@@ -127,11 +136,11 @@ enum ToolCallSchema {
                         #"tools: the parameters of function ""# + function.name + #"" must be an object schema"#)
                 }
             }
-            let hoisted = hoistDefinitions(members.mapValues { $0.asJSONObject() }, prefix: "tool\(index)")
+            var parameters = OrderedJSON(sortingKeysOf: .object(members))
+            if let ordered = written?["function"]?["parameters"], case .object = ordered { parameters = ordered }
+            let hoisted = hoistDefinitions(parameters, prefix: "tool\(index)")
             defs = hoisted.defs
-            let data = try JSONSerialization.data(
-                withJSONObject: hoisted.schema, options: [.sortedKeys, .withoutEscapingSlashes])
-            arguments = String(decoding: data, as: UTF8.self)
+            arguments = hoisted.schema.text
         case .string?, .number?, .bool?, .array?:
             throw ServerError.badRequest(
                 #"tools: the parameters of function ""# + function.name + #"" are not a JSON object"#)
@@ -144,10 +153,9 @@ enum ToolCallSchema {
 
     /// `schema` (a JSON object) with `defs` added as its root `$defs`, or `schema` unchanged when there are
     /// no definitions.
-    static func withDefs(_ schema: String, _ defs: [String: Any]) throws -> String {
+    static func withDefs(_ schema: String, _ defs: [OrderedJSON.Member]) -> String {
         guard !defs.isEmpty, schema.hasSuffix("}") else { return schema }
-        let data = try JSONSerialization.data(withJSONObject: defs, options: [.sortedKeys, .withoutEscapingSlashes])
-        return schema.dropLast() + #","$defs":"# + String(decoding: data, as: UTF8.self) + "}"
+        return schema.dropLast() + #","$defs":"# + OrderedJSON.object(defs).text + "}"
     }
 
     /// Moves `$defs` and `definitions` out of `parameters` and points every local `$ref` at the moved copy.
@@ -155,14 +163,19 @@ enum ToolCallSchema {
     /// The moved definitions are named `<prefix>_<name>` (from `$defs`) and `<prefix>-<name>` (from
     /// `definitions`). A `$ref` to the parameters themselves (`#` or `#/...`) points at a copy of them named
     /// `<prefix>`. The three forms cannot collide.
-    private static func hoistDefinitions(_ parameters: [String: Any], prefix: String) -> (
-        schema: [String: Any], defs: [String: Any]
+    private static func hoistDefinitions(_ parameters: OrderedJSON, prefix: String) -> (
+        schema: OrderedJSON, defs: [OrderedJSON.Member]
     ) {
-        var schema = parameters
-        var defs: [String: Any] = [:]
-        for (key, separator) in [("$defs", "_"), ("definitions", "-")] {
-            for (name, value) in schema.removeValue(forKey: key) as? [String: Any] ?? [:] {
-                defs[prefix + separator + name] = value
+        var kept: [OrderedJSON.Member] = []
+        var defs: [OrderedJSON.Member] = []
+        if case .object(let members) = parameters {
+            for member in members {
+                guard let separator = ["$defs": "_", "definitions": "-"][member.key] else {
+                    kept.append(member)
+                    continue
+                }
+                guard case .object(let definitions) = member.value else { continue }
+                defs += definitions.map { .init(key: prefix + separator + $0.key, value: $0.value) }
             }
         }
         var refersToRoot = false
@@ -174,22 +187,23 @@ enum ToolCallSchema {
             refersToRoot = true
             return "#/$defs/" + prefix + ref.dropFirst(1)
         }
-        func rewrite(_ value: Any) -> Any {
-            if let object = value as? [String: Any] {
-                return object.reduce(into: [String: Any]()) { result, member in
-                    if member.key == "$ref", let target = member.value as? String {
-                        result[member.key] = ref(target)
-                    } else {
-                        result[member.key] = rewrite(member.value)
-                    }
-                }
+        func rewrite(_ value: OrderedJSON) -> OrderedJSON {
+            switch value {
+            case .object(let members):
+                return .object(
+                    members.map { member in
+                        if member.key == "$ref", case .string(let target) = member.value {
+                            return .init(key: member.key, value: .string(ref(target)))
+                        }
+                        return .init(key: member.key, value: rewrite(member.value))
+                    })
+            case .array(let elements): return .array(elements.map(rewrite))
+            case .string, .integer, .number, .bool, .null: return value
             }
-            if let array = value as? [Any] { return array.map(rewrite) }
-            return value
         }
-        schema = rewrite(schema) as? [String: Any] ?? schema
-        defs = defs.mapValues(rewrite)
-        if refersToRoot { defs[prefix] = schema }
+        let schema = rewrite(.object(kept))
+        defs = defs.map { .init(key: $0.key, value: rewrite($0.value)) }
+        if refersToRoot { defs.append(.init(key: prefix, value: schema)) }
         return (schema, defs)
     }
 }

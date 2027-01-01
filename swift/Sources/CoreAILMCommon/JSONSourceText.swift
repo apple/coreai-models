@@ -40,6 +40,19 @@ enum JSONSourceText {
         return String(decoding: bytes[range], as: UTF8.self)
     }
 
+    /// The text of each element of the array at `path` in `json`, in order, found as ``text(at:in:)``
+    /// finds a value. Nil when the value there is not an array. The document is read once, however
+    /// many elements the array has.
+    static func elementTexts(at path: [any CodingKey], in json: Data) -> [String]? {
+        var bytes = [UInt8](json)
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes.removeFirst(3) }
+        var scanner = Scanner(bytes: bytes)
+        scanner.skipWhitespace()
+        guard let range = scanner.find(path[...], depth: 0) else { return nil }
+        scanner.index = range.lowerBound
+        return scanner.elementRanges(depth: path.count)?.map { String(decoding: bytes[$0], as: UTF8.self) }
+    }
+
     /// A JSON decoder whose decoding has `json` to hand as its source text.
     static func decoder(for json: Data) -> JSONDecoder {
         let decoder = JSONDecoder()
@@ -50,7 +63,7 @@ enum JSONSourceText {
     /// The bytes JSON counts as whitespace.
     static let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
 
-    private struct Scanner {
+    fileprivate struct Scanner {
         let bytes: [UInt8]
         var index = 0
 
@@ -74,6 +87,90 @@ enum JSONSourceText {
             guard depth < JSONSourceText.maxDepth, index < bytes.count else { return nil }
             if at("{") { return findMember(key.stringValue, rest: path.dropFirst(), depth: depth + 1) }
             return nil
+        }
+
+        /// The range of each element of the array starting at `index`.
+        mutating func elementRanges(depth: Int) -> [Range<Int>]? {
+            guard at("["), depth < JSONSourceText.maxDepth else { return nil }
+            index += 1
+            var ranges: [Range<Int>] = []
+            while true {
+                skipWhitespace()
+                if at("]") { return ranges }
+                let start = index
+                guard skipValue(depth: depth + 1) else { return nil }
+                ranges.append(start..<index)
+                skipWhitespace()
+                if at(",") {
+                    index += 1
+                } else if !at("]") {
+                    return nil
+                }
+            }
+        }
+
+        /// The value starting at `index`, moving past it. Nil for a key repeated in an object, a value
+        /// nested deeper than `maxDepth`, and text that is not a value.
+        mutating func orderedValue(depth: Int, maxDepth: Int) -> OrderedJSON? {
+            skipWhitespace()
+            if at("\"") { return stringRange().flatMap(unescaped).map(OrderedJSON.string) }
+            if at("{") {
+                guard depth < maxDepth else { return nil }
+                index += 1
+                var members: [OrderedJSON.Member] = []
+                var keys: Set<String> = []
+                while true {
+                    skipWhitespace()
+                    if at("}") {
+                        index += 1
+                        return .object(members)
+                    }
+                    guard let key = stringRange().flatMap(unescaped), keys.insert(key).inserted else { return nil }
+                    skipWhitespace()
+                    guard at(":") else { return nil }
+                    index += 1
+                    guard let value = orderedValue(depth: depth + 1, maxDepth: maxDepth) else { return nil }
+                    members.append(OrderedJSON.Member(key: key, value: value))
+                    skipWhitespace()
+                    if at(",") {
+                        index += 1
+                    } else if !at("}") {
+                        return nil
+                    }
+                }
+            }
+            if at("[") {
+                guard depth < maxDepth else { return nil }
+                index += 1
+                var elements: [OrderedJSON] = []
+                while true {
+                    skipWhitespace()
+                    if at("]") {
+                        index += 1
+                        return .array(elements)
+                    }
+                    guard let value = orderedValue(depth: depth + 1, maxDepth: maxDepth) else { return nil }
+                    elements.append(value)
+                    skipWhitespace()
+                    if at(",") {
+                        index += 1
+                    } else if !at("]") {
+                        return nil
+                    }
+                }
+            }
+            let start = index
+            guard skipValue(depth: depth) else { return nil }
+            let text = String(decoding: bytes[start..<index], as: UTF8.self)
+            switch text {
+            case "true": return .bool(true)
+            case "false": return .bool(false)
+            case "null": return .null
+            default:
+                if let integer = Int(text) { return .integer(integer) }
+                // A number past Double's range reads as infinity, which is no JSON value.
+                return Double(text).flatMap { $0.isFinite ? .number($0) : nil }
+            }
         }
 
         private mutating func findMember(
@@ -185,8 +282,130 @@ enum JSONSourceText {
     }
 }
 
+/// A JSON value read from its text, with what a decoded value loses: the order of an object's keys,
+/// and whether a number was written as an integer. Hugging Face's `apply_chat_template` passes a
+/// tool definition and a past call's arguments to the chat template with both, so llm-server reads
+/// them this way.
+package indirect enum OrderedJSON: Equatable, Sendable {
+    case object([Member])
+    case array([OrderedJSON])
+    case string(String)
+    case integer(Int)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    package struct Member: Equatable, Sendable {
+        package let key: String
+        package let value: OrderedJSON
+
+        package init(key: String, value: OrderedJSON) {
+            self.key = key
+            self.value = value
+        }
+    }
+
+    /// Reads `text`, JSON that `JSONDecoder` accepts; like ``JSONSourceText``, this does not validate
+    /// it. Nil when an object repeats a key, since a decoder could have kept either member, when the
+    /// text nests deeper than `maxDepth`, and when it is not one value.
+    package init?(_ text: String, maxDepth: Int) {
+        var scanner = JSONSourceText.Scanner(bytes: Array(text.utf8))
+        guard let value = scanner.orderedValue(depth: 0, maxDepth: maxDepth) else { return nil }
+        scanner.skipWhitespace()
+        guard scanner.index == scanner.bytes.count else { return nil }
+        self = value
+    }
+
+    /// A decoded value, which has no key order, with its keys sorted, as a chat template gets them.
+    init(sortingKeysOf value: JSONValue) {
+        switch value {
+        case .object(let members):
+            self = .object(
+                members.sorted { $0.key < $1.key }
+                    .map { Member(key: $0.key, value: OrderedJSON(sortingKeysOf: $0.value)) })
+        case .array(let elements): self = .array(elements.map(OrderedJSON.init(sortingKeysOf:)))
+        case .string(let string): self = .string(string)
+        case .number(let number): self = Int(exactly: number).map(OrderedJSON.integer) ?? .number(number)
+        case .bool(let bool): self = .bool(bool)
+        case .null: self = .null
+        }
+    }
+
+    /// The member `key` of an object. Nil when there is none, and for any other value.
+    package subscript(key: String) -> OrderedJSON? {
+        guard case .object(let members) = self else { return nil }
+        return members.first { $0.key == key }?.value
+    }
+
+    /// The value as JSON text without spaces, each object's keys in their order.
+    package var text: String {
+        var text = ""
+        write(into: &text)
+        return text
+    }
+
+    /// Appends ``text`` to `text`. One buffer for the whole value: a string built per level and copied
+    /// into its parent would cost the size times the depth.
+    private func write(into text: inout String) {
+        switch self {
+        case .object(let members):
+            text += "{"
+            for (index, member) in members.enumerated() {
+                if index > 0 { text += "," }
+                Self.write(member.key, into: &text)
+                text += ":"
+                member.value.write(into: &text)
+            }
+            text += "}"
+        case .array(let elements):
+            text += "["
+            for (index, element) in elements.enumerated() {
+                if index > 0 { text += "," }
+                element.write(into: &text)
+            }
+            text += "]"
+        case .string(let string): Self.write(string, into: &text)
+        case .integer(let integer): text += String(integer)
+        case .number(let number): text += "\(number)"
+        case .bool(let bool): text += bool ? "true" : "false"
+        case .null: text += "null"
+        }
+    }
+
+    private static func write(_ string: String, into text: inout String) {
+        text += "\""
+        for scalar in string.unicodeScalars {
+            switch scalar {
+            case "\"": text += "\\\""
+            case "\\": text += "\\\\"
+            case _ where scalar.value < 0x20:
+                let digits = String(scalar.value, radix: 16)
+                text += "\\u" + String(repeating: "0", count: 4 - digits.count) + digits
+            default: text.unicodeScalars.append(scalar)
+            }
+        }
+        text += "\""
+    }
+}
+
+extension ToolDefinition {
+    /// Deepest nesting of a tool read as the client wrote it.
+    package static let maxWrittenDepth = 128
+}
+
+extension [ToolDefinition] {
+    /// The tools as the client wrote them, each object's keys in its order, for the prompt and for a
+    /// forced call's schema, so both show the parameters in one order. Nil when a tool has no
+    /// `sourceText`, repeats a key or nests deeper than ``ToolDefinition/maxWrittenDepth``: the
+    /// decoded tools, whose keys are sorted, are then used for all of them.
+    package var written: [OrderedJSON]? {
+        let written = compactMap { $0.sourceText.flatMap { OrderedJSON($0, maxDepth: ToolDefinition.maxWrittenDepth) } }
+        return written.count == count ? written : nil
+    }
+}
+
 extension ChatCompletionRequest {
-    /// Decodes a request body, keeping each `json_schema`'s text as the client wrote it.
+    /// Decodes a request body, keeping each `json_schema`'s and each tool's text as the client wrote it.
     package init(json: Data) throws {
         self = try JSONSourceText.decoder(for: json).decode(Self.self, from: json)
     }

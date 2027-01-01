@@ -206,7 +206,7 @@ struct ToolCallDialectTests {
         #expect(call?.args == #"{"a":1}"#)
     }
 
-    // toolsJSONForSystemMessage serializes with sorted keys so server and FM paths match.
+    // Specs are Swift dictionaries, so sorting is what makes the same tools give the same text.
     @Test("toolsJSONForSystemMessage serializes tool specs with sorted keys")
     func toolsJSONSortedKeys() {
         let specs: [[String: any Sendable]] = [

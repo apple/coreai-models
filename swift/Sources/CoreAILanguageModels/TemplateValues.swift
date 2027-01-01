@@ -22,8 +22,14 @@ package enum TemplateValues {
     /// deeper than ``maxArgumentDepth``, stay the string they came as.
     package static func toolCall(id: String, name: String, arguments: String) -> Value {
         let parsed = arguments.allSatisfy(\.isWhitespace) ? .object([:]) : Self.arguments(arguments)
+        return toolCall(id: id, name: name, arguments: parsed ?? .string(arguments))
+    }
+
+    /// A past tool call whose arguments the caller has read itself: llm-server passes them with
+    /// their keys in the client's order, as Hugging Face's `apply_chat_template` does.
+    package static func toolCall(id: String, name: String, arguments: Value) -> Value {
         let function: OrderedDictionary<String, Value> = [
-            "name": .string(name), "arguments": parsed ?? .string(arguments),
+            "name": .string(name), "arguments": arguments,
         ]
         let call: OrderedDictionary<String, Value> = [
             "id": .string(id), "type": .string("function"), "function": .object(function),
@@ -43,11 +49,11 @@ package enum TemplateValues {
     /// The deepest nesting of arrays and objects decoded. Decoding recurses once per level, and
     /// templates render on Swift concurrency threads, whose stacks are small; real tool arguments
     /// nest a few levels.
-    static let maxArgumentDepth = 128
+    package static let maxArgumentDepth = 128
 
     /// A tool call's `arguments` string as the value it encodes. Nil when it is not JSON or nests
     /// deeper than ``maxArgumentDepth``.
-    static func arguments(_ json: String) -> Value? {
+    package static func arguments(_ json: String) -> Value? {
         guard nestingDepth(of: json) <= maxArgumentDepth else { return nil }
         return try? JSONDecoder().decode(Value.self, from: Data(json.utf8))
     }

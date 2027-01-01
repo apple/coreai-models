@@ -82,7 +82,7 @@ struct ToolChoiceTests {
         let treeTool =
             ##"{"type":"function","function":{"name":"tree","parameters":{"type":"object","properties":{"name":{"type":"string"},"children":{"type":"array","items":{"$ref":"#"}}},"required":["name","children"]}}}"##
         let tree = #","tool_choice":{"type":"function","function":{"name":"tree"}}"#
-        // Keys in the parameters' sorted order (a known limit: they are re-encoded sorted).
+        // Keys in the parameters' sorted order: this request is decoded without its text.
         let nested = #"{"name": "tree", "arguments": {"children": [{"children": [], "name": "b"}], "name": "a"}}"#
         #expect(try accepts(tree, nested, tools: treeTool))
         #expect(
@@ -92,6 +92,25 @@ struct ToolChoiceTests {
         let draft7Tool =
             ##"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"$ref":"#/definitions/City"}},"definitions":{"City":{"type":"string"}}}}}"##
         #expect(try accepts(named, call, tools: draft7Tool))
+    }
+
+    @Test("A forced call takes its arguments in the order the client wrote the parameters, as the prompt shows them")
+    func argumentsInTheClientsOrder() throws {
+        let tool =
+            #"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"unit":{"type":"string"},"city":{"type":"string"}},"required":["unit","city"]}}}"#
+        let body =
+            #"{"messages":[{"role":"user","content":"Hi"}],"tools":[\#(tool)],"tool_choice":"required","parallel_tool_calls":false}"#
+        let schema = try #require(try ChatCompletionRequest(json: Data(body.utf8)).toolCallMode().forcedSchema)
+        let vocabulary = (32...126).map { String(UnicodeScalar(UInt8($0))) }
+        func accepts(_ reply: String) throws -> Bool {
+            var session = try ConstrainedGenerationSession(jsonSchema: schema, vocabulary: vocabulary, vocabType: .raw)
+            for character in reply {
+                guard session.acceptToken(Int32(character.asciiValue!) - 32) else { return false }
+            }
+            return true
+        }
+        #expect(try accepts(#"{"name": "get_weather", "arguments": {"unit": "C", "city": "Paris"}}"#))
+        #expect(try !accepts(#"{"name": "get_weather", "arguments": {"city": "Paris", "unit": "C"}}"#))
     }
 
     @Test("chatReply: forced JSON becomes calls, cut-off JSON stays content")
