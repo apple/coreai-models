@@ -298,6 +298,11 @@ package indirect enum OrderedJSON: Equatable, Sendable {
     package struct Member: Equatable, Sendable {
         package let key: String
         package let value: OrderedJSON
+
+        package init(key: String, value: OrderedJSON) {
+            self.key = key
+            self.value = value
+        }
     }
 
     /// Reads `text`, JSON that `JSONDecoder` accepts; like ``JSONSourceText``, this does not validate
@@ -334,29 +339,52 @@ package indirect enum OrderedJSON: Equatable, Sendable {
 
     /// The value as JSON text without spaces, each object's keys in their order.
     package var text: String {
+        var text = ""
+        write(into: &text)
+        return text
+    }
+
+    /// Appends ``text`` to `text`. One buffer for the whole value: a string built per level and copied
+    /// into its parent would cost the size times the depth.
+    private func write(into text: inout String) {
         switch self {
         case .object(let members):
-            let written = members.map { OrderedJSON.string($0.key).text + ":" + $0.value.text }
-            return "{" + written.joined(separator: ",") + "}"
-        case .array(let elements): return "[" + elements.map(\.text).joined(separator: ",") + "]"
-        case .string(let string):
-            var text = "\""
-            for scalar in string.unicodeScalars {
-                switch scalar {
-                case "\"": text += "\\\""
-                case "\\": text += "\\\\"
-                case _ where scalar.value < 0x20:
-                    let digits = String(scalar.value, radix: 16)
-                    text += "\\u" + String(repeating: "0", count: 4 - digits.count) + digits
-                default: text.unicodeScalars.append(scalar)
-                }
+            text += "{"
+            for (index, member) in members.enumerated() {
+                if index > 0 { text += "," }
+                Self.write(member.key, into: &text)
+                text += ":"
+                member.value.write(into: &text)
             }
-            return text + "\""
-        case .integer(let integer): return String(integer)
-        case .number(let number): return "\(number)"
-        case .bool(let bool): return bool ? "true" : "false"
-        case .null: return "null"
+            text += "}"
+        case .array(let elements):
+            text += "["
+            for (index, element) in elements.enumerated() {
+                if index > 0 { text += "," }
+                element.write(into: &text)
+            }
+            text += "]"
+        case .string(let string): Self.write(string, into: &text)
+        case .integer(let integer): text += String(integer)
+        case .number(let number): text += "\(number)"
+        case .bool(let bool): text += bool ? "true" : "false"
+        case .null: text += "null"
         }
+    }
+
+    private static func write(_ string: String, into text: inout String) {
+        text += "\""
+        for scalar in string.unicodeScalars {
+            switch scalar {
+            case "\"": text += "\\\""
+            case "\\": text += "\\\\"
+            case _ where scalar.value < 0x20:
+                let digits = String(scalar.value, radix: 16)
+                text += "\\u" + String(repeating: "0", count: 4 - digits.count) + digits
+            default: text.unicodeScalars.append(scalar)
+            }
+        }
+        text += "\""
     }
 }
 

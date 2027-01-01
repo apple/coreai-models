@@ -132,6 +132,39 @@ struct ChatTemplateRenderingTests {
                 """)
     }
 
+    @Test("A template that reads the tools from the system message gets them in the client's key order too")
+    func toolsInTheSystemMessage() async throws {
+        let body = #"""
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}],
+             "tools": [{"type": "function", "function": {"name": "get_weather", "parameters":
+               {"type": "object", "properties": {"unit": {"type": "string"}, "city": {"type": "string"}}}}}]}
+            """#
+        let directory = try ByteLevelTokenizerFixture.directory(
+            chatTemplate: "{% for message in messages %}{% if message['tools'] %}{{ message['tools'] }}{% endif %}"
+                + "[{{ message['role'] }}]{{ message['content'] }}{% endfor %}")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+        let phi = ToolCallDetection(
+            openMarker: "<|tool_call|>", closeMarker: "<|/tool_call|>", format: .json, toolsInSystemMessage: true)
+        func prompt(_ request: ChatCompletionRequest) throws -> String {
+            tokenizer.decode(
+                tokens: try tokenizeMessages(
+                    request.messages, tools: request.tools, tokenizer: tokenizer, toolCallDetection: phi))
+        }
+
+        #expect(
+            try prompt(ChatCompletionRequest(json: Data(body.utf8)))
+                == #"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","#
+                + #""properties":{"unit":{"type":"string"},"city":{"type":"string"}}},"description":""}}]"#
+                + "[system][user]Hi")
+        // Without the request's text the keys are sorted, as the forced schema then has them.
+        #expect(
+            try prompt(JSONDecoder().decode(ChatCompletionRequest.self, from: Data(body.utf8)))
+                == #"[{"function":{"description":"","name":"get_weather","parameters":{"properties":"#
+                + #"{"city":{"type":"string"},"unit":{"type":"string"}},"type":"object"}},"type":"function"}]"#
+                + "[system][user]Hi")
+    }
+
     @Test(
         "A null description becomes an empty one, null parameters are left out; a repeated key falls back to the decoded tools"
     )
