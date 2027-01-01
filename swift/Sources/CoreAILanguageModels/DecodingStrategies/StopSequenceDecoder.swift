@@ -8,26 +8,26 @@ import Tokenizers
 /// Decodes generated tokens to text and ends the reply at the first stop. Every loop that ends at
 /// more than an EOS token uses it, so they all stop at the same place.
 ///
-/// Stop strings match the decoded text, whatever tokens the model wrote them with, and so do token
-/// sequences longer than one token. Single tokens (EOS) match by ID: a reply can spell out the text of
-/// one without ending there.
+/// Stop strings match the decoded text, whatever tokens the model wrote them with. Token sequences
+/// match by ID: a reply can spell out the text of one without ending there, and the text of a
+/// sequence decoded on its own is not always the text it has inside a reply.
 ///
 /// After each `append(_:)`, call `nextResult()` until it returns nil. At the end of the reply, do the
 /// same with `flush()`.
 package struct StopSequenceDecoder: Sendable {
     private let tokenizer: any Tokenizer
-    /// The stops matched by ID: single tokens, and sequences that do not decode to whole characters.
     private let idStops: StopSequences
     /// UTF-8, because a stop can begin or end inside a Character: the "\n" of "\r\n", a combining mark.
     private let textStops: [[UInt8]]
     private let yieldsEmptyText: Bool
     private let tokenIds: TokenIdStore?
     private var decoder: StreamingTextDecoder
-    private var recentTokens: [Int32] = []
 
-    /// Tokens not returned yet, each with the text it added.
+    /// Tokens that can begin a stop sequence. They are decoded once they turn out not to.
+    private var pending: [InferenceOutput] = []
+    /// Decoded tokens not returned yet, each with the text it added.
     private var queue: [(output: InferenceOutput, text: String)] = []
-    /// How many tokens at the front of `queue` cannot be part of a stop.
+    /// How many tokens at the front of `queue` cannot be part of a stop string.
     private var safeCount = 0
     /// The text of the other tokens in `queue`.
     private var held: [UInt8] = []
@@ -43,19 +43,9 @@ package struct StopSequenceDecoder: Sendable {
     ///   - tokenIds: Records each token's ID when its result is returned, and the stop's IDs at the end.
     ///   - yieldsEmptyText: Return a result for a token that adds no text too.
     init(tokenizer: any Tokenizer, stops: StopSequences, tokenIds: TokenIdStore?, yieldsEmptyText: Bool = false) {
-        var ids: [[Int32]] = []
-        var texts = stops.texts
-        for sequence in stops.sequences {
-            let text = sequence.count > 1 ? tokenizer.decode(tokens: sequence.map(Int.init)) : ""
-            if text.isEmpty || text.unicodeScalars.contains("\u{FFFD}") {
-                ids.append(sequence)
-            } else {
-                texts.append(text)
-            }
-        }
         self.tokenizer = tokenizer
-        self.idStops = StopSequences(sequences: ids)
-        self.textStops = texts.map { Array($0.utf8) }
+        self.idStops = StopSequences(sequences: stops.sequences.filter { !$0.isEmpty })
+        self.textStops = stops.texts.map { Array($0.utf8) }
         self.yieldsEmptyText = yieldsEmptyText
         self.tokenIds = tokenIds
         self.decoder = StreamingTextDecoder(tokenizer: tokenizer)
@@ -63,15 +53,36 @@ package struct StopSequenceDecoder: Sendable {
 
     /// Adds a generated token. Returns the text of the stop it completes, or nil.
     package mutating func append(_ output: InferenceOutput) -> String? {
-        if idStops.maxLength > 0 {
-            recentTokens.append(output.tokenId)
-            if recentTokens.count > idStops.maxLength { recentTokens.removeFirst() }
-            if let stop = idStops.matchedSequence(recentTokens: recentTokens) {
-                appendStopToken(output.tokenId)
-                return tokenizer.decode(tokens: stop.map(Int.init))
-            }
+        pending.append(output)
+        let ids = pending.map(\.tokenId)
+        if let stop = idStops.matchedSequence(recentTokens: ids) {
+            // Tokens held before the sequence began are text, and can end in a stop string first.
+            if let earlier = decode(first: ids.count - stop.count) { return earlier }
+            stopTokens += pending.map(\.tokenId)
+            pending = []
+            return tokenizer.decode(tokens: stop.map(Int.init))
         }
+        // A mismatch can leave the start of another sequence: "aab" ends in "ab" for the stop "abc".
+        let start = ids.indices.first { start in
+            idStops.sequences.contains { $0.count > ids.count - start && $0.starts(with: ids[start...]) }
+        }
+        return decode(first: start ?? ids.count)
+    }
 
+    /// Decodes the first `count` tokens of `pending`, which no stop sequence can hold any more.
+    /// Returns the stop string their text completes; the tokens after it add only their IDs.
+    private mutating func decode(first count: Int) -> String? {
+        for _ in 0..<count {
+            guard let stop = decode(pending.removeFirst()) else { continue }
+            stopTokens += pending.map(\.tokenId)
+            pending = []
+            return stop
+        }
+        return nil
+    }
+
+    /// Adds a token's text. Returns the stop string it completes, or nil.
+    private mutating func decode(_ output: InferenceOutput) -> String? {
         let text = decoder.append(output.tokenId) ?? ""
         queue.append((output, text))
         let end = held.count
@@ -112,8 +123,9 @@ package struct StopSequenceDecoder: Sendable {
         return nil
     }
 
-    /// The rest of the reply once no more tokens follow: an unfinished stop string is ordinary text.
+    /// The rest of the reply once no more tokens follow: an unfinished stop is ordinary text.
     package mutating func flush() -> GenerationResult? {
+        _ = decode(first: pending.count)
         safeCount = queue.count
         held = []
         if let result = nextResult() { return result }
@@ -127,8 +139,10 @@ package struct StopSequenceDecoder: Sendable {
     /// early exit.
     mutating func recordRemainingIds() {
         for (output, _) in queue { tokenIds?.append(output.tokenId) }
+        for output in pending { tokenIds?.append(output.tokenId) }
         for token in stopTokens { tokenIds?.append(token) }
         queue = []
+        pending = []
         safeCount = 0
         stopTokens = []
     }

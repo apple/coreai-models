@@ -18,6 +18,17 @@ struct StopSequenceTests {
 
         #expect(stops.texts == ["\n\n", "END"])
         #expect(stops.sequences == [[2]])
+        #expect(stops.singleTokenStopIds == [2])
+    }
+
+    @Test("A stop string that is one token is also a stop token for a JSON-schema grammar")
+    func stopStringOfOneToken() {
+        // One token per byte; with special tokens the BOS would make "\n" two tokens.
+        let stops = buildStopSequences(
+            stop: ["\n", "END"], tokenizer: MockTokenizer(prependsBos: true), additionalEosTokenIds: [])
+
+        #expect(stops.texts == ["\n", "END"])
+        #expect(stops.singleTokenStopIds == [2, 10])
     }
 
     @Test("Without stop strings only the EOS tokens remain")

@@ -121,6 +121,34 @@ struct StopSequenceDecoderTests {
         #expect(reply.ids == spelled + end)
     }
 
+    @Test("A token sequence matches by ID: its text written with other tokens does not end the reply")
+    func sequenceByID() async throws {
+        let vocabulary = try await Vocabulary(["User", "SuperUser"])
+        let stop = vocabulary.ids("User") + vocabulary.ids(":")
+        let tokens =
+            vocabulary.ids("SuperUser") + vocabulary.ids(":") + vocabulary.ids(" ") + stop + vocabulary.ids("x")
+        let reply = decode(tokens, tokenizer: vocabulary.tokenizer, stops: StopSequences(sequences: [stop]))
+        #expect(reply.text == "SuperUser: ")
+        #expect(reply.stop == "User:")
+        #expect(reply.ids == Array(tokens.dropLast()))
+    }
+
+    @Test("Tokens held for a sequence that does not finish are text again, and can be part of a stop string")
+    func heldTokensAreText() async throws {
+        let vocabulary = try await Vocabulary(["<end>"])
+        let stops = StopSequences(sequences: [vocabulary.ids("abc")], texts: ["bx"])
+        let cut = decode(vocabulary.ids("abxy"), tokenizer: vocabulary.tokenizer, stops: stops)
+        #expect(cut.text == "a")
+        #expect(cut.stop == "bx")
+        #expect(cut.ids == vocabulary.ids("abx"))
+
+        // At the end of the reply too.
+        let whole = decode(vocabulary.ids("zab"), tokenizer: vocabulary.tokenizer, stops: stops)
+        #expect(whole.text == "zab")
+        #expect(whole.stop == nil)
+        #expect(whole.ids == vocabulary.ids("zab"))
+    }
+
     @Test("A stop with no text of its own still matches by ID")
     func sequenceWithoutText() {
         // MockTokenizer knows ids 0-255.
@@ -138,5 +166,17 @@ struct StopSequenceDecoderTests {
         #expect(stops.sequences == [[2], [7]])
         #expect(stops.count == 3 && !stops.isEmpty)
         #expect(!StopSequences(sequences: [], texts: ["END"]).isEmpty)
+    }
+
+    @Test("A grammar gets the stop strings that are one token, and no stop string is matched as text under it")
+    func constrainedStops() {
+        // MockTokenizer has one token per byte; with a BOS it would put one before each string.
+        let tokenizer = MockTokenizer(prependsBos: true)
+        let stops = StopSequences(for: tokenizer, texts: ["!", "END", "\u{2}", "!"], additionalEosTokenIds: [7])
+        #expect(stops.singleTokenStopIds == [2, 7, 33])
+        #expect(stops.constrained.sequences == [[2], [7], [33]])
+        #expect(stops.constrained.texts.isEmpty)
+        #expect(stops.sequences == [[2], [7]])
+        #expect(StopSequences(sequences: [[5, 6], [8]], texts: ["!"]).singleTokenStopIds == [8])
     }
 }

@@ -252,7 +252,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
 
     @Option(
         name: .customLong("stop-tokens"),
-        help: "Text that ends generation where it first appears in the reply. Can be specified multiple times."
+        help: ArgumentHelp(
+            "Text that ends generation where it first appears in the reply. Can be specified multiple times.",
+            discussion: "With --json-schema only text that is a single token applies, once the JSON is complete.")
     )
     var stopTokens: [String] = []
 
@@ -990,7 +992,9 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             "\nGenerating (speculative, drafter=\(drafterLabel), k=\(numDraftTokens)\(adaptive ? " adaptive" : ""), \(sampling.isGreedy ? "greedy" : "sampling T=\(temperature)"))...\n"
         )
 
-        var textDecoder = StopSequenceDecoder(tokenizer: tokenizer, stops: stopSequences)
+        // Under a grammar the stop strings are its stop tokens, not text to find inside the JSON.
+        var textDecoder = StopSequenceDecoder(
+            tokenizer: tokenizer, stops: constraint == nil ? stopSequences : stopSequences.constrained)
         var stopped = false
         let onToken: (Int32) -> Void = { token in
             stopped = textDecoder.append(InferenceOutput(tokenId: token)) != nil

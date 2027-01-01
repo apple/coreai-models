@@ -52,7 +52,8 @@ public struct ConstrainedDecodingStrategy: DecodingStrategy {
         options: InferenceOptions,
         decoderOptions: DecoderOptions
     ) async throws -> ConstrainedDecodedSequence {
-        let stopSequences = decoderOptions.stopSequences
+        // The grammar takes the stop strings it can: one matched as text could end the reply inside a value.
+        let stopSequences = decoderOptions.stopSequences.constrained
         CLILogger.log(
             "Starting constrained decoding strategy with schema",
             component: "ConstrainedDecodingStrategy"

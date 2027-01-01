@@ -87,7 +87,8 @@ When you change one, check and change its siblings in the same PR, or say why no
   (`CoreAISequentialEngine`, `StaticShapeEngine`, `CoreAIPipelinedEngine`) and the batched lane that
   `llm-server` uses (`SchedulerSession`, `BatchSessionAdapter`);
 - the decoding strategies (vanilla, constrained, pipelined constrained, `ConstrainedGenerator`) and
-  the speculative decoder. Stop strings go through `StopSequenceDecoder` in all of them;
+  the speculative decoder. Stops go through `StopSequenceDecoder` in all of them; under a grammar a
+  stop string applies only as one of its stop tokens (`StopSequences.constrained`);
 - `llm-server` and `llm-runner` (`swift/Sources/Tools/`) for anything both do with a request:
   tokenization, stop strings, sampling options;
 - the `metadata.json` writers in each exporter and the Swift readers `ModelBundle` and
@@ -98,7 +99,7 @@ When you change one, check and change its siblings in the same PR, or say why no
 ## Swift rules that have caused bugs
 
 - `tokenizer.encode(text:)` adds the tokenizer's special tokens (often a BOS). For text that is not a
-  whole prompt (forced or jump-forward text), use `encode(text:addSpecialTokens: false)`.
+  whole prompt (stop strings, forced or jump-forward text), use `encode(text:addSpecialTokens: false)`.
 - A request field that is decoded must be used or refused; do not decode and ignore it.
 - Prefer an exhaustive `switch` with no `default:` over the repo's own enums, so a new case does not
   compile until every place decides what it means.
