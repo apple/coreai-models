@@ -29,7 +29,7 @@ from coreai_models._constants import (
     MAIN_GRAPH_NAME,
     RECURRENT_STATES_NAME,
 )
-from coreai_models._hf import resolve_rope_theta
+from coreai_models._hf import is_default_rope_scaling, resolve_rope_theta
 from coreai_models.models.base import BaseForCausalLM, EagerState, TraceSpec
 from coreai_models.primitives.macos.cache import DeltaNetCache, KVCache
 from coreai_models.primitives.macos.mlp import MLP
@@ -58,6 +58,8 @@ class Attention(nn.Module):
         self.n_kv_heads = n_kv_heads = config.num_key_value_heads
         has_bias = config.attention_bias
 
+        if not is_default_rope_scaling(config):
+            raise ValueError(f"Unsupported RoPE scaling: {config.rope_parameters}")
         partial_rotary_factor = config.rope_parameters.get("partial_rotary_factor", 1.0)
 
         # Fused projection produces query | key | value | gate, in that order along

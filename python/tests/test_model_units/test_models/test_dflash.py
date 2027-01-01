@@ -5,6 +5,7 @@
 
 """Tests for DFlash speculative decoding: drafter shapes, hidden state extraction, fused target."""
 
+import pytest
 import torch
 
 from coreai_models.models.macos.muse_glimmer import (
@@ -15,6 +16,7 @@ from coreai_models.models.macos.muse_glimmer_drafter_dflash import (
     MuseGlimmerDFlashDrafterForCausalLM,
     dflash_draft_mask,
 )
+from coreai_models.models.macos.muse_glimmer_drafter_ring import DrafterRingModel
 from coreai_models.primitives.macos.cache import RingKVCache
 
 
@@ -45,6 +47,16 @@ def _make_small_config():
         layer_rope_theta=[500000.0, 500000.0, 500000.0, 0],
         target_layer_ids=[0, 2],
     )
+
+
+@pytest.mark.parametrize("rope_type", ["linear", "yarn"])
+@pytest.mark.parametrize("model_cls", [MuseGlimmerDFlashDrafterForCausalLM, DrafterRingModel])
+def test_rejects_scaled_rope(model_cls, rope_type):
+    """Both drafters build default RoPE, so a config that scales it must not load."""
+    config = _make_small_config()
+    config.rope_parameters = {"rope_type": rope_type, "rope_theta": 10000.0, "factor": 4.0}
+    with pytest.raises(ValueError, match=f"Unsupported RoPE scaling.*{rope_type}"):
+        model_cls(config)
 
 
 class TestDFlashDraftMask:

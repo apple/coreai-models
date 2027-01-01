@@ -1036,6 +1036,16 @@ class TestHuggingFaceParity:
         assert int(expected.argmax()) == int(actual.argmax())
 
 
+@pytest.mark.parametrize("rope_type", ["linear", "yarn"])
+@pytest.mark.parametrize("model_cls", [Qwen3_5ForCausalLMForiOS, Qwen3_5HostRoPEForCausalLMForiOS])
+def test_rejects_scaled_rope(model_cls, rope_type):
+    """Both the gather table and the host rows are default RoPE, so scaling must not load."""
+    cfg = tiny_config()
+    cfg.rope_parameters = {"rope_type": rope_type, "rope_theta": 10000.0, "factor": 4.0}
+    with pytest.raises(ValueError, match=f"Unsupported RoPE scaling.*{rope_type}"):
+        model_cls(cfg, "meta")
+
+
 # ---------------------------------------------------------------------------
 # Host-computed multimodal RoPE (`--host-rope`)
 # ---------------------------------------------------------------------------

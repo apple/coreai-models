@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
+from coreai_models._hf import is_default_rope_scaling
 from coreai_models.primitives.macos.cache import RingKVCache
 from coreai_models.primitives.macos.mlp import MLP
 from coreai_models.primitives.macos.rms_norm import RMSNorm
@@ -81,6 +82,8 @@ class Attention(nn.Module):
         # Non-causal; explicit mask required
         self.sdpa = SDPA(is_causal=False)
 
+        if not is_default_rope_scaling(config):
+            raise ValueError(f"Unsupported RoPE scaling: {config.rope_parameters}")
         rope_theta = (
             config.rope_parameters.get("rope_theta", 500000.0)
             if isinstance(config.rope_parameters, dict)
