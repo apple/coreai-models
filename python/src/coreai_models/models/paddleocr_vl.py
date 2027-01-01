@@ -15,8 +15,11 @@ describes for multi-position models.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
+
+from coreai_models._hf import resolve_rope_theta
 
 #: Prefixes of the text decoder and the vision tower in the original checkpoint.
 TEXT_PREFIXES = ("model.layers.", "model.norm.", "model.embed_tokens.", "lm_head.")
@@ -99,3 +102,19 @@ def mrope_cos_sin(
     angles = positions.float()[:, axes] * inv_freq  # [L, head_dim / 2]
     angles = torch.cat((angles, angles), -1).unsqueeze(0)
     return angles.cos().to(dtype), angles.sin().to(dtype)
+
+
+def mrope_config(config: Any) -> dict[str, Any]:
+    """M-RoPE parameters of a PaddleOCR-VL text config, written as ``language.overrides.mrope``.
+
+    This is the block Qwen3.5 ``--host-rope`` writes, from which the runner builds the
+    ``rope_cos``/``rope_sin`` rows. PaddleOCR-VL rotates the whole head, so ``rotary_dim`` is
+    ``head_dim``, and gives each axis a contiguous chunk of ``mrope_section`` frequencies
+    (``apply_multimodal_rotary_pos_emb``), so ``mrope_interleaved`` is false.
+    """
+    return {
+        "rotary_dim": int(config.head_dim),
+        "rope_theta": float(resolve_rope_theta(config)),
+        "mrope_section": [int(s) for s in config.rope_parameters["mrope_section"]],
+        "mrope_interleaved": False,
+    }

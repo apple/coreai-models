@@ -13,7 +13,7 @@ size (``vision.image_sizes``), and the text decoder as ``<name>.aimodel``:
   - iOS: the Neural Engine decoder in the iOS LLM contract of ``export/ios.py``, which
     embeds its own tokens (``vision.token_merge: decoder_gather``).
 
-The decoders take M-RoPE cos/sin (``language.mrope``) in place of ``position_ids``.
+The decoders take M-RoPE cos/sin (``language.overrides.mrope``) in place of ``position_ids``.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ from huggingface_hub import snapshot_download
 from transformers import PaddleOCRVLConfig
 
 from coreai_models._constants import EXTEND_FUNCTION_NAME
-from coreai_models._hf import resolve_rope_theta
 from coreai_models.export.bundle import bundle_llm_asset, staged_bundle_dir
 from coreai_models.export.gemma4_vision import _patch_metadata
 from coreai_models.export.ios import export_ios_model
@@ -38,7 +37,7 @@ from coreai_models.export.metadata import build_aimodel_metadata
 from coreai_models.models.base import TraceSpec, read_checkpoint_tensors
 from coreai_models.models.ios.paddleocr_vl import PaddleOCRVLForCausalLMForiOS
 from coreai_models.models.macos.paddleocr_vl import PaddleOCRVLDecoderForMacOS
-from coreai_models.models.paddleocr_vl import TEXT_PREFIXES, VISION_PREFIXES
+from coreai_models.models.paddleocr_vl import TEXT_PREFIXES, VISION_PREFIXES, mrope_config
 
 from . import compression, macos
 from .config import (
@@ -188,13 +187,7 @@ def _write_metadata(
         compression=preset,
         name=name,
         tokenizer_model_id=str(checkpoint),  # the pinned snapshot
-        extra_language={
-            "mrope": {
-                "rope_theta": float(resolve_rope_theta(text_config)),
-                "mrope_section": list(text_config.rope_parameters["mrope_section"]),
-                "head_dim": text_config.head_dim,
-            }
-        },
+        extra_language={"overrides": {"mrope": mrope_config(text_config)}},
     )
     macos = platform == "macOS"
     _patch_metadata(

@@ -377,7 +377,16 @@ def test_metadata_follows_the_vlm_bundle_schema(monkeypatch, tiny, tmp_path, pla
         assets["embedding"] = "embed.aimodel"
     assert metadata["assets"] == assets
     assert metadata["language"]["max_context_length"] == 2048
-    assert metadata["language"]["mrope"]["mrope_section"] == [2, 3, 3]
+    # The runner reads M-RoPE from `language.overrides.mrope`, as for Qwen3.5 `--host-rope`.
+    assert "mrope" not in metadata["language"]
+    assert metadata["language"]["overrides"] == {
+        "mrope": {
+            "rotary_dim": 16,
+            "rope_theta": 500000.0,
+            "mrope_section": [2, 3, 3],
+            "mrope_interleaved": False,
+        }
+    }
     vision = metadata["vision"]
     assert vision["image_sizes"] == [448, 672, 896]
     assert vision["pooling_kernel_size"] == 2
@@ -386,6 +395,41 @@ def test_metadata_follows_the_vlm_bundle_schema(monkeypatch, tiny, tmp_path, pla
     assert (vision["rescale_factor"], vision["image_mean"]) == (1.0, [0.0, 0.0, 0.0])
     merge = "separate_embedding" if platform == "macOS" else "decoder_gather"
     assert vision["token_merge"] == merge
+
+
+def test_metadata_mrope_builds_the_decoder_rows(monkeypatch, tiny, tmp_path):
+    """The rows a runner builds from ``overrides.mrope`` with the shared M-RoPE helpers are
+    the ones the decoder was exported against, image grid positions included."""
+    from coreai_models.export import bundle
+    from coreai_models.export.paddleocr_vl import export as paddle_export
+    from coreai_models.primitives.ios import rope
+
+    monkeypatch.setattr(bundle, "write_tokenizer", lambda *args, **kwargs: None)
+    model, _ = tiny
+    paddle_export._write_metadata(
+        tmp_path,
+        tmp_path,
+        model.config,
+        "PaddlePaddle/PaddleOCR-VL-1.6",
+        "revision",
+        "int8",
+        "iOS",
+        "paddleocr_vl_1_6",
+        (448,),
+    )
+    spec = json.loads((tmp_path / "metadata.json").read_text())["language"]["overrides"]["mrope"]
+    positions = mrope_position_ids([5, 6, *[IMAGE_TOKEN] * 6, 7, 8], IMAGE_TOKEN, (2, 3))
+    rotary_dim = spec["rotary_dim"]
+    axis_map = rope.mrope_axis_map(
+        rotary_dim // 2, spec["mrope_section"], spec["mrope_interleaved"]
+    )
+    inv_freq = rope.rope_inv_freq(rotary_dim, spec["rope_theta"])
+    cos, sin = rope.mrope_cos_sin(positions, inv_freq, axis_map, torch.float32)
+    expected_cos, expected_sin = mrope_cos_sin(
+        positions, head_dim=16, rope_theta=500000.0, mrope_section=[2, 3, 3], dtype=torch.float32
+    )
+    torch.testing.assert_close(cos.unsqueeze(0), expected_cos, rtol=0, atol=0)
+    torch.testing.assert_close(sin.unsqueeze(0), expected_sin, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("bits,dtype", [(4, torch.int4), (8, torch.int8)])
@@ -438,3 +482,45 @@ def test_example_letterbox_fits_a_canvas(size):
     assert mask.shape == (1, grid * grid, 1, grid * grid)
     assert 0 < rows * cols <= (canvas // 28) ** 2
     assert int((mask[0, :, 0, 0] == 0).sum()) == rows * cols * 4
+
+
+@pytest.mark.parametrize(
+    "language",
+    [
+        {
+            "overrides": {
+                "mrope": {
+                    "rotary_dim": 16,
+                    "rope_theta": 500000.0,
+                    "mrope_section": [2, 3, 3],
+                    "mrope_interleaved": False,
+                }
+            }
+        },
+        # Bundles exported before `overrides.mrope` carry `language.mrope` with `head_dim`.
+        {"mrope": {"rope_theta": 500000.0, "mrope_section": [2, 3, 3], "head_dim": 16}},
+    ],
+)
+def test_example_reads_mrope_from_either_metadata_shape(language):
+    import numpy as np
+
+    example = runpy.run_path(str(READ_IMAGE))
+    positions = mrope_position_ids([5, 6, *[IMAGE_TOKEN] * 6, 7, 8], IMAGE_TOKEN, (2, 3))
+    angles = example["mrope_angles"](positions.numpy(), example["language_mrope"](language))
+    expected, _ = mrope_cos_sin(
+        positions, head_dim=16, rope_theta=500000.0, mrope_section=[2, 3, 3], dtype=torch.float64
+    )
+    np.testing.assert_allclose(np.cos(angles), expected.numpy(), rtol=0, atol=1e-6)
+
+
+def test_example_refuses_interleaved_mrope():
+    example = runpy.run_path(str(READ_IMAGE))
+    positions = mrope_position_ids([5, 6, *[IMAGE_TOKEN] * 6, 7, 8], IMAGE_TOKEN, (2, 3))
+    mrope = {
+        "rotary_dim": 16,
+        "rope_theta": 500000.0,
+        "mrope_section": [2, 3, 3],
+        "mrope_interleaved": True,
+    }
+    with pytest.raises(ValueError, match="contiguous"):
+        example["mrope_angles"](positions.numpy(), mrope)
