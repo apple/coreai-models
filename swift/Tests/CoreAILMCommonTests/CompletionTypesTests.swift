@@ -226,7 +226,7 @@ struct CompletionTypesTests {
         ])
     func responseFormatRefusesUnusable(format: String) throws {
         let json = Data(
-            (#"{"messages":[{"role":"user","content":"Hi"}],"response_format":"# + format + "}").utf8)
+            #"{"messages":[{"role":"user","content":"Hi"}],"response_format":\#(format)}"#.utf8)
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
         }
@@ -242,7 +242,7 @@ struct CompletionTypesTests {
             Issue.record("expected dataCorrupted, got \(String(describing: error))")
             return
         }
-        #expect(context.debugDescription.contains(#""json""#))
+        #expect(context.debugDescription.contains("got 'json'"))
         #expect(context.debugDescription.contains("json_schema"))
     }
 

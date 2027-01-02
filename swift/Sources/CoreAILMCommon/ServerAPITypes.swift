@@ -133,13 +133,12 @@ public struct ResponseFormat: Decodable, Sendable {
             guard jsonSchema != nil else {
                 throw DecodingError.dataCorruptedError(
                     forKey: .jsonSchema, in: container,
-                    debugDescription: #"response_format type "json_schema" needs "json_schema": {"schema": ...}"#)
+                    debugDescription: "response_format type 'json_schema' needs a 'json_schema' object with a 'schema'")
             }
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type, in: container,
-                debugDescription: #"response_format type must be "text", "json_object" or "json_schema", got ""#
-                    + type + #"""#)
+                debugDescription: "response_format type must be 'text', 'json_object' or 'json_schema', got '\(type)'")
         }
     }
 
