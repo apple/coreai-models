@@ -7,6 +7,7 @@
 
 import os
 import random
+from pathlib import Path
 
 import pytest
 
@@ -49,19 +50,43 @@ def pytest_report_header(config: pytest.Config) -> str:
     return f"random seed: {_SEED_VARIABLE}={config.stash[_SEED]}"
 
 
+def _seed_hint(config: pytest.Config) -> str:
+    return f"reproduce with {_SEED_VARIABLE}={config.stash[_SEED]}"
+
+
 def _add_seed_hint(report: pytest.TestReport, config: pytest.Config) -> None:
-    hint = f"reproduce with {_SEED_VARIABLE}={config.stash[_SEED]}"
+    hint = _seed_hint(config)
     # Keep the hint in the traceback so it survives xdist and JUnit XML.
-    if hasattr(report.longrepr, "addsection"):
-        report.longrepr.addsection("Random seed", hint)
+    addsection = getattr(report.longrepr, "addsection", None)
+    if addsection is not None:
+        addsection("Random seed", hint)
     else:
         report.longrepr = f"{report.longrepr}\n{hint}"
+
+
+def _in_seeded_tree(report: pytest.TestReport, config: pytest.Config) -> bool:
+    # Crash and terminal hooks receive reports from outside this conftest's tree.
+    path: Path = config.rootpath / report.fspath
+    return path.resolve().is_relative_to(Path(__file__).resolve().parent)
 
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_handlecrashitem(report: pytest.TestReport) -> None:
     """xdist creates a crashed worker's report without calling makereport."""
-    _add_seed_hint(report, report.node.config)
+    config = report.node.config
+    if _in_seeded_tree(report, config):
+        _add_seed_hint(report, config)
+
+
+def pytest_terminal_summary(terminalreporter, config: pytest.Config) -> None:
+    """Compact tracebacks omit failure sections. Print the hint once instead."""
+    if config.option.tbstyle not in ("line", "no"):
+        return
+    for outcome in ("failed", "error"):
+        for report in terminalreporter.getreports(outcome):
+            if isinstance(report, pytest.TestReport) and _in_seeded_tree(report, config):
+                terminalreporter.write_line(_seed_hint(config))
+                return
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

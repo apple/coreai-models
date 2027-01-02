@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -39,8 +41,26 @@ def test_workers_discovering_conftest_during_collection(monkeypatch):
     assert conftest._session_seed("second-run") != seed
 
 
+def test_crash_hint_stays_in_the_seeded_tree(pytestconfig):
+    root = Path(conftest.__file__).parent.relative_to(pytestconfig.rootpath)
+    node = SimpleNamespace(config=pytestconfig)
+    for directory, seeded in [(root, True), (root.parent / "other", False)]:
+        path = f"{directory}/test_case.py"
+        report = pytest.TestReport(
+            nodeid=f"{path}::test_case",
+            location=(path, None, "test_case"),
+            keywords={},
+            outcome="failed",
+            longrepr="worker crashed",
+            when="call",
+            node=node,
+        )
+        conftest.pytest_handlecrashitem(report)
+        assert ("reproduce with COREAI_TEST_SEED=" in str(report.longrepr)) is seeded
+
+
 def test_replay_worker_failure_without_xdist(tmp_path, monkeypatch):
-    # Run two tests on each worker, then replay both serially with one retry each.
+    # Run two tests on each worker, then replay both in each compact traceback mode.
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
@@ -76,22 +96,30 @@ def test_draw(draw, case):
         assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
         return result.stdout
 
+    def check_xml(hint, count):
+        failures = ET.parse(tmp_path / "report.xml").findall(".//failure")
+        assert len(failures) == count
+        assert all(hint in (failure.text or "") for failure in failures)
+
     output = run("-p", "xdist", "-n", "2", "--dist=each", "--tb=short")
     header = re.search(r"random seed: COREAI_TEST_SEED=(\d+)", output)
     assert header, output
     seed = int(header.group(1))
     hint = f"reproduce with COREAI_TEST_SEED={seed}"
     assert output.count(hint) == 4
-    failures = ET.parse(tmp_path / "report.xml").findall(".//failure")
-    assert len(failures) == 4
-    assert all(hint in (failure.text or "") for failure in failures)
+    check_xml(hint, 4)
 
     monkeypatch.setenv("COREAI_TEST_SEED", str(seed))
-    assert run("-p", "rerunfailures", "--reruns=1", "-q", "--tb=short").count(hint) == 2
+    for style in ("line", "no"):
+        output = run("-p", "rerunfailures", "--reruns=1", "-q", f"--tb={style}")
+        assert output.count(hint) == 1, output
+        check_xml(hint, 2)
+
     draws = [line for path in tmp_path.glob("draws-*") for line in path.read_text().splitlines()]
     expected = (
         random.Random(seed).random(),
         np.random.RandomState(seed).rand(),
         torch.rand(1, generator=torch.Generator().manual_seed(seed)).item(),
     )
-    assert draws == [" ".join(map(str, expected))] * 8
+    # Four worker draws plus two serial runs of two tests with one retry each.
+    assert draws == [" ".join(map(str, expected))] * 12
