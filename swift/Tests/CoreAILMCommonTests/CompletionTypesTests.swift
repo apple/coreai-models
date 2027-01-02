@@ -215,6 +215,44 @@ struct CompletionTypesTests {
         #expect(request.responseFormat?.extractedSchema == nil)
     }
 
+    @Test(
+        "A response_format the server cannot honor is refused, not served as free text",
+        arguments: [
+            #"{"type":"json_schema"}"#,
+            #"{"type":"json_schema","json_schema":null}"#,
+            #"{"type":"json"}"#,
+            #"{"type":"JSON_OBJECT"}"#,
+            #"{"type":"regex"}"#,
+        ])
+    func responseFormatRefusesUnusable(format: String) throws {
+        let json = Data(
+            #"{"messages":[{"role":"user","content":"Hi"}],"response_format":\#(format)}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
+        }
+    }
+
+    @Test("A response_format error says which types the server takes")
+    func responseFormatErrorNamesTypes() throws {
+        let json = Data(#"{"messages":[],"response_format":{"type":"json"}}"#.utf8)
+        let error = #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
+        }
+        guard case .dataCorrupted(let context)? = error else {
+            Issue.record("expected dataCorrupted, got \(String(describing: error))")
+            return
+        }
+        #expect(context.debugDescription.contains("got 'json'"))
+        #expect(context.debugDescription.contains("json_schema"))
+    }
+
+    @Test("response_format null is the same as leaving it out")
+    func responseFormatNull() throws {
+        let json = Data(#"{"messages":[],"response_format":null}"#.utf8)
+        let request = try JSONDecoder().decode(ChatCompletionRequest.self, from: json)
+        #expect(request.responseFormat == nil)
+    }
+
     // MARK: - MessageContent
 
     @Test("textContent extracts text from parts")

@@ -119,6 +119,29 @@ public struct ResponseFormat: Decodable, Sendable {
         case jsonSchema = "json_schema"
     }
 
+    /// Refuses a `type` other than `text`, `json_object` and `json_schema`, and `json_schema` without its
+    /// `json_schema` object. Either would otherwise leave the reply unconstrained while the client expects
+    /// JSON.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        jsonSchema = try container.decodeIfPresent(JSONSchemaSpec.self, forKey: .jsonSchema)
+        switch type {
+        case "text", "json_object":
+            break
+        case "json_schema":
+            guard jsonSchema != nil else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .jsonSchema, in: container,
+                    debugDescription: "response_format type 'json_schema' needs a 'json_schema' object with a 'schema'")
+            }
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type, in: container,
+                debugDescription: "response_format type must be 'text', 'json_object' or 'json_schema', got '\(type)'")
+        }
+    }
+
     public struct JSONSchemaSpec: Decodable, Sendable {
         public let name: String?
         public let schema: JSONValue
