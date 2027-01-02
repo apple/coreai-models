@@ -226,7 +226,7 @@ struct ToolCallDialectTests {
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
-            tools: [makeToolDef()],
+            tools: [.init(makeToolDef())],
             toolCallDetection: detection)
         let system = tok.capturedMessages.first { ($0["role"] as? String) == "system" }
         #expect(system != nil)
@@ -244,7 +244,7 @@ struct ToolCallDialectTests {
         _ = try CoreAILanguageModel.CoreAIExecutor.makeTokens(
             from: [.prompt(makePrompt("hi"))],
             using: tok,
-            tools: [makeToolDef()],
+            tools: [.init(makeToolDef())],
             toolCallDetection: detection)
         let system = tok.capturedMessages.first { ($0["role"] as? String) == "system" }
         #expect(system == nil)

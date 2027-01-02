@@ -147,6 +147,12 @@ struct LLMServer: AsyncParsableCommand {
     )
     var padSlowReplies: Bool = false
 
+    @Flag(
+        name: .customLong("log-tool-call-text"),
+        help: "Log each tool call block's text, as the model wrote it, and the calls read from it, to stderr."
+    )
+    var logToolCallText: Bool = false
+
     @Option(
         name: .customLong("batch-prefill-chunk"),
         help: ArgumentHelp(
@@ -289,6 +295,9 @@ struct LLMServer: AsyncParsableCommand {
         let resolvedReasoningDefault = try ReasoningEffort.resolveDefault(
             defaultReasoningEffort: defaultReasoningEffort, noThinking: noThinking)
 
+        let writeToStandardError: @Sendable (String) -> Void = { line in
+            FileHandle.standardError.write(Data((line + "\n").utf8))
+        }
         let config = ServerConfig(
             modelName: modelName,
             defaultMaxTokens: maxTokens,
@@ -303,7 +312,8 @@ struct LLMServer: AsyncParsableCommand {
             additionalEosTokenIds: additionalEosTokenIds,
             maxQueueDepth: maxQueueDepth,
             requestTimeout: requestTimeout.map { .seconds($0) },
-            padsSlowReplies: padSlowReplies
+            padsSlowReplies: padSlowReplies,
+            toolCallBlockLog: logToolCallText ? writeToStandardError : nil
         )
 
         // The scheduler holds up to --concurrent-requests plus --max-queue-depth requests, then rejects.
@@ -376,6 +386,7 @@ struct LLMServer: AsyncParsableCommand {
             print("  Max queue depth: \(maxQueueDepth)")
             if let requestTimeout { print("  Request timeout: \(requestTimeout) s") }
             if padSlowReplies { print("  Slow non-streamed replies: padded") }
+            if logToolCallText { print("  Tool call text: logged to stderr") }
             let topKStr = topK.map { "\($0)" } ?? "nil"
             let topPStr = topP.map { "\($0)" } ?? "nil"
             print("  Sampling: temperature=\(temperature), topK=\(topKStr), topP=\(topPStr)")
